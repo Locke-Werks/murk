@@ -5,6 +5,7 @@ pub mod ctcp;
 pub mod dcc;
 pub mod format;
 pub mod isupport;
+pub mod markdown;
 pub mod message;
 
 pub use message::{Message, ParseError, Prefix, Tag};

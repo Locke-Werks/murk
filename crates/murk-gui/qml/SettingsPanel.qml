@@ -322,11 +322,13 @@ Popup {
                     topPadding: 12
                     Layout.fillWidth: true
                     wrapMode: Text.Wrap
-                    textFormat: Text.StyledText
+                    // StyledText decodes non-ASCII as Latin-1, so the separator goes in as an entity.
+                    textFormat: Text.RichText
                     color: Theme.sub; font.family: Theme.uiFont; font.pixelSize: 13
-                    text: "<b>Keys</b><br>Ctrl+K jump anywhere · Alt+1..0 buffers · Alt+A next activity<br>"
-                        + "Ctrl+N / Ctrl+P next and previous · Tab completes nicks, commands and :emoji:<br>"
-                        + "Shift+Enter new line · Ctrl+B / I / U formatting · Esc cancels a reply"
+                    text: "<b>Keys</b><br>Ctrl+K jump anywhere &#183; Alt+1..0 buffers &#183; Alt+A next activity<br>"
+                        + "Ctrl+N / Ctrl+P next and previous &#183; Tab completes nicks, commands and :emoji:<br>"
+                        + "Shift+Enter new line &#183; Ctrl+B / I / U formatting &#183; Esc cancels a reply<br>"
+                        + "Markdown in messages: **bold** *italic* __underline__ ~~strike~~ `code` ||spoiler||"
                 }
                 Item { Layout.fillHeight: true }
             }

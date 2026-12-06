@@ -271,6 +271,44 @@ Rectangle {
             }
         }
 
+        // Formatted preview, shown once the draft holds its first complete markup span.
+        Rectangle {
+            id: preview
+            property string html: Core.ctl.previewHtml(input.text)
+            visible: html.length > 0
+            Layout.fillWidth: true
+            Layout.leftMargin: 12
+            Layout.rightMargin: 12
+            Layout.topMargin: 8
+            implicitHeight: previewText.implicitHeight + 14
+            radius: 8
+            color: Theme.alpha(Theme.text, 0.04)
+            border.color: Theme.line
+            Text {
+                id: previewText
+                anchors.fill: parent
+                anchors.margins: 7
+                anchors.leftMargin: 10
+                textFormat: Text.RichText
+                wrapMode: Text.Wrap
+                color: Theme.text
+                font.family: Theme.p.mono ? Theme.monoFont : Theme.uiFont
+                font.pixelSize: Theme.size + 2
+                text: Core.themed(preview.html)
+            }
+            Text {
+                anchors.right: parent.right
+                anchors.top: parent.top
+                anchors.margins: 4
+                anchors.rightMargin: 8
+                text: "PREVIEW"
+                color: Theme.faint
+                font.family: Theme.uiFont
+                font.pixelSize: 9
+                font.letterSpacing: 1
+            }
+        }
+
         RowLayout {
             Layout.fillWidth: true
             Layout.leftMargin: 8
@@ -455,13 +493,24 @@ Rectangle {
                         } else if (e.key === Qt.Key_Down && root.hints.length) {
                             root.hintIndex = (root.hintIndex + 1) % root.hints.length
                             e.accepted = true
-                        } else if (e.key === Qt.Key_Up && input.text.indexOf("\n") < 0 && plain) {
-                            input.text = Core.ctl.history(input.text, true)
-                            input.cursorPosition = input.text.length
+                        } else if (e.key === Qt.Key_Up && plain
+                                   && input.text.lastIndexOf(String.fromCharCode(10), input.cursorPosition - 1) < 0) {
+                            // On the first line, Up goes to the start of the draft before it reaches history.
+                            if (input.cursorPosition > 0) {
+                                input.cursorPosition = 0
+                            } else {
+                                input.text = Core.ctl.history(input.text, true)
+                                input.cursorPosition = 0
+                            }
                             e.accepted = true
-                        } else if (e.key === Qt.Key_Down && input.text.indexOf("\n") < 0 && plain) {
-                            input.text = Core.ctl.history(input.text, false)
-                            input.cursorPosition = input.text.length
+                        } else if (e.key === Qt.Key_Down && plain
+                                   && input.text.indexOf(String.fromCharCode(10), input.cursorPosition) < 0) {
+                            if (input.cursorPosition < input.length) {
+                                input.cursorPosition = input.length
+                            } else {
+                                input.text = Core.ctl.history(input.text, false)
+                                input.cursorPosition = input.length
+                            }
                             e.accepted = true
                         } else if (e.key === Qt.Key_Escape) {
                             if (Core.replyTo)

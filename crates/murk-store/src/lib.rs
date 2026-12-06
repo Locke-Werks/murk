@@ -306,6 +306,22 @@ impl Store {
     }
 
     /// Reactions to any of `msgids` in a buffer: (msgid, emoji, nick), oldest first.
+    pub fn remove_reaction(
+        &self,
+        network: &str,
+        buffer: &str,
+        msgid: &str,
+        nick: &str,
+        emoji: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM reactions
+             WHERE network = ?1 AND buffer = ?2 AND msgid = ?3 AND nick = ?4 AND emoji = ?5",
+            params![network, buffer.to_lowercase(), msgid, nick, emoji],
+        )?;
+        Ok(())
+    }
+
     pub fn reactions(
         &self,
         network: &str,

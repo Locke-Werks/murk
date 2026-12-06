@@ -382,7 +382,11 @@ impl Session {
             }
             "PRIVMSG" | "NOTICE" => self.on_message(m, &src, &mut out),
             "TAGMSG" => {
-                let react = m.tag("+draft/react").or_else(|| m.tag("+react"));
+                let unreact = m.tag("+draft/unreact").or_else(|| m.tag("+unreact"));
+                let react = m
+                    .tag("+draft/react")
+                    .or_else(|| m.tag("+react"))
+                    .or(unreact);
                 let reply = m.tag("+draft/reply").or_else(|| m.tag("+reply"));
                 if let (Some(emoji), Some(msgid)) = (react, reply) {
                     let buffer = self.buffer_for(p(0), &src);
@@ -392,6 +396,7 @@ impl Session {
                         msgid: msgid.to_string(),
                         nick: src.clone(),
                         emoji: emoji.to_string(),
+                        remove: unreact.is_some(),
                     });
                 }
                 if let Some(state) = m.tag("+typing") {
@@ -984,10 +989,12 @@ impl Session {
                 target,
                 msgid,
                 emoji,
+                remove,
             } => {
+                let tag = if remove { "+draft/unreact" } else { "+draft/react" };
                 out.send.push(
                     msg("TAGMSG", &[&target])
-                        .with_tag("+draft/react", Some(emoji.clone()))
+                        .with_tag(tag, Some(emoji.clone()))
                         .with_tag("+draft/reply", Some(msgid.clone())),
                 );
                 // Shown at once: not every server echoes tag-only messages, and
@@ -999,6 +1006,7 @@ impl Session {
                         msgid,
                         nick: self.state.nick.clone(),
                         emoji,
+                        remove,
                     });
                 }
             }

@@ -24,6 +24,37 @@ Item {
 
     HoverHandler { id: hover }
 
+    // Cross-line selection lives in the view (ChatView); this applies our slice of it.
+    readonly property bool cozyChat: chat && cozy
+    readonly property var selRange: view && view.rangeFor ? view.rangeFor(index) : null
+    onSelRangeChanged: applySelection()
+    function edit() {
+        if (hidden) return null
+        if (chat) return text
+        if (d.kind === "server" || d.kind === "error") return srv
+        return null
+    }
+    // The selectable text under `p` (delegate coordinates), or with no point, the
+    // line's text whatever the pointer is over. Null over the hover action bar.
+    function selectable(p) {
+        const e = edit()
+        if (!e || !p) return e
+        if (actionBar.visible) {
+            const a = root.mapToItem(actionBar, p.x, p.y)
+            if (a.x >= 0 && a.y >= 0 && a.x <= actionBar.width && a.y <= actionBar.height) return null
+        }
+        const q = root.mapToItem(e, p.x, p.y)
+        return q.x >= 0 && q.y >= 0 && q.x <= e.width && q.y <= e.height ? e : null
+    }
+    function applySelection() {
+        const e = edit()
+        for (const t of [text, srv])
+            if (t !== e) t.deselect()
+        if (!e) return
+        if (!selRange) e.deselect()
+        else e.select(selRange[0], selRange[1] < 0 ? e.length : Math.min(selRange[1], e.length))
+    }
+
     Column {
         id: col
         width: parent.width
@@ -219,7 +250,9 @@ Item {
                     id: text
                     width: body.width
                     readOnly: true
-                    selectByMouse: true
+                    // The view drives selection so it can run across lines.
+                    selectByMouse: false
+                    onTextChanged: Qt.callLater(root.applySelection)
                     textFormat: TextEdit.RichText
                     wrapMode: TextEdit.Wrap
                     color: root.d.history ? Theme.sub : Theme.text
@@ -407,8 +440,8 @@ Item {
                             }
                             HoverHandler { id: chipHover }
                             ToolTip.visible: chipHover.hovered
-                            ToolTip.text: modelData.who
-                            TapHandler { longPressThreshold: 0; onTapped: if (!modelData.mine && root.d.msgid) Core.ctl.react(root.d.msgid, modelData.emoji) }
+                            ToolTip.text: modelData.who + (modelData.mine ? "  (click to remove yours)" : "")
+                            TapHandler { longPressThreshold: 0; onTapped: if (root.d.msgid) Core.ctl.react(root.d.msgid, modelData.emoji) }
                         }
                     }
                 }
@@ -416,6 +449,7 @@ Item {
 
             // Hover actions.
             Rectangle {
+                id: actionBar
                 visible: hover.hovered && root.d.msgid.length > 0 && Core.ctl.kind !== "server"
                 anchors.right: parent.right
                 anchors.rightMargin: 22
@@ -497,7 +531,8 @@ Item {
                 y: 2
                 width: parent.width - 44
                 readOnly: true
-                selectByMouse: true
+                selectByMouse: false
+                onTextChanged: Qt.callLater(root.applySelection)
                 wrapMode: TextEdit.Wrap
                 textFormat: TextEdit.RichText
                 font.family: Theme.monoFont

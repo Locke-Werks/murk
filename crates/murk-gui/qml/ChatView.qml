@@ -21,6 +21,7 @@ Item {
     Connections {
         target: Core.ctl
         function onLinesReset(lines) {
+            list.clearSelection()
             model.clear()
             root.unreadIndex = -1
             root.unreadDigest = ""
@@ -184,7 +185,141 @@ Item {
                     composer.focusInput()
                 }
 
+                // Selection that can span lines: anchor and end as {index, pos}.
+                // Each delegate reads its own slice through rangeFor().
+                property var selA: null
+                property var selB: null
+                readonly property bool hasSelection: selA !== null && selB !== null
+                    && (selA.index !== selB.index || selA.pos !== selB.pos)
+                function ordered() {
+                    if (!selA || !selB) return null
+                    const fwd = selA.index < selB.index || (selA.index === selB.index && selA.pos <= selB.pos)
+                    return fwd ? [selA, selB] : [selB, selA]
+                }
+                // [start, end] for line `i`; end -1 means to the end of the line.
+                function rangeFor(i) {
+                    const o = ordered()
+                    if (!o || !hasSelection || i < o[0].index || i > o[1].index) return null
+                    return [i === o[0].index ? o[0].pos : 0, i === o[1].index ? o[1].pos : -1]
+                }
+                function clearSelection() { selA = null; selB = null }
+                // Typing while lines are selected goes to the composer.
+                Keys.onPressed: function (e) {
+                    if (e.text.length && !(e.modifiers & Qt.ControlModifier)) {
+                        typeInto(e.text)
+                        composer.focusInput()
+                        e.accepted = true
+                    }
+                }
+                function selectionText() {
+                    const o = ordered()
+                    if (!o || !hasSelection) return ""
+                    const out = []
+                    for (let i = o[0].index; i <= o[1].index; i++) {
+                        const item = itemAtIndex(i)
+                        const d = JSON.parse(model.get(i).j)
+                        if (item && item.hidden) continue
+                        let t = item && item.selectable() ? item.selectable().selectedText : d.plain
+                        // Whole lines in a multi-line copy keep who said them.
+                        const whole = o[0].index !== o[1].index && (i !== o[0].index || o[0].pos === 0)
+                        if (whole && item && item.cozyChat)
+                            t = "[" + d.time + "] <" + d.sender + "> " + t
+                        if (t.length) out.push(t)
+                    }
+                    return out.join("\n")
+                }
+
                 delegate: MessageDelegate {}
+            }
+
+            // Drag selection across lines. Presses that miss message text fall through
+            // to whatever is underneath (buttons, chips, media).
+            MouseArea {
+                id: selector
+                anchors.fill: list
+                anchors.rightMargin: 10
+                acceptedButtons: Qt.LeftButton
+                property bool dragging: false
+                // Set by a double click so the release that follows keeps the word selected.
+                property bool picked: false
+                property point last
+                // Message text under a point, as {item, edit, pos, local}. `strict` requires
+                // the point to be on the text itself; otherwise the line's text is used and
+                // positionAt() clamps, which is what extending a drag over gaps wants.
+                function hit(x, y, strict) {
+                    const cy = Math.max(1, Math.min(height - 1, y))
+                    const item = list.itemAt(x, cy + list.contentY)
+                    if (!item || !item.selectable) return null
+                    const edit = item.selectable(strict ? mapToItem(item, x, cy) : null)
+                    if (!edit) return null
+                    const p = mapToItem(edit, x, cy)
+                    return { item: item, edit: edit, pos: edit.positionAt(p.x, p.y), local: p }
+                }
+                function extend(x, y) {
+                    const h = hit(x, y, false)
+                    if (h) list.selB = { index: h.item.index, pos: h.pos }
+                }
+                onPressed: function (mouse) {
+                    const h = hit(mouse.x, mouse.y, true)
+                    list.clearSelection()
+                    if (!h) {
+                        mouse.accepted = false
+                        return
+                    }
+                    dragging = false
+                    picked = false
+                    last = Qt.point(mouse.x, mouse.y)
+                    list.selA = { index: h.item.index, pos: h.pos }
+                    list.selB = list.selA
+                    list.forceActiveFocus()
+                }
+                onPositionChanged: function (mouse) {
+                    if (!pressed) return
+                    if (!dragging && Math.abs(mouse.x - last.x) + Math.abs(mouse.y - last.y) < 4) return
+                    dragging = true
+                    last = Qt.point(mouse.x, mouse.y)
+                    extend(mouse.x, mouse.y)
+                }
+                onReleased: function (mouse) {
+                    if (dragging || picked) return
+                    // A plain click: follow a link if it landed on one.
+                    const h = hit(mouse.x, mouse.y, true)
+                    list.clearSelection()
+                    if (h) {
+                        const link = h.edit.linkAt(h.local.x, h.local.y)
+                        if (link) Core.openLink(link)
+                    }
+                }
+                onDoubleClicked: function (mouse) {
+                    const h = hit(mouse.x, mouse.y, true)
+                    if (!h) return
+                    picked = true
+                    const t = h.edit.getText(0, h.edit.length)
+                    let a = h.pos, b = h.pos
+                    while (a > 0 && /[\w'-]/.test(t[a - 1])) a--
+                    while (b < t.length && /[\w'-]/.test(t[b])) b++
+                    list.selA = { index: h.item.index, pos: a }
+                    list.selB = { index: h.item.index, pos: b }
+                }
+                Timer {
+                    id: autoScroll
+                    interval: 30
+                    repeat: true
+                    running: selector.pressed && selector.dragging
+                             && (selector.last.y < 24 || selector.last.y > selector.height - 24)
+                    onTriggered: {
+                        const step = selector.last.y < 24 ? -18 : 18
+                        list.contentY = Math.max(list.originY - list.topMargin,
+                            Math.min(list.contentY + step, list.originY + list.contentHeight - list.height + list.bottomMargin))
+                        list.stick = list.atYEnd
+                        selector.extend(selector.last.x, selector.last.y)
+                    }
+                }
+            }
+            Shortcut {
+                sequences: [StandardKey.Copy]
+                enabled: list.hasSelection && list.activeFocus
+                onActivated: Core.ctl.copyText(list.selectionText())
             }
 
             // Jump up to where you left off, while that is above the view.

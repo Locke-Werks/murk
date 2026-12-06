@@ -97,7 +97,7 @@ fn rich(text: &str) -> String {
 /// mIRC-formatted text as rich text.
 pub fn styled(text: &str) -> String {
     let mut out = String::new();
-    for s in format::parse(text) {
+    for s in format::parse(&murk_proto::markdown::to_irc(text)) {
         let st = s.style;
         let (mut fg, mut bg) = (css(st.fg), css(st.bg));
         if st.reverse {

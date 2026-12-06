@@ -103,7 +103,7 @@ fn irc_color(c: IrcColor) -> Option<Color> {
 }
 
 fn styled_text(text: &str, base: Style) -> Vec<Span<'static>> {
-    format::parse(text)
+    format::parse(&murk_proto::markdown::to_irc(text))
         .into_iter()
         .map(|s| {
             let mut st = base;

@@ -159,6 +159,8 @@ pub enum Event {
         msgid: String,
         nick: String,
         emoji: String,
+        /// `+draft/unreact`: the nick took this reaction back.
+        remove: bool,
     },
     /// Every message as received, for raw view and scripts.
     Raw {
@@ -210,6 +212,8 @@ pub enum Command {
         target: String,
         msgid: String,
         emoji: String,
+        /// Withdraw an earlier reaction instead of adding one.
+        remove: bool,
     },
     /// Send text as a reply to a message by msgid.
     Reply {

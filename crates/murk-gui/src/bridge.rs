@@ -126,6 +126,11 @@ pub mod qobject {
         #[qinvokable]
         fn quick_reactions(self: &Controller) -> QString;
 
+        /// Composer preview: the draft rendered as it will appear, or empty when
+        /// it carries no formatting worth previewing.
+        #[qinvokable]
+        fn preview_html(self: &Controller, text: &QString) -> QString;
+
         /// Ask the active buffer's network about `nick`; answers with `whois_ready`.
         #[qinvokable]
         fn whois(self: Pin<&mut Controller>, nick: &QString);
@@ -1209,6 +1214,17 @@ impl qobject::Controller {
 
     pub fn quick_reactions(&self) -> QString {
         json_str(&murk_client::emoji::QUICK_REACTIONS.into())
+    }
+
+    pub fn preview_html(&self, text: &QString) -> QString {
+        let text = text.to_string();
+        let mirc = text.chars().any(|c| {
+            matches!(c, '\x02' | '\x03' | '\x04' | '\x11' | '\x16' | '\x1d' | '\x1e' | '\x1f')
+        });
+        if text.starts_with('/') || !(mirc || murk_proto::markdown::has_markup(&text)) {
+            return QString::default();
+        }
+        QString::from(crate::html::styled(&text).replace('\n', "<br>").as_str())
     }
 
     pub fn whois(mut self: Pin<&mut Self>, nick: &QString) {

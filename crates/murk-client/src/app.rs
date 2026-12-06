@@ -96,6 +96,29 @@ impl Buffer {
         self.rev += 1;
     }
 
+    pub fn remove_reaction(&mut self, msgid: &str, emoji: &str, nick: &str) {
+        let Some(list) = self.reactions.get_mut(msgid) else { return };
+        let Some(pos) = list.iter().position(|(e, _)| e == emoji) else { return };
+        let nicks = &mut list[pos].1;
+        let before = nicks.len();
+        nicks.retain(|n| !n.eq_ignore_ascii_case(nick));
+        if nicks.len() == before {
+            return;
+        }
+        if nicks.is_empty() {
+            list.remove(pos);
+        }
+        self.rev += 1;
+    }
+
+    /// Whether `nick` has reacted to `msgid` with `emoji`.
+    pub fn has_reaction(&self, msgid: &str, emoji: &str, nick: &str) -> bool {
+        self.reactions.get(msgid).is_some_and(|l| {
+            l.iter()
+                .any(|(e, who)| e == emoji && who.iter().any(|w| w.eq_ignore_ascii_case(nick)))
+        })
+    }
+
     /// The line with this msgid, if still loaded.
     pub fn find_msgid(&self, msgid: &str) -> Option<&Line> {
         self.lines
@@ -578,13 +601,22 @@ impl App {
                 msgid,
                 nick,
                 emoji,
+                remove,
             } => {
                 if let Some(store) = &self.store {
                     let net = self.net_name(network);
-                    let _ = store.add_reaction(&net, &buffer, &msgid, &nick, &emoji);
+                    let _ = if remove {
+                        store.remove_reaction(&net, &buffer, &msgid, &nick, &emoji)
+                    } else {
+                        store.add_reaction(&net, &buffer, &msgid, &nick, &emoji)
+                    };
                 }
                 let i = self.buffer_index(network, Some(&buffer));
-                self.buffers[i].add_reaction(msgid, emoji, nick);
+                if remove {
+                    self.buffers[i].remove_reaction(&msgid, &emoji, &nick);
+                } else {
+                    self.buffers[i].add_reaction(msgid, emoji, nick);
+                }
             }
             Event::DccOffer {
                 network,
@@ -1251,6 +1283,7 @@ impl App {
                                     target,
                                     msgid,
                                     emoji,
+                                    remove: false,
                                 },
                             );
                         }
@@ -1436,11 +1469,13 @@ impl App {
             .unwrap_or(false)
     }
 
-    /// React to a message in the active buffer.
+    /// React to a message in the active buffer, or take back our own reaction.
     pub fn react(&mut self, msgid: &str, emoji: &str) {
         let Some(b) = self.current() else { return };
         let Some(target) = b.name.clone() else { return };
         let net = b.network;
+        let me = self.networks.get(&net).map(|n| n.nick.clone()).unwrap_or_default();
+        let remove = b.has_reaction(msgid, emoji, &me);
         if !self.relays_tag(net, "draft/react") && !self.told_no_reactions.contains(&net) {
             self.told_no_reactions.push(net);
             self.info(&format!(
@@ -1454,6 +1489,7 @@ impl App {
                 target,
                 msgid: msgid.to_string(),
                 emoji: emoji.to_string(),
+                remove,
             },
         );
     }
