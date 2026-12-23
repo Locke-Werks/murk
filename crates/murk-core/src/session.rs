@@ -35,10 +35,15 @@ pub const WANTED_CAPS: &[&str] = &[
 /// SASL payloads are sent in chunks of at most this many bytes.
 const SASL_CHUNK: usize = 400;
 
+/// Start of the disconnect detail when `sasl_required` ended the connection.
+pub const SASL_REQUIRED: &str = "SASL login did not succeed";
+
 #[derive(Debug, Default)]
 pub struct Output {
     pub send: Vec<Message>,
     pub events: Vec<Event>,
+    /// Set when the connection must be closed and not retried.
+    pub fatal: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +62,8 @@ pub struct Session {
     cap_phase: CapPhase,
     offered: HashMap<String, Option<String>>,
     nick_attempt: usize,
+    /// The server confirmed our SASL login on this connection.
+    authenticated: bool,
     /// Open batches by reference tag: (type, params).
     batches: HashMap<String, (String, Vec<String>)>,
     pub highlights: Vec<String>,
@@ -79,6 +86,7 @@ impl Session {
             cap_phase: CapPhase::Listing,
             offered: HashMap::new(),
             nick_attempt: 0,
+            authenticated: false,
             batches: HashMap::new(),
             whois: HashMap::new(),
             listing: Vec::new(),
@@ -97,6 +105,7 @@ impl Session {
         self.offered.clear();
         self.batches.clear();
         self.nick_attempt = 0;
+        self.authenticated = false;
 
         let mut out = Output::default();
         out.send.push(msg("CAP", &["LS", "302"]));
@@ -194,8 +203,13 @@ impl Session {
                     );
                 }
                 if self.cap_phase == CapPhase::Authenticating {
+                    self.authenticated = m.command == "903";
                     self.end_cap(&mut out);
                 }
+            }
+            "902" if self.config.sasl_required => self.sasl_missing(&mut out),
+            "001" if self.config.sasl_required && !self.authenticated => {
+                self.sasl_missing(&mut out)
             }
             "001" => {
                 self.state.nick = p(0).to_string();
@@ -646,6 +660,7 @@ impl Session {
             }
             if c.command != "ACTION" {
                 if !notice
+                    && self.config.ctcp_replies
                     && !self.state.is_me(src)
                     && let Some(reply) = ctcp_reply(&c.command, c.args)
                 {
@@ -895,8 +910,21 @@ impl Session {
     fn end_cap(&mut self, out: &mut Output) {
         if self.cap_phase != CapPhase::Done {
             self.cap_phase = CapPhase::Done;
-            out.send.push(msg("CAP", &["END"]));
+            if self.config.sasl_required && !self.authenticated {
+                self.sasl_missing(out);
+            } else {
+                out.send.push(msg("CAP", &["END"]));
+            }
         }
+    }
+
+    fn sasl_missing(&self, out: &mut Output) {
+        let why = if self.state.has_cap("sasl") {
+            "the server rejected the login"
+        } else {
+            "the server did not accept a SASL login"
+        };
+        out.fatal = Some(format!("{SASL_REQUIRED}: {why}"));
     }
 
     /// Translate a frontend command into protocol lines and local events.
@@ -991,7 +1019,11 @@ impl Session {
                 emoji,
                 remove,
             } => {
-                let tag = if remove { "+draft/unreact" } else { "+draft/react" };
+                let tag = if remove {
+                    "+draft/unreact"
+                } else {
+                    "+draft/react"
+                };
                 out.send.push(
                     msg("TAGMSG", &[&target])
                         .with_tag(tag, Some(emoji.clone()))

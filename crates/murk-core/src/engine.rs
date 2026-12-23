@@ -113,6 +113,8 @@ impl Engine {
 enum Exit {
     /// The user asked to disconnect, or the engine went away.
     Stop,
+    /// The session refused to go on; reconnecting would only repeat it.
+    Refused(String),
     /// Connection dropped; reconnect if configured.
     Lost(String),
 }
@@ -142,7 +144,7 @@ async fn run_network(
         };
         let detail = match &exit {
             Exit::Stop => None,
-            Exit::Lost(e) => Some(e.clone()),
+            Exit::Lost(e) | Exit::Refused(e) => Some(e.clone()),
         };
         let _ = events.send(Event::State {
             network: id,
@@ -230,7 +232,7 @@ async fn run_connection(
                     Err(_) => {
                         pinged = true;
                         let ping = Message::new("PING", vec!["murk".into()]);
-                        flush(Output { send: vec![ping], events: vec![] }, session);
+                        flush(Output { send: vec![ping], ..Default::default() }, session);
                         continue;
                     }
                     Ok(Ok(Some(l))) => l,
@@ -239,8 +241,12 @@ async fn run_connection(
                 };
                 pinged = false;
                 let Ok(msg) = Message::parse(&line) else { continue };
-                let out = session.handle(&msg);
+                let mut out = session.handle(&msg);
+                let fatal = out.fatal.take();
                 flush(out, session);
+                if let Some(why) = fatal {
+                    return Exit::Refused(why);
+                }
             }
             cmd = rx.recv() => {
                 let Some(cmd) = cmd else { return Exit::Stop };

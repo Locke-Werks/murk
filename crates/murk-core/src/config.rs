@@ -28,6 +28,11 @@ pub struct NetworkConfig {
     /// Raw lines sent after registration, before autojoin.
     pub perform: Vec<String>,
     pub reconnect: bool,
+    /// Drop the connection, and do not reconnect, unless SASL succeeds. Without
+    /// this a failed login carries on unauthenticated.
+    pub sasl_required: bool,
+    /// Answer CTCP VERSION, PING, TIME and CLIENTINFO queries.
+    pub ctcp_replies: bool,
 }
 
 impl NetworkConfig {
@@ -48,6 +53,8 @@ impl NetworkConfig {
             autojoin: Vec::new(),
             perform: Vec::new(),
             reconnect: true,
+            sasl_required: false,
+            ctcp_replies: true,
         }
     }
 }

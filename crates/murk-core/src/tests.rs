@@ -344,6 +344,59 @@ async fn engine_talks_to_a_server() {
     assert!(got.contains(&"QUIT bye".to_string()));
 }
 
+fn sasl_session() -> Session {
+    let mut c = NetworkConfig::new("test", "localhost", "murk");
+    c.sasl = Some(Sasl::Plain {
+        username: "murk".into(),
+        password: "pw".into(),
+    });
+    c.sasl_required = true;
+    let mut s = Session::new(1, c);
+    s.start();
+    s
+}
+
+#[test]
+fn required_sasl_failure_is_fatal() {
+    let mut s = sasl_session();
+    feed(&mut s, ":srv CAP * LS :sasl=PLAIN");
+    feed(&mut s, ":srv CAP * ACK :sasl");
+    feed(&mut s, "AUTHENTICATE +");
+    let out = feed(&mut s, ":srv 904 * :SASL authentication failed");
+    assert!(out.fatal.is_some());
+    assert!(!wires(&out).iter().any(|w| w.contains("CAP")));
+}
+
+#[test]
+fn required_sasl_not_offered_is_fatal() {
+    let mut s = sasl_session();
+    assert!(feed(&mut s, ":srv CAP * LS :server-time-x").fatal.is_some());
+    let mut s = sasl_session();
+    assert!(feed(&mut s, ":srv 001 murk :hi").fatal.is_some());
+}
+
+#[test]
+fn required_sasl_success_continues() {
+    let mut s = sasl_session();
+    feed(&mut s, ":srv CAP * LS :sasl=PLAIN");
+    feed(&mut s, ":srv CAP * ACK :sasl");
+    feed(&mut s, "AUTHENTICATE +");
+    let out = feed(&mut s, ":srv 903 * :ok");
+    assert!(out.fatal.is_none());
+    assert_eq!(wires(&out), vec!["CAP END"]);
+    assert!(feed(&mut s, ":srv 001 murk :hi").fatal.is_none());
+}
+
+#[test]
+fn ctcp_replies_can_be_turned_off() {
+    let mut s = session();
+    register(&mut s);
+    let query = ":a!b@c PRIVMSG murk :\x01VERSION\x01";
+    assert_eq!(wires(&feed(&mut s, query)).len(), 1);
+    s.config.ctcp_replies = false;
+    assert!(wires(&feed(&mut s, query)).is_empty());
+}
+
 #[test]
 fn monitor_presence() {
     let mut s = session();
