@@ -97,8 +97,12 @@ impl Buffer {
     }
 
     pub fn remove_reaction(&mut self, msgid: &str, emoji: &str, nick: &str) {
-        let Some(list) = self.reactions.get_mut(msgid) else { return };
-        let Some(pos) = list.iter().position(|(e, _)| e == emoji) else { return };
+        let Some(list) = self.reactions.get_mut(msgid) else {
+            return;
+        };
+        let Some(pos) = list.iter().position(|(e, _)| e == emoji) else {
+            return;
+        };
         let nicks = &mut list[pos].1;
         let before = nicks.len();
         nicks.retain(|n| !n.eq_ignore_ascii_case(nick));
@@ -648,7 +652,10 @@ impl App {
                 from,
                 control,
             } => {
-                if let Some(text) = self.transfers.control(network, &from, control, &self.engine) {
+                if let Some(text) = self
+                    .transfers
+                    .control(network, &from, control, &self.engine)
+                {
                     self.local_line(network, Some(from), LineKind::Server, &text);
                 }
             }
@@ -1474,7 +1481,11 @@ impl App {
         let Some(b) = self.current() else { return };
         let Some(target) = b.name.clone() else { return };
         let net = b.network;
-        let me = self.networks.get(&net).map(|n| n.nick.clone()).unwrap_or_default();
+        let me = self
+            .networks
+            .get(&net)
+            .map(|n| n.nick.clone())
+            .unwrap_or_default();
         let remove = b.has_reaction(msgid, emoji, &me);
         if !self.relays_tag(net, "draft/react") && !self.told_no_reactions.contains(&net) {
             self.told_no_reactions.push(net);

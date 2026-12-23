@@ -55,7 +55,10 @@ impl App {
     pub fn switcher_matches(&self, query: &str) -> Vec<usize> {
         let mut scored: Vec<(i32, usize)> = (0..self.buffers.len())
             .filter_map(|i| {
-                let own = self.buffers[i].name.as_deref().and_then(|n| score(query, n));
+                let own = self.buffers[i]
+                    .name
+                    .as_deref()
+                    .and_then(|n| score(query, n));
                 let full = score(query, &self.switcher_label(i));
                 let s = match (own, full) {
                     (Some(a), _) => a + 50,

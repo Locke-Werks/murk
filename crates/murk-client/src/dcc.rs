@@ -280,7 +280,13 @@ impl Transfers {
             rx
         });
         let engine = engine.clone();
-        let local_name = self.list.iter().find(|t| t.id == id).unwrap().filename.clone();
+        let local_name = self
+            .list
+            .iter()
+            .find(|t| t.id == id)
+            .unwrap()
+            .filename
+            .clone();
         let dest2 = dest.clone();
         tokio::spawn(async move {
             let _ = tx.send((id, Update::Active));
@@ -603,7 +609,10 @@ mod tests {
     #[test]
     fn resume_point_rules() {
         // Our own partial resumes where it stopped.
-        assert_eq!(resume_point(None, Some(400), Some(1000)), Some((400, false)));
+        assert_eq!(
+            resume_point(None, Some(400), Some(1000)),
+            Some((400, false))
+        );
         // A short file of the final name is adopted as the partial.
         assert_eq!(resume_point(Some(400), None, Some(1000)), None);
         // Complete, oversized, empty, unknown size, or ambiguous: start fresh.
@@ -616,7 +625,10 @@ mod tests {
         assert_eq!(resume_point(None, None, Some(1000)), None);
         // Past 4 GiB the offset is still exact; only the acks wrap.
         let big = (5u64 << 30) + 3;
-        assert_eq!(resume_point(None, Some(big), Some(6 << 30)), Some((big, false)));
+        assert_eq!(
+            resume_point(None, Some(big), Some(6 << 30)),
+            Some((big, false))
+        );
     }
 
     #[test]

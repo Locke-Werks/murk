@@ -496,13 +496,13 @@ fn upload_ready(app: &App) -> bool {
 fn upload_target(app: &App) -> Result<(String, murk_media::upload::Auth), String> {
     use murk_media::upload::Auth;
     let filehost = active_filehost(app);
-    if let Some((url, name)) = &filehost {
-        if let Some((user, password)) = plain_login(app, name) {
-            let pass = password
-                .resolve()
-                .map_err(|e| format!("Could not read the {name} password: {e}"))?;
-            return Ok((url.clone(), Auth::Basic { user, pass }));
-        }
+    if let Some((url, name)) = &filehost
+        && let Some((user, password)) = plain_login(app, name)
+    {
+        let pass = password
+            .resolve()
+            .map_err(|e| format!("Could not read the {name} password: {e}"))?;
+        return Ok((url.clone(), Auth::Basic { user, pass }));
     }
     let Some(endpoint) = app
         .config
@@ -1219,7 +1219,10 @@ impl qobject::Controller {
     pub fn preview_html(&self, text: &QString) -> QString {
         let text = text.to_string();
         let mirc = text.chars().any(|c| {
-            matches!(c, '\x02' | '\x03' | '\x04' | '\x11' | '\x16' | '\x1d' | '\x1e' | '\x1f')
+            matches!(
+                c,
+                '\x02' | '\x03' | '\x04' | '\x11' | '\x16' | '\x1d' | '\x1e' | '\x1f'
+            )
         });
         if text.starts_with('/') || !(mirc || murk_proto::markdown::has_markup(&text)) {
             return QString::default();

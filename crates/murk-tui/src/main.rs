@@ -185,7 +185,16 @@ async fn run(
         // above all) flickers through its cleared area. Terminals that do not know
         // the mode ignore it.
         let _ = execute!(std::io::stdout(), BeginSynchronizedUpdate);
-        terminal.draw(|f| ui::draw(f, app, &mut media, &mut hits, tz_offset, updater.notice.as_deref()))?;
+        terminal.draw(|f| {
+            ui::draw(
+                f,
+                app,
+                &mut media,
+                &mut hits,
+                tz_offset,
+                updater.notice.as_deref(),
+            )
+        })?;
         // Graphics are not cells: a picture that moved or vanished leaves its old
         // pixels behind until something paints over them. Repaint everything then.
         if media.drawn != last_drawn {
@@ -193,7 +202,16 @@ async fn run(
             last_drawn = media.drawn.clone();
             if moved {
                 terminal.clear()?;
-                terminal.draw(|f| ui::draw(f, app, &mut media, &mut hits, tz_offset, updater.notice.as_deref()))?;
+                terminal.draw(|f| {
+                    ui::draw(
+                        f,
+                        app,
+                        &mut media,
+                        &mut hits,
+                        tz_offset,
+                        updater.notice.as_deref(),
+                    )
+                })?;
             }
         }
         let _ = execute!(std::io::stdout(), EndSynchronizedUpdate);

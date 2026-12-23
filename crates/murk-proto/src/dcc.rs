@@ -212,7 +212,10 @@ mod tests {
     fn parses_resume_and_accept() {
         let c = parse_control("RESUME file.bin 5000 1024").unwrap();
         assert_eq!(c.kind, DccControlKind::Resume);
-        assert_eq!((c.filename.as_str(), c.port, c.position), ("file.bin", 5000, 1024));
+        assert_eq!(
+            (c.filename.as_str(), c.port, c.position),
+            ("file.bin", 5000, 1024)
+        );
         assert_eq!(c.token, None);
 
         let c = parse_control("ACCEPT \"my file.zip\" 0 4294967296 tok1").unwrap();

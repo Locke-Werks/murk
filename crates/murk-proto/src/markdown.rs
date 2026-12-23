@@ -35,12 +35,12 @@ fn convert(c: &[char], out: &mut String) {
     let mut i = 0;
     while i < c.len() {
         // Code spans are rendered by the view; copy them verbatim.
-        if c[i] == '`' {
-            if let Some(len) = c[i + 1..].iter().position(|&x| x == '`') {
-                out.extend(&c[i..i + len + 2]);
-                i += len + 2;
-                continue;
-            }
+        if c[i] == '`'
+            && let Some(len) = c[i + 1..].iter().position(|&x| x == '`')
+        {
+            out.extend(&c[i..i + len + 2]);
+            i += len + 2;
+            continue;
         }
         // A URL runs to the next whitespace and is never formatted.
         if (i == 0 || c[i - 1].is_whitespace()) && starts_with(&c[i..], "http") {

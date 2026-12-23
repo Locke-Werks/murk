@@ -422,7 +422,11 @@ fn draw_switcher(f: &mut Frame, app: &App, area: Rect, theme: &Theme) {
             if n == sw.sel {
                 style = style.bg(theme.bar_bg).add_modifier(Modifier::BOLD);
             }
-            let unread = if b.unread > 0 { format!(" {}", b.unread) } else { String::new() };
+            let unread = if b.unread > 0 {
+                format!(" {}", b.unread)
+            } else {
+                String::new()
+            };
             ListItem::new(Line::from(vec![
                 Span::styled(app.switcher_label(i), style),
                 Span::styled(unread, Style::default().fg(theme.dim)),
@@ -431,7 +435,11 @@ fn draw_switcher(f: &mut Frame, app: &App, area: Rect, theme: &Theme) {
         .collect();
     f.render_widget(
         List::new(items),
-        Rect { y: inner.y + 1, height: inner.height - 1, ..inner },
+        Rect {
+            y: inner.y + 1,
+            height: inner.height - 1,
+            ..inner
+        },
     );
     f.set_cursor_position((inner.x + prompt.width() as u16, inner.y));
 }
