@@ -32,7 +32,7 @@ jobs:
         shell: pwsh
         run: |
           $env:QMAKE = "$env:QT_ROOT_DIR\bin\qmake.exe"
-          cargo build --release -p murk-gui -p murk-tui
+          cargo build --release -p murk-gui -p murk-tui -p murk-mcp
 
       - name: Test
         shell: pwsh
@@ -45,7 +45,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path stage | Out-Null
-          Copy-Item target/release/murk-gui.exe, target/release/murk.exe, LICENSE stage/
+          Copy-Item target/release/murk-gui.exe, target/release/murk.exe, target/release/murk-mcp.exe, LICENSE stage/
           & "$env:QT_ROOT_DIR\bin\windeployqt.exe" --release --no-translations `
             --qmldir crates/murk-gui/qml stage/murk-gui.exe
           if ($LASTEXITCODE -ne 0) { throw "windeployqt failed" }
@@ -144,7 +144,7 @@ jobs:
       - name: Build and test
         run: |
           export QMAKE="$QT_ROOT_DIR/bin/qmake"
-          cargo build --release -p murk-gui -p murk-tui
+          cargo build --release -p murk-gui -p murk-tui -p murk-mcp
           cargo test --release --workspace
 
       - name: AppImage
@@ -210,6 +210,7 @@ jobs:
           ./linuxdeploy-x86_64.AppImage --appdir AppDir --output appimage
           mv Murk*.AppImage "Murk-$ver-x86_64.AppImage"
           cp target/release/murk "murk-$ver-linux-x86_64"
+          cp target/release/murk-mcp "murk-mcp-$ver-linux-x86_64"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -217,6 +218,7 @@ jobs:
           path: |
             Murk-*.AppImage
             murk-*-linux-x86_64
+            murk-mcp-*-linux-x86_64
 
   # macOS: built, signed, notarized and stapled here; there is no Mac to test on,
   # so the release notes say it is untested. arm64 only (macos-26 is Apple Silicon).

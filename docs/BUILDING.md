@@ -1,11 +1,12 @@
 # Building Murk
 
-Murk is a Cargo workspace with two programs:
+Murk is a Cargo workspace with three programs:
 
 | Program    | Crate      | Needs Qt |
 |------------|------------|----------|
 | `murk-gui` | `murk-gui` | yes      |
 | `murk`     | `murk-tui` | no       |
+| `murk-mcp` | `murk-mcp` | no       |
 
 Everything else is plain Rust plus three C libraries that are compiled from
 source during the build (Lua 5.4 for scripting, SQLite for the log, and `ring`

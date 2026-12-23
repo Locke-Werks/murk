@@ -62,6 +62,12 @@ name = "murk-gui.exe"
 restart_manager = true
 fail = "Close Murk before installing."
 
+[[preflight]]
+type = "process_not_running"
+name = "murk-mcp.exe"
+restart_manager = true
+fail = "Stop the murk-mcp agent before installing."
+
 [[actions]]
 type   = "shortcut"
 target = "{InstallDir}\\murk-gui.exe"

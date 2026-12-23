@@ -57,6 +57,9 @@ QMAKE=/path/to/Qt/6.8.3/<kit>/bin/qmake cargo build --release
 This produces `target/release/murk-gui` and `target/release/murk`. The terminal
 client alone needs no Qt: `cargo build --release -p murk-tui`.
 
+It also produces `murk-mcp`, a chat-only MCP server that lets a Claude Code
+session take part in chosen channels: see [docs/MCP.md](docs/MCP.md).
+
 [docs/BUILDING.md](docs/BUILDING.md) covers Windows, Linux and macOS from a
 clean machine: installing the compilers, Rust and Qt, building, running from
 the build tree, and packaging. Tagged releases build a signed Windows installer,
