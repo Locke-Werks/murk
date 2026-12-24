@@ -38,6 +38,10 @@ const SASL_CHUNK: usize = 400;
 /// Start of the disconnect detail when `sasl_required` ended the connection.
 pub const SASL_REQUIRED: &str = "SASL login did not succeed";
 
+/// Marks a `WHO <channel> %tnfa,<token>` query whose replies fill in the
+/// member list instead of being shown.
+pub const WHO_TOKEN: &str = "627";
+
 #[derive(Debug, Default)]
 pub struct Output {
     pub send: Vec<Message>,
@@ -483,6 +487,19 @@ impl Session {
                     network: self.id,
                     channel: chan,
                 });
+            }
+            "354" if p(1) == WHO_TOKEN && m.params.len() == 5 => {
+                let (flags, account) = (p(3).to_string(), p(4).to_string());
+                let bot = self.state.isupport.get("BOT").flatten().map(str::to_string);
+                self.update_member(
+                    p(2),
+                    |mem| {
+                        mem.away = flags.starts_with('G');
+                        mem.bot = bot.as_deref().is_some_and(|b| flags.contains(b));
+                        mem.account = Some(account.clone()).filter(|a| a != "0" && a != "*");
+                    },
+                    &mut out,
+                )
             }
             "MODE" => self.on_mode(m, &src, &mut out),
             "AWAY" => self.update_member(&src, |mem| mem.away = m.param(0).is_some(), &mut out),

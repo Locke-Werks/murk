@@ -2456,6 +2456,7 @@ dependencies = [
 name = "murk-mcp"
 version = "0.7.0"
 dependencies = [
+ "chrono",
  "dirs",
  "embed-resource",
  "keyring",

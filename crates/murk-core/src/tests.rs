@@ -444,3 +444,24 @@ fn whois_is_collected_into_one_event() {
     let out = feed(&mut s, ":srv 301 murk bob :brb");
     assert!(!out.events.iter().any(|e| matches!(e, Event::Whois { .. })));
 }
+
+#[test]
+fn a_marked_who_fills_in_the_member_list() {
+    let mut s = session();
+    register(&mut s);
+    feed(&mut s, ":srv 005 murk BOT=B WHOX :are supported");
+    feed(&mut s, ":murk!m@h JOIN #a");
+    feed(&mut s, ":srv 353 murk = #a :murk alice bob");
+    feed(&mut s, ":srv 366 murk #a :end");
+    let out = feed(&mut s, ":srv 354 murk 627 alice G@ al");
+    assert!(lines(&out).is_empty());
+    feed(&mut s, ":srv 354 murk 627 bob HB 0");
+    let members = &s.state.channel("#a").unwrap().members;
+    let (alice, bob) = (&members["alice"], &members["bob"]);
+    assert!(alice.away && !alice.bot);
+    assert_eq!(alice.account.as_deref(), Some("al"));
+    assert!(!bob.away && bob.bot && bob.account.is_none());
+    // Anyone else's query is still shown.
+    let out = feed(&mut s, ":srv 354 murk 1 alice G al");
+    assert_eq!(lines(&out).len(), 1);
+}

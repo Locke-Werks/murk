@@ -11,6 +11,8 @@ pub enum ReplyPolicy {
     Addressed,
     /// Every message from an accepted sender wakes it.
     All,
+    /// The agent hears everything in batches and decides whether to speak.
+    Social,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -38,6 +40,8 @@ pub struct Config {
     pub ignore: Vec<String>,
     #[serde(default)]
     pub limits: Limits,
+    #[serde(default)]
+    pub social: Social,
     #[serde(default)]
     pub agent: Agent,
 }
@@ -68,6 +72,86 @@ impl Default for Limits {
             wakes_per_sender: 8,
             mute_seconds: 300,
         }
+    }
+}
+
+/// Used only when `reply_policy` is social.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Social {
+    /// Silence after which collected messages are delivered.
+    pub lull_seconds: u64,
+    /// Longest a message waits when the silence never comes.
+    pub max_wait_seconds: u64,
+    /// Sends per channel per ten minutes in answer to talk that did not
+    /// address the agent.
+    pub unaddressed_replies: usize,
+    /// Offer the agent a chance to start a conversation now and then.
+    pub openers: bool,
+    /// Random time between two chances in a channel.
+    pub opener_min_minutes: u64,
+    pub opener_max_minutes: u64,
+    /// How long a channel must have been silent first.
+    pub opener_quiet_minutes: u64,
+    /// All channels together, over any 24 hours.
+    pub openers_per_day: usize,
+    /// Local time without openers.
+    pub quiet_hours: QuietHours,
+}
+
+impl Default for Social {
+    fn default() -> Self {
+        Social {
+            lull_seconds: 6,
+            max_wait_seconds: 40,
+            unaddressed_replies: 15,
+            openers: true,
+            opener_min_minutes: 120,
+            opener_max_minutes: 360,
+            opener_quiet_minutes: 45,
+            openers_per_day: 4,
+            quiet_hours: QuietHours(Some((23 * 60, 8 * 60))),
+        }
+    }
+}
+
+/// Start and end in minutes after midnight, written "23:00-08:00". The end is
+/// not included. Empty text means none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "String")]
+pub struct QuietHours(Option<(u16, u16)>);
+
+impl QuietHours {
+    pub fn contains(&self, minute: u16) -> bool {
+        match self.0 {
+            None => false,
+            Some((from, to)) if from < to => (from..to).contains(&minute),
+            Some((from, to)) => minute >= from || minute < to,
+        }
+    }
+}
+
+impl TryFrom<String> for QuietHours {
+    type Error = String;
+
+    fn try_from(s: String) -> Result<Self, String> {
+        if s.is_empty() {
+            return Ok(QuietHours(None));
+        }
+        let time = |t: &str| -> Option<u16> {
+            let (h, m) = t.split_once(':')?;
+            let digits = |x: &str| x.len() == 2 && x.bytes().all(|b| b.is_ascii_digit());
+            if !digits(h) || !digits(m) {
+                return None;
+            }
+            let (h, m): (u16, u16) = (h.parse().ok()?, m.parse().ok()?);
+            (h < 24 && m < 60).then_some(h * 60 + m)
+        };
+        s.split_once('-')
+            .and_then(|(a, b)| Some((time(a)?, time(b)?)))
+            .filter(|(a, b)| a != b)
+            .map(|r| QuietHours(Some(r)))
+            .ok_or_else(|| "quiet_hours must look like \"23:00-08:00\", or be empty".into())
     }
 }
 
@@ -177,6 +261,30 @@ impl Config {
         }
         if l.mute_seconds > 86_400 {
             return Err("limits.mute_seconds must be at most 86400".into());
+        }
+        let s = &self.social;
+        if !(1..=60).contains(&s.lull_seconds) {
+            return Err("social.lull_seconds must be 1 to 60".into());
+        }
+        if !(s.lull_seconds..=300).contains(&s.max_wait_seconds) {
+            return Err("social.max_wait_seconds must be lull_seconds to 300".into());
+        }
+        if !(1..=60).contains(&s.unaddressed_replies) {
+            return Err("social.unaddressed_replies must be 1 to 60".into());
+        }
+        if !(10..=10_080).contains(&s.opener_min_minutes) {
+            return Err("social.opener_min_minutes must be 10 to 10080".into());
+        }
+        if !(s.opener_min_minutes..=10_080).contains(&s.opener_max_minutes) {
+            return Err("social.opener_max_minutes must be opener_min_minutes to 10080".into());
+        }
+        if !(5..=1440).contains(&s.opener_quiet_minutes) {
+            return Err("social.opener_quiet_minutes must be 5 to 1440".into());
+        }
+        if !(1..=24).contains(&s.openers_per_day) {
+            return Err(
+                "social.openers_per_day must be 1 to 24; use openers = false for none".into(),
+            );
         }
         Ok(())
     }

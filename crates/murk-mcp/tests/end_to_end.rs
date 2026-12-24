@@ -91,8 +91,15 @@ fn answer(line: &str, accept_login: bool) -> Vec<String> {
         l if l.starts_with("AUTHENTICATE") => s(&[":srv 904 * :SASL authentication failed"]),
         "CAP END" => s(&[
             ":srv 001 helper :hi",
-            ":srv 005 helper CASEMAPPING=ascii CHANTYPES=# PREFIX=(ov)@+ :ok",
+            ":srv 005 helper CASEMAPPING=ascii CHANTYPES=# PREFIX=(ov)@+ WHOX :ok",
         ]),
+        l if l.starts_with("WHO ") => {
+            let c = l.split(' ').nth(1).unwrap();
+            vec![
+                ":srv 354 helper 627 alice G@ alice".to_string(),
+                format!(":srv 315 helper {c} :End of WHO list"),
+            ]
+        }
         "JOIN #one,#two" => ["#one", "#two"]
             .iter()
             .flat_map(|c| {
@@ -120,9 +127,13 @@ struct Mcp {
 
 impl Mcp {
     fn start(dir: &Path, port: u16) -> Mcp {
+        Mcp::start_with(dir, port, "")
+    }
+
+    fn start_with(dir: &Path, port: u16, extra: &str) -> Mcp {
         let config = dir.join("config.toml");
         let text = format!(
-            "host = \"127.0.0.1\"\nport = {port}\ntls = false\naccount = \"helper\"\nchannels = [\"#one\", \"#two\"]\n"
+            "host = \"127.0.0.1\"\nport = {port}\ntls = false\naccount = \"helper\"\nchannels = [\"#one\", \"#two\"]\n{extra}"
         );
         std::fs::write(&config, text).unwrap();
         let mut child = Command::new(env!("CARGO_BIN_EXE_murk-mcp"))
@@ -290,6 +301,50 @@ fn login_join_push_wait_and_answer_in_two_channels() {
     let r = mcp.request("resources/list", json!({}));
     assert_eq!(r["error"]["code"], -32601);
     mcp.assert_no_secret();
+}
+
+#[test]
+fn social_batches_reach_both_kinds_of_delivery() {
+    let dir = tempfile::tempdir().unwrap();
+    let irc = Irc::start(true);
+    let extra = "reply_policy = \"social\"\n[social]\nlull_seconds = 1\n";
+    let mut mcp = Mcp::start_with(dir.path(), irc.port, extra);
+    assert_eq!(irc.expect("WHO"), "WHO #one %tnfa,627");
+    assert_eq!(irc.expect("WHO"), "WHO #two %tnfa,627");
+    // The answer says who is logged in and who is away.
+    loop {
+        let (_, text) = mcp.tool("list_members", json!({ "channel": "#two" }));
+        if text.contains("\"account\":\"alice\"") {
+            assert!(text.contains("\"away\":true"), "{text}");
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let (err, text) = mcp.tool("send_message", json!({ "channel": "#one", "text": "x" }));
+    assert!(err && text.contains("not your turn"), "{text}");
+    let args = json!({ "name": "wait_for_messages", "arguments": { "timeout_seconds": 20 } });
+    let waiting = mcp.post("tools/call", args);
+    irc.send("@account=will :will!w@h PRIVMSG #one :guess what");
+    irc.send("@account=will :will!w@h PRIVMSG #one :I got the job");
+    let note = mcp.notification();
+    assert_eq!(
+        note["content"],
+        "m1 will: guess what\nm2 will: I got the job"
+    );
+    assert_eq!(note["meta"]["kind"], "messages");
+    assert_eq!(note["meta"]["channel"], "#one");
+    assert_eq!(note["meta"]["addressed"], "false");
+    let r = mcp.find(|v| v["id"] == waiting);
+    let r: Value =
+        serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(r["event"], "messages");
+    assert_eq!(r["channel"], "#one");
+    assert_eq!(r["messages"].as_array().unwrap().len(), 2);
+    let args = json!({ "channel": "#one", "text": "no way, congrats!" });
+    assert!(!mcp.tool("send_message", args).0);
+    assert_eq!(irc.expect("PRIVMSG"), "PRIVMSG #one :no way, congrats!");
+    assert!(mcp.skipped.is_empty(), "{:?}", mcp.skipped);
 }
 
 #[test]

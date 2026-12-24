@@ -10,4 +10,5 @@ pub mod irc;
 pub mod launch;
 pub mod secret;
 pub mod server;
+pub mod social;
 pub mod tools;

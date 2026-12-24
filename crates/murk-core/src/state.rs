@@ -12,6 +12,8 @@ pub struct Member {
     pub host: Option<String>,
     pub account: Option<String>,
     pub away: bool,
+    /// Known only after a `WHO` with `WHO_TOKEN`.
+    pub bot: bool,
 }
 
 impl Member {

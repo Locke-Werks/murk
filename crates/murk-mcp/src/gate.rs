@@ -1,6 +1,7 @@
 //! What reaches the agent and what the agent may send. No I/O.
 
 use crate::config::{Config, ReplyPolicy};
+use crate::social::{Clock, Social, Wake};
 use murk_core::{Command, NetworkState};
 use murk_proto::{Message, ctcp};
 use serde::Serialize;
@@ -43,6 +44,10 @@ pub struct Gate {
     allowance: HashMap<String, (usize, Instant)>,
     sent: VecDeque<Instant>,
     senders: HashMap<String, Sender>,
+    /// Set for the social policy, which replaces `allowance` and `senders`.
+    social: Option<Social>,
+    /// Deliveries for `wait_for_messages` under the social policy.
+    ready: VecDeque<Wake>,
 }
 
 #[derive(Default)]
@@ -84,6 +89,8 @@ fn names(text: &str, nick: &str) -> bool {
 impl Gate {
     pub fn new(cfg: Config) -> Self {
         Gate {
+            social: (cfg.reply_policy == ReplyPolicy::Social).then(|| Social::new(&cfg)),
+            ready: VecDeque::new(),
             cfg,
             next_id: 1,
             recent: VecDeque::new(),
@@ -107,7 +114,7 @@ impl Gate {
     }
 
     /// Filter one line from the server. Returns the message when it should wake
-    /// the agent.
+    /// the agent now. Under the social policy that is never: `tick` delivers.
     pub fn receive(
         &mut self,
         m: &Message,
@@ -150,12 +157,11 @@ impl Gate {
         {
             return None;
         }
-        let known = account
-            .as_deref()
-            .is_some_and(|a| self.cfg.allow_accounts.iter().any(|x| is(x, a)));
-        if !self.cfg.allow_accounts.is_empty() && !known
-            || self.cfg.require_account && account.is_none()
-        {
+        if let Some(s) = &mut self.social {
+            // Talk from someone we do not listen to still breaks a silence.
+            s.touch(&channel, now);
+        }
+        if !self.accepted(account.as_deref(), state) {
             return None;
         }
 
@@ -195,6 +201,13 @@ impl Gate {
             return None;
         }
         let key = state.fold(account.as_deref().unwrap_or(&sender));
+        if let Some(s) = &mut self.social {
+            s.hear(msg, &key, now);
+            // Too late to be the one who breaks the silence.
+            self.ready
+                .retain(|w| !matches!(w, Wake::Opener { channel: c } if *c == channel));
+            return None;
+        }
         if self.muted(&key, now) {
             return None;
         }
@@ -211,6 +224,89 @@ impl Gate {
             self.dropped += 1;
         }
         Some(msg)
+    }
+
+    /// Whether the account rules let this sender through.
+    fn accepted(&self, account: Option<&str>, state: &NetworkState) -> bool {
+        let allow = &self.cfg.allow_accounts;
+        match account {
+            Some(a) => allow.is_empty() || allow.iter().any(|x| state.fold(x) == state.fold(a)),
+            None => allow.is_empty() && !self.cfg.require_account,
+        }
+    }
+
+    /// Whether someone the agent listens to is in the channel and not away.
+    fn someone_present(&self, channel: &str, state: &NetworkState) -> bool {
+        let is = |a: &str, b: &str| state.fold(a) == state.fold(b);
+        state.channel(channel).is_some_and(|c| {
+            c.members.values().any(|m| {
+                let account = m.account.as_deref();
+                let listed = |n: &str| self.cfg.ignore.iter().any(|i| is(i, n));
+                !m.away
+                    && !m.bot
+                    && !state.is_me(&m.nick)
+                    && !account.is_some_and(|a| is(a, &self.cfg.account) || listed(a))
+                    && !listed(&m.nick)
+                    && self.accepted(account, state)
+            })
+        })
+    }
+
+    /// Everything due under the social policy, in the order to deliver it.
+    /// `roll` returns numbers from 0 to 1.
+    pub fn tick(
+        &mut self,
+        state: &NetworkState,
+        clock: Clock,
+        roll: &mut dyn FnMut() -> f64,
+    ) -> Vec<Wake> {
+        let Some(mut social) = self.social.take() else {
+            return Vec::new();
+        };
+        let wakes = social.tick(clock, &|c| self.someone_present(c, state), roll);
+        self.social = Some(social);
+        for w in &wakes {
+            self.queue(w);
+        }
+        wakes
+    }
+
+    fn queue(&mut self, wake: &Wake) {
+        if let Wake::Batch { channel, messages } = wake {
+            let waiting = self.ready.iter_mut().find_map(|w| match w {
+                Wake::Batch {
+                    channel: c,
+                    messages: m,
+                } if c == channel => Some(m),
+                _ => None,
+            });
+            // Not fetched yet: one wake-up, not two.
+            if let Some(m) = waiting {
+                m.extend(messages.iter().cloned());
+                let over = m.len().saturating_sub(PENDING);
+                m.drain(..over);
+                self.dropped += over as u64;
+                return;
+            }
+        }
+        self.ready.push_back(wake.clone());
+    }
+
+    /// The next delivery for `wait_for_messages` under the social policy, and
+    /// how many messages were lost to the size cap. One channel at a time.
+    pub fn take_wake(&mut self, now: Instant) -> (Option<Wake>, u64) {
+        let social = &self.social;
+        self.ready.retain(|w| match w {
+            Wake::Opener { channel } => {
+                social.as_ref().is_some_and(|s| s.opener_open(channel, now))
+            }
+            _ => true,
+        });
+        (self.ready.pop_front(), std::mem::take(&mut self.dropped))
+    }
+
+    pub fn policy(&self) -> ReplyPolicy {
+        self.cfg.reply_policy
     }
 
     /// Count a wake-up. A sender who causes too many is ignored for a while,
@@ -259,7 +355,7 @@ impl Gate {
     }
 
     pub fn has_pending(&self) -> bool {
-        !self.pending.is_empty()
+        !self.pending.is_empty() || !self.ready.is_empty()
     }
 
     pub fn recent(
@@ -412,7 +508,23 @@ impl Gate {
             .filter(|t| now - **t < Duration::from_secs(60))
             .count();
         if last_minute >= l.messages_per_minute || self.sent.len() >= l.messages_per_hour {
-            return Err("rate limit reached; do not retry, wait for the next message".into());
+            return Err(match self.social {
+                Some(_) => {
+                    "you have been talking a lot; do not retry, sit back and let the others talk"
+                }
+                None => "rate limit reached; do not retry, wait for the next message",
+            }
+            .into());
+        }
+        if let Some(s) = &mut self.social {
+            if !s.spend(channel, now) {
+                return Err(
+                    "not your turn here: you have said enough for now, or nothing new was said. Do not retry, just listen"
+                        .into(),
+                );
+            }
+            self.sent.push_back(now);
+            return Ok(());
         }
         match self.allowance.get_mut(&state.fold(channel)) {
             Some((left, until)) if *left > 0 && *until > now => *left -= 1,

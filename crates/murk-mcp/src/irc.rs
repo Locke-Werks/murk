@@ -1,11 +1,14 @@
 //! The connection: murk-core underneath, the gate on top.
 
-use crate::config::Config;
-use crate::gate::{ChatMessage, Gate};
+use crate::config::{Config, ReplyPolicy};
+use crate::gate::Gate;
 use crate::secret;
-use murk_core::session::SASL_REQUIRED;
+use crate::social::{Clock, Wake};
+use chrono::Timelike;
+use murk_core::session::{SASL_REQUIRED, WHO_TOKEN};
 use murk_core::{Command, ConnState, Engine, Event, NetworkConfig, NetworkId, NetworkState, Sasl};
 use serde::Serialize;
+use std::hash::{BuildHasher, Hasher, RandomState};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -15,6 +18,14 @@ const BACKOFF_MIN: Duration = Duration::from_secs(5);
 const BACKOFF_MAX: Duration = Duration::from_secs(300);
 /// A connection that lasted this long clears the backoff.
 const STABLE: Duration = Duration::from_secs(300);
+/// How often the social policy looks for something due.
+const TICK: Duration = Duration::from_millis(250);
+
+/// A random number from 0 to 1. The standard library seeds each `RandomState`
+/// differently, which is plenty for picking a time.
+fn roll() -> f64 {
+    RandomState::new().build_hasher().finish() as f64 / u64::MAX as f64
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct MemberInfo {
@@ -50,7 +61,7 @@ impl Irc {
         })
     }
 
-    pub fn start(self: &Arc<Self>, config_path: PathBuf, push: mpsc::UnboundedSender<ChatMessage>) {
+    pub fn start(self: &Arc<Self>, config_path: PathBuf, push: mpsc::UnboundedSender<Wake>) {
         if secret::recently_refused(&config_path) {
             self.set_status(
                 false,
@@ -81,8 +92,37 @@ impl Irc {
         let events = self.engine.subscribe();
         let id = self.engine.add_network(n);
         *self.network.lock().unwrap() = Some(id);
+        if self.cfg.reply_policy == ReplyPolicy::Social {
+            let (me, push) = (self.clone(), push.clone());
+            tokio::spawn(async move { me.pace(push).await });
+        }
         let me = self.clone();
         tokio::spawn(async move { me.run(id, events, config_path, push).await });
+    }
+
+    /// Hand over what the social policy decides is due.
+    async fn pace(&self, push: mpsc::UnboundedSender<Wake>) {
+        loop {
+            tokio::time::sleep(TICK).await;
+            // An answer could not be sent, so it can wait for the connection.
+            if !self.status().0 {
+                continue;
+            }
+            let state = self.state();
+            let local = chrono::Local::now();
+            let clock = Clock {
+                now: Instant::now(),
+                minute: (local.hour() * 60 + local.minute()) as u16,
+            };
+            let due = self.gate.lock().unwrap().tick(&state, clock, &mut roll);
+            if due.is_empty() {
+                continue;
+            }
+            for w in due {
+                let _ = push.send(w);
+            }
+            self.changed.notify_waiters();
+        }
     }
 
     async fn run(
@@ -90,7 +130,7 @@ impl Irc {
         id: NetworkId,
         mut events: broadcast::Receiver<Event>,
         config_path: PathBuf,
-        push: mpsc::UnboundedSender<ChatMessage>,
+        push: mpsc::UnboundedSender<Wake>,
     ) {
         let mut backoff = BACKOFF_MIN;
         // Whether credentials went out on this connection without a verdict yet.
@@ -119,13 +159,25 @@ impl Irc {
                         secret::clear_refusal(&config_path);
                     }
                     let state = self.state();
+                    // The name list says neither who is away nor who is logged
+                    // in, and openers depend on both.
+                    if msg.command == "366"
+                        && self.cfg.reply_policy == ReplyPolicy::Social
+                        && state.isupport.get("WHOX").is_some()
+                        && let Some(channel) = msg
+                            .param(1)
+                            .and_then(|c| self.gate.lock().unwrap().allowed_channel(c, &state))
+                    {
+                        let who = format!("WHO {channel} %tnfa,{WHO_TOKEN}");
+                        self.engine.send(id, Command::Raw(who));
+                    }
                     let woke = self
                         .gate
                         .lock()
                         .unwrap()
                         .receive(&msg, &state, Instant::now());
                     if let Some(m) = woke {
-                        let _ = push.send(m);
+                        let _ = push.send(Wake::Message(m));
                         self.changed.notify_waiters();
                     }
                 }

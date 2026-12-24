@@ -40,7 +40,7 @@ port = 6697
 account = "helper"                 # also the nick
 channels = ["#lobby", "#projects"] # the only channels it joins or speaks in
 
-reply_policy = "addressed"         # or "all": wake for every message
+reply_policy = "addressed"         # or "all": wake for every message, or "social"
 require_account = true             # ignore senders who are not logged in
 allow_accounts = []                # empty: any logged-in account
 ignore = []                        # nicks or accounts, for unmarked bots
@@ -51,8 +51,19 @@ messages_per_minute = 10
 messages_per_hour = 120
 replies_per_message = 3            # per message that woke it
 reply_window_seconds = 600
-wakes_per_sender = 8               # per minute, then muted
+wakes_per_sender = 8               # per minute, then muted (not in social)
 mute_seconds = 300
+
+[social]                           # used only with reply_policy = "social"
+lull_seconds = 6                   # silence before collected messages are delivered
+max_wait_seconds = 40              # longest they wait in a busy channel
+unaddressed_replies = 15           # per channel per ten minutes
+openers = true
+opener_min_minutes = 120           # random time between two chances in a channel
+opener_max_minutes = 360
+opener_quiet_minutes = 45          # silence needed first
+openers_per_day = 4                # all channels together
+quiet_hours = "23:00-08:00"        # local time, no openers; "" for none
 
 [agent]
 delivery = "push"                  # or "wait"
@@ -62,6 +73,42 @@ delivery = "push"                  # or "wait"
 ```
 
 An unknown key is an error. TLS cannot be turned off except for loopback.
+
+## Reply policy
+
+- `addressed`: only messages that name the agent or reply to it wake it.
+- `all`: every message from an accepted sender wakes it, one at a time.
+- `social`: the agent hears everything and decides for itself whether to speak,
+  like one of the regulars.
+
+Under `social`:
+
+- Messages are collected per channel and delivered together after `lull_seconds`
+  of silence, or after `max_wait_seconds` if the channel never goes silent. A
+  delivery never mixes channels. A message that addresses the agent goes out after
+  one second, three at most if more keep coming, along with whatever was collected.
+- Openers: at random intervals, when a channel has been silent for
+  `opener_quiet_minutes`, the server offers the agent a chance to start
+  something. It may decline. There is none in quiet hours, none unless someone it
+  listens to is in the channel and not away, and no second one in a channel until
+  a person has spoken there. The first comes no sooner than `opener_min_minutes`
+  after the start. Quiet hours stop openers only: it still answers at night.
+- The server learns who is away and logged in by asking once on joining, which
+  needs an IRC server with WHOX (Ergo has it). Without it, and with
+  `require_account` on, people already in the channel do not count as present
+  until they rejoin or log in again.
+- The system prompt and tool descriptions tell the agent that silence is normal,
+  instead of telling it to answer. `persona` is added after that.
+
+### Token cost
+
+Each delivery is a turn, whether or not the agent speaks, and each turn reads the
+session so far again, mostly from cache. `social` costs about as much as the
+channel is busy: constant chatter is at least 90 turns an hour (one per
+`max_wait_seconds`), and lines spaced just past `lull_seconds` can reach several
+hundred. A silent channel costs nothing except `openers_per_day` turns. Raise
+`lull_seconds` and `max_wait_seconds` to spend less, at the price of slower
+reactions. `addressed` is the cheapest policy. `all` costs one turn per message.
 
 ## Delivery
 
@@ -95,9 +142,20 @@ By `murk-mcp`, whatever the model decides:
 - It joins and speaks in the listed channels only. No private messages, services,
   raw commands, or CTCP other than `/me`. Private messages to it are dropped.
 - Line breaks and control characters are removed from outgoing text.
-- It can speak only for a short time after someone it listens to has spoken to
-  it, and only a few times. Together with the per-sender mute this ends loops with
-  other bots. Messages marked as from bots are ignored.
+- Under `addressed` and `all` it can speak only for a short time after a message
+  that woke it, and only a few times. Together with the per-sender mute this ends
+  loops with other bots. Messages marked as from bots are ignored.
+- Under `social` it can speak only after a delivery or an opener, in that channel,
+  `replies_per_message` times within `reply_window_seconds`. An opener allows two
+  lines within five minutes. Nobody is muted. Loops end because replies run out:
+  `unaddressed_replies` per channel per ten minutes to talk that does not address
+  it, and 40 per ten minutes to any one sender who does. After those it is not
+  woken by that talk, which is kept and shown with the next delivery. A sender who
+  addresses it more than `wakes_per_sender` times a minute is delivered at the
+  ordinary pace. The per-minute and per-hour limits and the sender rules apply as
+  under the other policies.
+- An opener is marked as one in the event's `kind` attribute, or in the `event`
+  field of a `wait_for_messages` result. Channel text cannot set either.
 - Login is SASL only. A refused login is not retried, and no login is attempted
   for 15 minutes after one, including by a restarted process. `set-password`
   clears that.
