@@ -221,6 +221,18 @@ channels = ["#one", "#two"]
     }
 
     #[test]
+    fn one_person_can_address_it_in_two_channels_at_once() {
+        let mut b = Bench::new("");
+        b.hear("alice", "#one", "helper: here");
+        b.hear("alice", "#two", "helper: and here");
+        let woke = b.pass(1, 1);
+        let got: Vec<_> = woke.iter().map(|(_, w)| batch(w).0).collect();
+        assert_eq!(got, ["#one", "#two"]);
+        assert_eq!(b.say("#one"), Ok(()));
+        assert_eq!(b.say("#two"), Ok(()));
+    }
+
+    #[test]
     fn batches_not_yet_fetched_are_joined() {
         let mut b = Bench::new("");
         b.hear("alice", "#one", "first");
