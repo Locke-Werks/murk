@@ -681,6 +681,7 @@ mod tests {
             "Murk-0.4.0-Setup.exe",
             "Murk-0.4.0-macos-arm64.dmg",
             "Murk-0.4.0-x86_64.AppImage",
+            "murk-mcp-0.4.0-linux-x86_64",
             "murk-0.4.0-linux-x86_64",
             "SHA256SUMS",
         ];

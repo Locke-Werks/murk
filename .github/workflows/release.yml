@@ -377,7 +377,7 @@ jobs:
           set -euo pipefail
           find out -type f -exec sha256sum {} + | sed 's#  .*/#  #' | sort -k2 > SHA256SUMS
           cat SHA256SUMS
-          test "$(wc -l < SHA256SUMS)" -eq 4
+          test "$(wc -l < SHA256SUMS)" -eq 5
 
       - name: Publish
         env:
