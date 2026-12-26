@@ -105,6 +105,8 @@ pub enum Piece {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Run {
     pub style: Style,
+    /// To be hidden until the reader asks for it. Only `spoilers` sets it.
+    pub spoiler: bool,
     pub pieces: Vec<Piece>,
 }
 
@@ -112,6 +114,7 @@ pub struct Run {
 pub fn plain(text: impl Into<String>) -> Vec<Run> {
     vec![Run {
         style: Style::default(),
+        spoiler: false,
         pieces: vec![Piece::Text(text.into())],
     }]
 }
@@ -122,9 +125,79 @@ pub fn runs(text: &str) -> Vec<Run> {
         .into_iter()
         .map(|s| Run {
             style: s.style,
+            spoiler: false,
             pieces: pieces(&s.text.replace('\t', "    ")),
         })
         .collect()
+}
+
+const SPOILER: &str = "||";
+
+/// Mark what stands between `||` and `||` as spoilers and take these signs away, for
+/// front ends that can hide it. Signs without a partner stay, and so do those in code.
+pub fn spoilers(runs: Vec<Run>) -> Vec<Run> {
+    // What a sign splits. A web address ends at one that closes a spoiler, as in
+    // `||https://example.org||`, although it could be a part of the address.
+    let mut parts: Vec<(usize, Option<Piece>)> = Vec::new();
+    let mut open = false;
+    for (i, r) in runs.iter().enumerate() {
+        for p in &r.pieces {
+            let (text, link) = match p {
+                Piece::Text(t) => (t.as_str(), false),
+                Piece::Link(t) if open && t.contains(SPOILER) => (t.as_str(), true),
+                _ => {
+                    parts.push((i, Some(p.clone())));
+                    continue;
+                }
+            };
+            for (n, t) in text.split(SPOILER).enumerate() {
+                if n > 0 {
+                    parts.push((i, None));
+                    open = !open;
+                }
+                let t = t.to_string();
+                match link && n == 0 {
+                    _ if t.is_empty() => {}
+                    true => parts.push((i, Some(Piece::Link(t)))),
+                    false => parts.push((i, Some(Piece::Text(t)))),
+                }
+            }
+        }
+    }
+    let mut out: Vec<(usize, Run)> = Vec::new();
+    let mut push = |i: usize, spoiler: bool, piece: Piece| match out.last_mut() {
+        Some((n, r)) if *n == i && r.spoiler == spoiler => match (r.pieces.last_mut(), piece) {
+            (Some(Piece::Text(a)), Piece::Text(b)) => a.push_str(&b),
+            (_, p) => r.pieces.push(p),
+        },
+        _ => out.push((
+            i,
+            Run {
+                style: runs[i].style,
+                spoiler,
+                pieces: vec![piece],
+            },
+        )),
+    };
+    let mut at = 0;
+    while at < parts.len() {
+        let (i, piece) = &parts[at];
+        at += 1;
+        if let Some(p) = piece {
+            push(*i, false, p.clone());
+            continue;
+        }
+        match parts[at..].iter().position(|(_, p)| p.is_none()) {
+            Some(n) if n > 0 => {
+                for (i, p) in &parts[at..at + n] {
+                    push(*i, true, p.clone().unwrap());
+                }
+                at += n + 1;
+            }
+            _ => push(*i, false, Piece::Text(SPOILER.into())),
+        }
+    }
+    out.into_iter().map(|(_, r)| r).collect()
 }
 
 /// Whether `runs` would make more of a message being typed than plain text.
@@ -266,6 +339,42 @@ pub fn links(text: &str) -> Vec<String> {
     out
 }
 
+/// Where a link opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Opens {
+    /// In a view for pictures.
+    Image,
+    /// In a view that plays videos.
+    Movie,
+    /// With whatever the system has for it.
+    Outside,
+}
+
+/// Where a link opens when it is activated. `kind` is that of its `Preview`, once
+/// there is one; until then the ending of the address has to do.
+pub fn opens(url: &str, kind: Option<&str>) -> Opens {
+    const IMAGES: [&str; 7] = ["png", "jpg", "jpeg", "gif", "webp", "avif", "bmp"];
+    const MOVIES: [&str; 5] = ["mp4", "m4v", "webm", "mov", "mkv"];
+    if let Some(kind) = kind {
+        return match kind {
+            "image" => Opens::Image,
+            "movie" => Opens::Movie,
+            _ => Opens::Outside,
+        };
+    }
+    let path = &url[..url.find(['?', '#']).unwrap_or(url.len())];
+    let path = path.split_once("://").map_or(path, |(_, p)| p);
+    let Some((_, ending)) = path.rsplit_once('/').and_then(|(_, f)| f.rsplit_once('.')) else {
+        return Opens::Outside;
+    };
+    let one_of = |list: &[&str]| list.iter().any(|e| ending.eq_ignore_ascii_case(e));
+    match () {
+        _ if one_of(&IMAGES) => Opens::Image,
+        _ if one_of(&MOVIES) => Opens::Movie,
+        _ => Opens::Outside,
+    }
+}
+
 pub(crate) fn truncate(s: &str, n: usize) -> String {
     if s.chars().count() <= n {
         return s.to_string();
@@ -336,5 +445,58 @@ mod tests {
     fn long_text_is_cut() {
         assert_eq!(truncate("éab", 3), "éab");
         assert_eq!(truncate("éabc", 3), "éab\u{2026}");
+    }
+
+    #[test]
+    fn links_open_where_they_can_be_seen() {
+        let u = "https://x.org/a.PNG?w=1#z";
+        assert_eq!(opens(u, None), Opens::Image);
+        assert_eq!(opens(u, Some("card")), Opens::Outside);
+        assert_eq!(opens("https://x.org/a", Some("movie")), Opens::Movie);
+        assert_eq!(opens("https://x.org/b.webm", None), Opens::Movie);
+        for u in [
+            "https://x.mov",
+            "https://x.org/a.png/",
+            "https://x.org/?f=a.png",
+        ] {
+            assert_eq!(opens(u, None), Opens::Outside, "{u}");
+        }
+    }
+
+    #[test]
+    fn spoilers_are_marked_and_everything_else_stays() {
+        // Spoilers in brackets, links in angle brackets.
+        let show = |text: &str| -> String {
+            let one = |p: &Piece| match p {
+                Piece::Text(t) => t.clone(),
+                Piece::Link(t) => format!("<{t}>"),
+                Piece::Code(t) => format!("`{t}`"),
+            };
+            spoilers(runs(text))
+                .iter()
+                .map(|r| {
+                    let t: String = r.pieces.iter().map(one).collect();
+                    if r.spoiler { format!("[{t}]") } else { t }
+                })
+                .collect()
+        };
+        for (text, want) in [
+            ("a ||b c|| d", "a [b c] d"),
+            ("||a|| ||b||", "[a] [b]"),
+            ("||https://x.org/a|| b", "[<https://x.org/a>] b"),
+            ("https://x.org/?a||b||c", "<https://x.org/?a||b||c>"),
+            ("a || b", "a || b"),
+            ("||||", "||||"),
+            ("a ||b|| c || d", "a [b] c || d"),
+            ("`a || b` || c", "`a || b` || c"),
+            ("||a `b` c||", "[a `b` c]"),
+        ] {
+            assert_eq!(show(text), want, "{text}");
+        }
+        let styled = spoilers(runs("||a **b**|| c"));
+        let bold: Vec<_> = styled.iter().map(|r| (r.style.bold, r.spoiler)).collect();
+        assert_eq!(bold, [(false, true), (true, true), (false, false)]);
+        assert_eq!(spoilers(runs("plain")), runs("plain"));
+        assert!(runs("||a||").iter().all(|r| !r.spoiler));
     }
 }

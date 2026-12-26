@@ -195,6 +195,7 @@ fn totals_leave_muted_conversations_out() {
     let want = |unread, mentions, highlighted| list::Totals {
         unread,
         mentions,
+        for_us: mentions,
         highlighted,
     };
     assert_eq!(list::totals(&app), want(5, 3, 2));

@@ -83,12 +83,12 @@ fn many_lines_are_asked_about() {
 #[test]
 fn spelling_leaves_irc_things_alone() {
     let nicks = vec!["Alice".to_string()];
-    let t = "/join #rustlang see https://exmaple.com alice iPhone x86 \u{1f980} typo";
+    let t = "/join #rustlang see https://exmaple.com alice eBay x86 \u{1f980} typo";
     let ignored = |w: &str| {
         let start = t[..t.find(w).unwrap()].encode_utf16().count();
         ignorable(t, start, w.len(), &nicks)
     };
-    for w in ["join", "rustlang", "exmaple", "alice", "iPhone", "x"] {
+    for w in ["join", "rustlang", "exmaple", "alice", "eBay", "x"] {
         assert!(ignored(w), "{w}");
     }
     assert!(!ignored("typo") && !ignored("see"));

@@ -139,6 +139,10 @@ pub struct Totals {
     pub unread: u32,
     /// How many of the unread messages mention us.
     pub mentions: u32,
+    /// The unread messages that mention us or were written to us alone. With
+    /// `Options::count_missed` that includes what came while we were away, also after
+    /// a restart, so it can stand on the button that opens the mentions.
+    pub for_us: u32,
     /// Conversations that ask for attention.
     pub highlighted: usize,
 }
@@ -152,6 +156,7 @@ pub fn totals(app: &App) -> Totals {
             continue;
         }
         t.unread += b.unread;
+        t.for_us += b.mentions;
         t.highlighted += b.highlighted as usize;
         // The lines that were counted in `unread` are the last ones of their kind.
         t.mentions += b
