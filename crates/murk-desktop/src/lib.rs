@@ -9,6 +9,8 @@ use std::sync::Arc;
 
 mod keeper;
 pub use keeper::Keeper;
+mod watch;
+pub use watch::NetworkWatch;
 
 const SERVICE: &str = "murk";
 

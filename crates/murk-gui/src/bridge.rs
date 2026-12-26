@@ -322,6 +322,7 @@ pub struct ControllerRust {
     app: Option<App>,
     /// Whether the waiting messages in the log are ours to send. None without a log.
     keeper: Option<murk_desktop::Keeper>,
+    watch: murk_desktop::NetworkWatch,
     path: PathBuf,
     /// What the view currently shows, to send appends instead of full resets.
     shown: Shown,
@@ -924,8 +925,11 @@ impl qobject::Controller {
 
     pub fn tick(mut self: Pin<&mut Self>) {
         let r = self.as_mut().rust_mut().get_mut();
-        if let (Some(keeper), Some(app)) = (&mut r.keeper, &mut r.app) {
-            keeper.tick(app);
+        if let Some(app) = &mut r.app {
+            if let Some(keeper) = &mut r.keeper {
+                keeper.tick(app);
+            }
+            r.watch.tick(app);
         }
         self.with_app(|app| app.tick());
     }

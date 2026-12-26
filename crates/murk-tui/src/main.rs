@@ -185,6 +185,7 @@ async fn run(
     let mut events = engine.subscribe();
     let mut input = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
+    let mut watch = murk_desktop::NetworkWatch::new();
     let mut last_drawn: Vec<(String, ratatui::layout::Rect)> = Vec::new();
     let mut hits = ui::Hits::default();
 
@@ -298,6 +299,7 @@ async fn run(
                 if let Some(k) = keeper {
                     k.tick(app);
                 }
+                watch.tick(app);
                 app.tick();
             }
         }
