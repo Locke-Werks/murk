@@ -39,6 +39,8 @@ pub struct Line {
     pub buffer: Option<String>,
     pub kind: LineKind,
     pub sender: Option<String>,
+    /// `user@host` of the sender, when the server gave it. Not kept in the log.
+    pub sender_host: Option<String>,
     pub text: String,
     pub time: SystemTime,
     pub msgid: Option<String>,
@@ -144,6 +146,8 @@ pub enum Event {
     DccOffer {
         network: NetworkId,
         from: String,
+        /// `user@host`, when the server gave it.
+        from_host: Option<String>,
         offer: murk_proto::dcc::DccOffer,
     },
     /// A DCC RESUME or ACCEPT about a transfer already offered in either direction.

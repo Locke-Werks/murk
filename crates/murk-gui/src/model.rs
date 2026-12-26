@@ -247,6 +247,7 @@ mod tests {
             buffer: Some("#c".into()),
             kind,
             sender: Some(nick.into()),
+            sender_host: None,
             text: String::new(),
             time: SystemTime::UNIX_EPOCH,
             msgid: None,

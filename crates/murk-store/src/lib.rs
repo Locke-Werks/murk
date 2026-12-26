@@ -409,6 +409,7 @@ mod tests {
             buffer: Some(buffer.into()),
             kind: LineKind::Privmsg,
             sender: Some("bob".into()),
+            sender_host: None,
             text: text.into(),
             time: UNIX_EPOCH + Duration::from_millis(ms),
             msgid: msgid.map(str::to_string),

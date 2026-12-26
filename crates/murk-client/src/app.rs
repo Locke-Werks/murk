@@ -556,6 +556,7 @@ impl App {
                 buffer: buf.name.clone(),
                 kind: s.kind,
                 sender: s.sender,
+                sender_host: None,
                 text: s.text,
                 time: s.time,
                 msgid: s.msgid,
@@ -813,9 +814,10 @@ impl App {
             Event::DccOffer {
                 network,
                 from,
+                from_host,
                 offer,
             } => {
-                if self.ignored(&from) {
+                if self.ignored(&from, from_host.as_deref()) {
                     return;
                 }
                 let size = offer.size.map(crate::dcc::human_size);
@@ -926,8 +928,9 @@ impl App {
         }
     }
 
-    fn ignored(&self, sender: &str) -> bool {
-        self.config.ignore.iter().any(|m| mask_matches(m, sender))
+    fn ignored(&self, nick: &str, host: Option<&str>) -> bool {
+        let sender = format!("{nick}!{}", host.unwrap_or_default());
+        self.config.ignore.iter().any(|m| mask_matches(m, &sender))
     }
 
     /// Only for lines that are shown: not from ignored people, not hidden by a
@@ -962,7 +965,9 @@ impl App {
 
     fn add_line(&mut self, mut line: Line) {
         let net = self.net_name(line.network);
-        if line.sender.as_deref().is_some_and(|s| self.ignored(s)) {
+        if let Some(sender) = &line.sender
+            && self.ignored(sender, line.sender_host.as_deref())
+        {
             return;
         }
         // Highlight words count like the nick, and are logged as highlights for the mentions view.
@@ -1084,6 +1089,7 @@ impl App {
             buffer,
             kind,
             sender: None,
+            sender_host: None,
             text: text.to_string(),
             time: SystemTime::now(),
             msgid: None,

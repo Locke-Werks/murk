@@ -156,6 +156,7 @@ impl Session {
             buffer,
             kind,
             sender: sender.map(str::to_string),
+            sender_host: sender_host(m),
             text: text.to_string(),
             time,
             msgid: m.tag("msgid").map(str::to_string),
@@ -658,6 +659,7 @@ impl Session {
                     Some(offer) => out.events.push(Event::DccOffer {
                         network: self.id,
                         from: src.to_string(),
+                        from_host: sender_host(m),
                         offer,
                     }),
                     None => match murk_proto::dcc::parse_control(c.args) {
@@ -1086,6 +1088,7 @@ impl Session {
             buffer: Some(target.to_string()),
             kind,
             sender: Some(self.state.nick.clone()),
+            sender_host: None,
             text: text.to_string(),
             time: SystemTime::now(),
             msgid: None,
@@ -1109,6 +1112,17 @@ impl Session {
 
 fn msg(cmd: &str, params: &[&str]) -> Message {
     Message::new(cmd, params.iter().map(|s| s.to_string()).collect())
+}
+
+fn sender_host(m: &Message) -> Option<String> {
+    match user_host(m) {
+        (None, None) => None,
+        (user, host) => Some(format!(
+            "{}@{}",
+            user.unwrap_or_default(),
+            host.unwrap_or_default()
+        )),
+    }
 }
 
 fn user_host(m: &Message) -> (Option<String>, Option<String>) {
