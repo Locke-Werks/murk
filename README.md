@@ -98,7 +98,8 @@ the desktop client's settings. Logs go to the platform data directory, or to
 ## Scripting
 
 Every `*.lua` file in the `scripts` folder next to the config loads at startup.
-Scripts cannot touch files or run programs.
+Scripts cannot touch files or run programs. With `murk.run("/dcc send ...")` they
+can offer files from the `files` folder in there, and no others.
 
 ```lua
 murk.command("slap", function(who)
