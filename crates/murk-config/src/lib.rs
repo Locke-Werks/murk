@@ -110,6 +110,16 @@ pub struct Network {
     pub autojoin: Vec<String>,
     pub perform: Vec<String>,
     pub autoconnect: bool,
+    /// Name of the client certificate for SASL EXTERNAL, as the front end's transport
+    /// knows it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_cert: Option<String>,
+    /// SHA-256 fingerprint of the only server certificate to accept.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pin: Option<String>,
+    /// Take the configured nick back when it becomes free.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub regain_nick: bool,
 }
 
 impl Default for Network {
@@ -129,7 +139,85 @@ impl Default for Network {
             autojoin: Vec::new(),
             perform: Vec::new(),
             autoconnect: true,
+            client_cert: None,
+            pin: None,
+            regain_nick: false,
         }
+    }
+}
+
+impl Network {
+    /// This network as `new_name`, its keyring entries copied to `<new_name>/server`
+    /// and `<new_name>/sasl`, and the keys of the old entries. Delete those only once
+    /// everything else has the new name and is saved, and only those that no other
+    /// network uses. After an error there are no new entries.
+    ///
+    /// A new name that differs in case only keeps the entries it has, as some keyrings
+    /// do not tell the two apart. An entry that is already there is never replaced,
+    /// since another network may use it: the copy gets a number behind its key.
+    pub fn copy_secrets(
+        &self,
+        secrets: &dyn Secrets,
+        new_name: &str,
+    ) -> std::result::Result<(Network, Vec<String>), SecretError> {
+        let mut net = self.clone();
+        net.name = new_name.to_string();
+        let sasl = match &mut net.sasl {
+            Some(SaslConfig::Plain { password, .. }) => Some(password),
+            _ => None,
+        };
+        let mut old = Vec::new();
+        let mut copied: Vec<String> = Vec::new();
+        let entries = [(net.password.as_mut(), "server"), (sasl, "sasl")];
+        for (secret, kind) in entries {
+            let Some(Secret::Keyring { keyring }) = secret else {
+                continue;
+            };
+            let base = format!("{new_name}/{kind}");
+            if keyring.eq_ignore_ascii_case(&base) {
+                continue;
+            }
+            match copy_entry(secrets, keyring, &base) {
+                Ok((key, new)) => {
+                    if new {
+                        copied.push(key.clone());
+                    }
+                    let was = std::mem::replace(keyring, key);
+                    if !old.contains(&was) {
+                        old.push(was);
+                    }
+                }
+                Err(e) => {
+                    for key in copied {
+                        let _ = secrets.remove(&key);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Ok((net, old))
+    }
+}
+
+/// The key `from` was copied to, and whether there was anything to copy. A lost
+/// password must not keep a network from being renamed.
+fn copy_entry(
+    secrets: &dyn Secrets,
+    from: &str,
+    base: &str,
+) -> std::result::Result<(String, bool), SecretError> {
+    let mut key = base.to_string();
+    for n in 2.. {
+        match secrets.get(&key) {
+            Ok(_) => key = format!("{base}-{n}"),
+            Err(SecretError::Missing) => break,
+            Err(e) => return Err(e),
+        }
+    }
+    match secrets.get(from) {
+        Ok(value) => secrets.set(&key, &value).map(|()| (key, true)),
+        Err(SecretError::Missing) => Ok((key, false)),
+        Err(e) => Err(e),
     }
 }
 
@@ -188,6 +276,51 @@ pub struct Ui {
     pub notify_sound: bool,
     /// Nicks watched with MONITOR on every network; they show in the sidebar when online.
     pub friends: Vec<String>,
+    /// Messages with one of these words are not shown and do not alert.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hidden_words: Vec<String>,
+    /// The theme while the system is set to a light appearance; `theme` is for both
+    /// without it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub theme_light: Option<String>,
+    /// When to load previews, for front ends with more than on and off. They keep
+    /// `inline_media` in step, which is all that others know.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previews: Option<Previews>,
+    /// Do not tell others that we are typing.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub hide_typing: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Previews {
+    Always,
+    /// Not where data may cost money.
+    Unmetered,
+    Never,
+}
+
+/// How much of the log to keep. Nothing set means everything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LogLimit {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_days: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_mb: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LogSettings {
+    pub limit: LogLimit,
+    /// For single networks, by name, in place of `limit`.
+    pub network: std::collections::BTreeMap<String, LogLimit>,
+}
+
+fn is_default<T: Default + PartialEq>(v: &T) -> bool {
+    *v == T::default()
 }
 
 impl Default for Ui {
@@ -208,6 +341,10 @@ impl Default for Ui {
             notify_desktop: true,
             notify_sound: true,
             friends: Vec::new(),
+            hidden_words: Vec::new(),
+            theme_light: None,
+            previews: None,
+            hide_typing: false,
         }
     }
 }
@@ -224,6 +361,8 @@ pub struct Config {
     pub ignore: Vec<String>,
     pub upload: Upload,
     pub update: UpdateSettings,
+    #[serde(skip_serializing_if = "is_default")]
+    pub log: LogSettings,
 }
 
 /// Where dropped and pasted files go. A server that advertises FILEHOST is used
@@ -290,6 +429,34 @@ impl Config {
         std::fs::rename(&tmp, path).map_err(io)
     }
 
+    /// For a first run that begins without any network, unlike `starter`.
+    pub fn empty() -> Config {
+        Config::default()
+    }
+
+    /// The configuration as TOML without any secret, to hand to somebody or to take to
+    /// another machine. PLAIN logins are gone as a whole. Of the lines sent on
+    /// connecting only kinds that cannot carry a password are kept.
+    pub fn export(&self) -> String {
+        let mut c = self.clone();
+        for n in &mut c.networks {
+            n.password = None;
+            if matches!(n.sasl, Some(SaslConfig::Plain { .. })) {
+                n.sasl = None;
+            }
+            // A channel's key may stand behind its name.
+            for channel in &mut n.autojoin {
+                *channel = channel.split(' ').next().unwrap_or("").to_string();
+            }
+            n.perform.retain(|line| harmless(line));
+        }
+        c.aliases.retain(|_, body| !mentions_login(body));
+        c.upload.token = None;
+        // An address can carry a login or a token as well.
+        c.upload.url = c.upload.url.filter(|u| !u.contains(['@', '?', '#']));
+        toml::to_string_pretty(&c).expect("the configuration is plain data")
+    }
+
     pub fn starter() -> Config {
         Config {
             networks: vec![Network {
@@ -343,8 +510,31 @@ impl Config {
         };
         c.autojoin = net.autojoin.clone();
         c.perform = net.perform.clone();
+        c.client_cert = net.client_cert.clone();
+        c.pin = net.pin.clone();
+        c.regain_nick = net.regain_nick;
         Ok(c)
     }
+}
+
+fn harmless(line: &str) -> bool {
+    let words: Vec<&str> = line.split_whitespace().collect();
+    match words.first().map(|w| w.to_ascii_uppercase()).as_deref() {
+        // `+k` sets a channel's key.
+        Some("MODE") => !words.get(2).is_some_and(|modes| modes.contains('k')),
+        Some("JOIN") => words.len() <= 2,
+        Some("AWAY" | "MONITOR") => true,
+        _ => false,
+    }
+}
+
+fn mentions_login(body: &str) -> bool {
+    const WORDS: [&str; 11] = [
+        "auth", "ghost", "identify", "login", "oper", "pass", "password", "recover", "regain",
+        "register", "release",
+    ];
+    body.split(|c: char| !c.is_alphanumeric())
+        .any(|w| WORDS.iter().any(|x| w.eq_ignore_ascii_case(x)))
 }
 
 /// Expand an alias body with `$1`..`$9`, `$N-` (from N onward) and `$*`.
@@ -427,15 +617,306 @@ j = "/join $1"
         assert_eq!(Config::load(&p).unwrap(), c);
     }
 
+    /// The settings as 0.9.0 knew them.
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    #[serde(default)]
+    struct Before {
+        identity: Identity,
+        ui: UiBefore,
+        network: Vec<NetworkBefore>,
+        aliases: std::collections::BTreeMap<String, String>,
+        ignore: Vec<String>,
+        upload: Upload,
+        update: UpdateSettings,
+    }
+
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    #[serde(default)]
+    struct UiBefore {
+        theme: String,
+        timestamp_format: String,
+        show_joins_parts: bool,
+        nicklist: bool,
+        highlights: Vec<String>,
+        scrollback_page: u32,
+        layout: String,
+        font_size: u32,
+        inline_media: bool,
+        muted: Vec<String>,
+        notify_all: Vec<String>,
+        silenced: Vec<String>,
+        notify_desktop: bool,
+        notify_sound: bool,
+        friends: Vec<String>,
+    }
+
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    #[serde(default)]
+    struct NetworkBefore {
+        name: String,
+        host: String,
+        port: u16,
+        tls: bool,
+        tls_insecure: bool,
+        nick: Option<String>,
+        alt_nicks: Vec<String>,
+        username: Option<String>,
+        realname: Option<String>,
+        password: Option<Secret>,
+        sasl: Option<SaslConfig>,
+        autojoin: Vec<String>,
+        perform: Vec<String>,
+        autoconnect: bool,
+    }
+
+    impl From<Network> for NetworkBefore {
+        fn from(n: Network) -> Self {
+            NetworkBefore {
+                name: n.name,
+                host: n.host,
+                port: n.port,
+                tls: n.tls,
+                tls_insecure: n.tls_insecure,
+                nick: n.nick,
+                alt_nicks: n.alt_nicks,
+                username: n.username,
+                realname: n.realname,
+                password: n.password,
+                sasl: n.sasl,
+                autojoin: n.autojoin,
+                perform: n.perform,
+                autoconnect: n.autoconnect,
+            }
+        }
+    }
+
+    impl From<Config> for Before {
+        fn from(c: Config) -> Self {
+            let ui = c.ui;
+            Before {
+                identity: c.identity,
+                ui: UiBefore {
+                    theme: ui.theme,
+                    timestamp_format: ui.timestamp_format,
+                    show_joins_parts: ui.show_joins_parts,
+                    nicklist: ui.nicklist,
+                    highlights: ui.highlights,
+                    scrollback_page: ui.scrollback_page,
+                    layout: ui.layout,
+                    font_size: ui.font_size,
+                    inline_media: ui.inline_media,
+                    muted: ui.muted,
+                    notify_all: ui.notify_all,
+                    silenced: ui.silenced,
+                    notify_desktop: ui.notify_desktop,
+                    notify_sound: ui.notify_sound,
+                    friends: ui.friends,
+                },
+                network: c.networks.into_iter().map(Into::into).collect(),
+                aliases: c.aliases,
+                ignore: c.ignore,
+                upload: c.upload,
+                update: c.update,
+            }
+        }
+    }
+
+    impl Default for Before {
+        fn default() -> Self {
+            Config::default().into()
+        }
+    }
+
+    impl Default for UiBefore {
+        fn default() -> Self {
+            Before::default().ui
+        }
+    }
+
+    impl Default for NetworkBefore {
+        fn default() -> Self {
+            Network::default().into()
+        }
+    }
+
+    fn keyed(key: &str) -> Secret {
+        Secret::Keyring {
+            keyring: key.into(),
+        }
+    }
+
+    fn with_login(name: &str) -> Network {
+        Network {
+            name: name.into(),
+            host: "irc.example".into(),
+            password: Some(keyed(&format!("{name}/server"))),
+            sasl: Some(SaslConfig::Plain {
+                username: "me".into(),
+                password: keyed(&format!("{name}/sasl")),
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn an_older_murk_reads_the_file_and_sees_no_new_key_that_is_not_set() {
+        let mut c = Config {
+            networks: vec![with_login("Net"), Network::default()],
+            ..Default::default()
+        };
+        let text = toml::to_string_pretty(&c).unwrap();
+        let before = toml::to_string_pretty(&Before::from(c.clone())).unwrap();
+        assert_eq!(text, before);
+
+        c.networks[0].client_cert = Some("mine".into());
+        c.networks[0].pin = Some("ab".repeat(32));
+        c.networks[0].regain_nick = true;
+        c.ui.hidden_words = vec!["spoiler".into()];
+        c.ui.theme_light = Some("paper".into());
+        c.ui.previews = Some(Previews::Unmetered);
+        c.ui.hide_typing = true;
+        c.log.limit.max_days = Some(30);
+        let one = LogLimit {
+            max_days: None,
+            max_mb: Some(5),
+        };
+        c.log.network.insert("Net".into(), one);
+        let text = toml::to_string_pretty(&c).unwrap();
+        assert_eq!(toml::from_str::<Config>(&text).unwrap(), c);
+        assert_eq!(toml::from_str::<Before>(&text).unwrap(), Before::from(c));
+    }
+
+    #[test]
+    fn an_export_has_no_secrets() {
+        let mut net = with_login("Net");
+        net.password = Some(Secret::Inline("hunter2".into()));
+        net.autojoin = vec!["#a".into(), "#b hunter2".into()];
+        net.perform = [
+            "MODE me +x",
+            "MODE #b +k hunter2",
+            "JOIN #b hunter2",
+            "PRIVMSG NickServ :IDENTIFY hunter2",
+            "OPER me hunter2",
+        ]
+        .map(String::from)
+        .to_vec();
+        let external = Network {
+            name: "Cert".into(),
+            sasl: Some(SaslConfig::External),
+            ..Default::default()
+        };
+        let mut c = Config {
+            networks: vec![net, external],
+            ..Default::default()
+        };
+        c.aliases.insert("j".into(), "/join $1".into());
+        c.aliases
+            .insert("id".into(), "/msg NickServ identify hunter2".into());
+        c.upload.url = Some("https://me:hunter2@files.example/".into());
+        c.upload.token = Some(keyed("files"));
+        let text = c.export();
+        for secret in ["hunter2", "keyring", "files"] {
+            assert!(!text.contains(secret), "{secret} in {text}");
+        }
+        let back: Config = toml::from_str(&text).unwrap();
+        assert_eq!(back.networks[0].host, "irc.example");
+        assert_eq!(back.networks[0].autojoin, ["#a", "#b"]);
+        assert_eq!(back.networks[0].perform, ["MODE me +x"]);
+        assert_eq!(back.networks[1].sasl, Some(SaslConfig::External));
+        assert_eq!(back.aliases.keys().collect::<Vec<_>>(), ["j"]);
+    }
+
+    #[test]
+    fn a_first_run_can_start_without_networks() {
+        assert!(Config::empty().networks.is_empty());
+    }
+
     #[derive(Default)]
-    struct Kept(std::sync::Mutex<std::collections::HashMap<String, String>>);
+    struct Kept(
+        std::sync::Mutex<std::collections::HashMap<String, String>>,
+        /// Calls still to succeed before one fails.
+        std::sync::Mutex<Option<usize>>,
+    );
+
+    impl Kept {
+        fn with(entries: &[(&str, &str)]) -> Kept {
+            let kept = Kept::default();
+            for (k, v) in entries {
+                kept.set(k, v).unwrap();
+            }
+            kept
+        }
+
+        fn all(&self) -> std::collections::HashMap<String, String> {
+            self.0.lock().unwrap().clone()
+        }
+
+        fn step(&self) -> std::result::Result<(), SecretError> {
+            let mut left = self.1.lock().unwrap();
+            if *left == Some(0) {
+                *left = None;
+                return Err(SecretError::Failed("locked".into()));
+            }
+            *left = left.map(|n| n - 1);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn renaming_copies_the_passwords_and_leaves_the_old_ones() {
+        let entries = [("Old/server", "one"), ("Old/sasl", "two")];
+        let kept = Kept::with(&entries);
+        let (net, old) = with_login("Old").copy_secrets(&kept, "New").unwrap();
+        assert_eq!(net, with_login("New"));
+        assert_eq!(old, ["Old/server", "Old/sasl"]);
+        let cfg = Config::default().engine_config(&net, &kept).unwrap();
+        assert_eq!(cfg.password.as_deref(), Some("one"));
+        assert_eq!(kept.all().len(), 4);
+
+        // An entry in the way may belong to another network.
+        let kept = Kept::with(&[("Old/server", "one"), ("New/server", "theirs")]);
+        let (net, _) = with_login("Old").copy_secrets(&kept, "New").unwrap();
+        assert_eq!(net.password, Some(keyed("New/server-2")));
+        assert_eq!(kept.get("New/server").unwrap(), "theirs");
+        assert_eq!(kept.get("New/server-2").unwrap(), "one");
+        // The login's password was lost before, which is no reason to refuse.
+        assert_eq!(kept.get("New/sasl"), Err(SecretError::Missing));
+
+        let kept = Kept::with(&entries);
+        let (net, old) = with_login("Old").copy_secrets(&kept, "OLD").unwrap();
+        assert_eq!((net.name.as_str(), old.len()), ("OLD", 0));
+        assert_eq!(net.password, with_login("Old").password);
+
+        let inline = Network {
+            password: Some(Secret::Inline("x".into())),
+            ..Default::default()
+        };
+        let (net, old) = inline.copy_secrets(&NoSecrets, "New").unwrap();
+        assert_eq!((net.password, old.len()), (inline.password, 0));
+    }
+
+    #[test]
+    fn a_rename_that_fails_at_any_step_leaves_no_new_entries() {
+        let entries = [("Old/server", "one"), ("Old/sasl", "two")];
+        // For each of the two: is the key free, read, write.
+        for step in 0..6 {
+            let kept = Kept::with(&entries);
+            let before = kept.all();
+            *kept.1.lock().unwrap() = Some(step);
+            let r = with_login("Old").copy_secrets(&kept, "New");
+            assert_eq!(r, Err(SecretError::Failed("locked".into())), "step {step}");
+            assert_eq!(kept.all(), before, "step {step}");
+        }
+    }
 
     impl Secrets for Kept {
         fn get(&self, key: &str) -> std::result::Result<String, SecretError> {
+            self.step()?;
             let kept = self.0.lock().unwrap();
             kept.get(key).cloned().ok_or(SecretError::Missing)
         }
         fn set(&self, key: &str, value: &str) -> std::result::Result<(), SecretError> {
+            self.step()?;
             self.0.lock().unwrap().insert(key.into(), value.into());
             Ok(())
         }

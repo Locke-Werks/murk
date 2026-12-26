@@ -1,7 +1,7 @@
 //! Logs written by earlier versions open, page in order and stay readable by them.
 
 use murk_core::{Line, LineKind};
-use murk_store::{Position, Store, Stored};
+use murk_store::{GapReason, Position, SCHEMA_VERSION, Store, Stored};
 use rusqlite::{Connection, StatementStatus, params};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -368,14 +368,138 @@ fn replays_of_lines_an_earlier_version_logged_are_known() {
     }
 }
 
+/// Everything 0.9.0 does with a log except paging and logging, which `log_as`
+/// and `RELEASED_PAGE` do. Returns what it found.
+fn use_as_released(old: &Connection, buffer: &str) -> Vec<i64> {
+    old.execute(
+        "INSERT OR IGNORE INTO reactions (network, buffer, msgid, nick, emoji, time_ms)
+         VALUES ('net', ?1, 'old', 'amy', '+', 1), ('net', ?1, 'old', 'zed', '+', 2)",
+        [buffer],
+    )
+    .unwrap();
+    old.execute(
+        "DELETE FROM reactions
+         WHERE network = 'net' AND buffer = ?1 AND msgid = 'old' AND nick = 'zed' AND emoji = '+'",
+        [buffer],
+    )
+    .unwrap();
+    old.execute(
+        "INSERT INTO read_markers (network, buffer, time_ms) VALUES ('net', ?1, 1500)
+         ON CONFLICT(network, buffer) DO UPDATE SET time_ms = max(time_ms, excluded.time_ms)",
+        [buffer],
+    )
+    .unwrap();
+    [
+        "SELECT count(*) FROM (SELECT msgid, emoji, nick FROM reactions
+         WHERE network = 'net' AND buffer = ?1 AND msgid IN (SELECT value FROM json_each('[\"old\",\"new\"]'))
+         ORDER BY time_ms, rowid)",
+        "SELECT time_ms FROM read_markers WHERE network = 'net' AND buffer = ?1",
+        "SELECT count(*) FROM messages WHERE network = 'net' AND buffer = ?1 AND time_ms > 1500
+         AND own = 0 AND kind IN ('privmsg', 'notice', 'action')",
+        "SELECT count(*) FROM (SELECT buffer FROM messages WHERE network = 'net'
+         GROUP BY buffer ORDER BY max(time_ms) DESC) WHERE buffer = ?1",
+        "SELECT count(*) FROM (SELECT id FROM messages WHERE highlight = 1 AND own = 0
+         ORDER BY time_ms DESC, id DESC LIMIT 9) WHERE ?1 = ?1",
+        "SELECT count(*) FROM messages_fts f JOIN messages m ON m.id = f.rowid
+         WHERE messages_fts MATCH '\"tuba\"' AND m.network = 'net' AND m.buffer = ?1",
+    ]
+    .map(|sql| old.query_row(sql, [buffer], |r| r.get(0)).unwrap())
+    .to_vec()
+}
+
 #[test]
-fn the_format_is_left_as_the_released_versions_leave_it() {
+fn an_earlier_version_goes_on_using_an_extended_log() {
+    let dir = Dir::new();
+    let path = dir.file("logs.db");
+    {
+        let old = open_as(Version::Released, &path);
+        log_as(
+            Version::Released,
+            &old,
+            &line("#Rust", "tuba one", 1000, Some("old")),
+        );
+        log_as(
+            Version::Released,
+            &old,
+            &line("#gone", "tuba gone", 1000, None),
+        );
+    }
+    let at = |ms| UNIX_EPOCH + Duration::from_millis(ms);
+    let gap = {
+        let new = Store::open(&path).unwrap();
+        let mut l = line("#Rust", "tuba two", 2000, Some("new"));
+        l.highlight = true;
+        new.insert("net", &l).unwrap();
+        new.add_reaction("net", "#rust", "new", "amy", "+").unwrap();
+        new.set_open("net", "#rust", true).unwrap();
+        new.set_draft("net", "#rust", "a draft").unwrap();
+        // Rebuilds the search index and rewrites the file.
+        assert_eq!(new.delete_buffer("net", "#gone").unwrap(), 1);
+        new.add_gap("net", "#rust", at(1), at(2), GapReason::Refused)
+            .unwrap()
+    };
+    let extended = format_of(&path);
+    {
+        let old = open_as(Version::Released, &path);
+        let l = line("#Rust", "tuba three", 3000, Some("three"));
+        assert!(log_as(Version::Released, &old, &l));
+        assert!(!log_as(Version::Released, &old, &l));
+        assert_eq!(use_as_released(&old, "#rust"), [2, 1500, 2, 1, 1, 3]);
+        let page = old
+            .prepare(RELEASED_PAGE)
+            .unwrap()
+            .query_map(params!["net", "#rust", i64::MAX, 50], |r| r.get(6))
+            .unwrap()
+            .collect::<Result<Vec<String>, _>>()
+            .unwrap();
+        assert_eq!(page, ["tuba three", "tuba two", "tuba one"]);
+        old.execute(
+            "INSERT INTO messages_fts(messages_fts, rank) VALUES ('integrity-check', 1)",
+            [],
+        )
+        .unwrap();
+    }
+    assert_eq!(format_of(&path), extended);
+
+    let new = Store::open(&path).unwrap();
+    assert_eq!(new.search("tuba", None, None, 9).unwrap().len(), 3);
+    assert_eq!(new.missed("net", "#rust", Some(at(1500))).unwrap(), (2, 1));
+    assert_eq!(new.read_marker("net", "#rust").unwrap(), Some(at(1500)));
+    assert_eq!(
+        new.newest_chat("net", "#rust").unwrap(),
+        Some((at(3000), Some("three".into())))
+    );
+    let old_reactions = new.reactions("net", "#rust", &["old"]).unwrap();
+    assert_eq!(old_reactions, [("old".into(), "+".into(), "amy".into())]);
+    assert_eq!(new.gaps("net", "#rust").unwrap()[0].id, gap);
+    assert_eq!(new.open_buffers("net").unwrap(), ["#rust"]);
+    assert_eq!(new.drafts("net").unwrap()[0].1, "a draft");
+}
+
+#[test]
+fn the_format_only_gains_what_released_versions_pass_over() {
     let dir = Dir::new();
     let reference = dir.file("reference.db");
     drop(open_as(Version::Released, &reference));
-    let expected = format_of(&reference);
-    assert_eq!(expected.1, [0, 0]);
+    let released = format_of(&reference);
+    assert_eq!(released.1, [0, 0]);
+    assert_eq!(released.2, "wal");
+    // Whichever way a log got to this version, it is the same.
+    let fresh = dir.file("fresh.db");
+    assert_eq!(
+        Store::open(&fresh).unwrap().schema_version().unwrap(),
+        SCHEMA_VERSION
+    );
+    let expected = format_of(&fresh);
+    assert_eq!(expected.1, [SCHEMA_VERSION, 0]);
     assert_eq!(expected.2, "wal");
+    for object in &released.0 {
+        assert!(expected.0.contains(object), "{object:?}");
+    }
+    let old_tables = ["messages", "reactions", "read_markers"];
+    for object in expected.0.iter().filter(|o| !released.0.contains(o)) {
+        assert!(!old_tables.contains(&object.2.as_str()), "{object:?}");
+    }
 
     for (name, version) in [
         ("new.db", None),

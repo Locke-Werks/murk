@@ -1,5 +1,15 @@
 //! Persistent message log with full-text search, scrollback paging and read markers.
 
+mod conversations;
+mod export;
+mod schema;
+mod upkeep;
+
+pub use conversations::{Gap, GapReason, Unsent};
+pub use export::Format;
+pub use schema::SCHEMA_VERSION;
+pub use upkeep::{Limit, Size};
+
 use murk_core::{Line, LineKind};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
@@ -7,47 +17,19 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub type Result<T> = rusqlite::Result<T>;
 
-const SCHEMA: &str = "
-PRAGMA journal_mode = WAL;
-PRAGMA synchronous = NORMAL;
-CREATE TABLE IF NOT EXISTS messages (
-    id        INTEGER PRIMARY KEY,
-    network   TEXT NOT NULL,
-    buffer    TEXT NOT NULL,
-    kind      TEXT NOT NULL,
-    extra     TEXT,
-    sender    TEXT,
-    text      TEXT NOT NULL,
-    time_ms   INTEGER NOT NULL,
-    msgid     TEXT,
-    own       INTEGER NOT NULL DEFAULT 0,
-    highlight INTEGER NOT NULL DEFAULT 0
-);
-CREATE INDEX IF NOT EXISTS messages_buffer ON messages(network, buffer, time_ms, id);
-CREATE UNIQUE INDEX IF NOT EXISTS messages_msgid ON messages(network, buffer, msgid) WHERE msgid IS NOT NULL;
-CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(text, sender, content='messages', content_rowid='id');
-CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
-    INSERT INTO messages_fts(rowid, text, sender) VALUES (new.id, new.text, new.sender);
-END;
-CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
-    INSERT INTO messages_fts(messages_fts, rowid, text, sender) VALUES ('delete', old.id, old.text, old.sender);
-END;
-CREATE TABLE IF NOT EXISTS read_markers (
-    network TEXT NOT NULL,
-    buffer  TEXT NOT NULL,
-    time_ms INTEGER NOT NULL,
-    PRIMARY KEY (network, buffer)
-);
-CREATE TABLE IF NOT EXISTS reactions (
-    network TEXT NOT NULL,
-    buffer  TEXT NOT NULL,
-    msgid   TEXT NOT NULL,
-    nick    TEXT NOT NULL,
-    emoji   TEXT NOT NULL,
-    time_ms INTEGER NOT NULL,
-    PRIMARY KEY (network, buffer, msgid, nick, emoji)
-);
-";
+/// Append `s` as a JSON string.
+fn push_json(out: &mut String, s: &str) {
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
 
 /// A JSON array of strings, for passing lists to SQLite's json_each.
 fn serde_json_array(items: &[&str]) -> String {
@@ -56,16 +38,7 @@ fn serde_json_array(items: &[&str]) -> String {
         if i > 0 {
             out.push(',');
         }
-        out.push('"');
-        for c in s.chars() {
-            match c {
-                '"' => out.push_str("\\\""),
-                '\\' => out.push_str("\\\\"),
-                c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-                c => out.push(c),
-            }
-        }
-        out.push('"');
+        push_json(&mut out, s);
     }
     out.push(']');
     out
@@ -200,9 +173,7 @@ impl Store {
     }
 
     fn init(conn: Connection) -> Result<Store> {
-        conn.execute_batch(SCHEMA)?;
-        // Added after the first release of the schema; fails harmlessly once present.
-        let _ = conn.execute("ALTER TABLE messages ADD COLUMN reply_to TEXT", []);
+        schema::prepare(&conn)?;
         Ok(Store { conn })
     }
 
@@ -440,6 +411,67 @@ impl Store {
             params![network, buffer.to_lowercase(), since],
             |r| r.get::<_, i64>(0).map(|n| n as u64),
         )
+    }
+
+    /// How many messages others sent after `after`, or at all, and how many of
+    /// them highlight. Counts what `unread_count` counts.
+    pub fn missed(
+        &self,
+        network: &str,
+        buffer: &str,
+        after: Option<SystemTime>,
+    ) -> Result<(u32, u32)> {
+        self.conn.query_row(
+            "SELECT count(*), count(*) FILTER (WHERE highlight = 1) FROM messages
+             WHERE network = ?1 AND buffer = ?2 AND time_ms > ?3
+               AND own = 0 AND kind IN ('privmsg', 'notice', 'action')",
+            params![network, buffer.to_lowercase(), after.map_or(0, to_ms)],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+    }
+
+    /// Time and msgid of the newest message, for asking the server what came
+    /// after it. One dated more than a day ahead is passed over: with a wrong
+    /// clock behind it, nothing would ever come after it.
+    pub fn newest_chat(
+        &self,
+        network: &str,
+        buffer: &str,
+    ) -> Result<Option<(SystemTime, Option<String>)>> {
+        let latest = to_ms(SystemTime::now() + Duration::from_secs(24 * 60 * 60));
+        self.conn
+            .prepare_cached(
+                "SELECT time_ms, msgid FROM messages
+                 WHERE network = ?1 AND buffer = ?2 AND time_ms <= ?3
+                   AND kind IN ('privmsg', 'notice', 'action')
+                 ORDER BY time_ms DESC, id DESC LIMIT 1",
+            )?
+            .query_row(params![network, buffer.to_lowercase(), latest], |r| {
+                Ok((from_ms(r.get(0)?), r.get(1)?))
+            })
+            .optional()
+    }
+
+    /// Networks that anything is kept about, by name.
+    pub fn networks(&self) -> Result<Vec<String>> {
+        // Steps from name to name on the index instead of reading every line.
+        let mut sql = String::from(
+            "WITH RECURSIVE logged(name) AS (
+                 SELECT min(network) FROM messages
+                 UNION ALL
+                 SELECT (SELECT min(network) FROM messages WHERE network > name)
+                 FROM logged WHERE name IS NOT NULL
+             )
+             SELECT name FROM logged WHERE name IS NOT NULL",
+        );
+        for table in schema::TABLES.iter().filter(|t| **t != "messages") {
+            sql.push_str(&format!(" UNION SELECT network FROM {table}"));
+        }
+        sql.push_str(" ORDER BY 1");
+        self.conn
+            .prepare_cached(&sql)?
+            .query_map([], |r| r.get(0))?
+            .collect()
     }
 
     /// Buffers that have logged lines on a network, most recently active first.
