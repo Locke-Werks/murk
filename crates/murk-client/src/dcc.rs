@@ -3,8 +3,10 @@
 //! back over a channel the client drains on every tick.
 
 use murk_core::{Command, Engine, NetworkId};
+use murk_dcc::{TcpListener, TcpStream};
 use murk_proto::dcc::{DccControl, DccControlKind, DccKind, DccOffer};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::hash::{BuildHasher, Hasher};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -12,9 +14,16 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
+use tokio::task::AbortHandle;
 
 /// How long we wait for the sender to answer a RESUME before starting over.
 pub const RESUME_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How far back [`Transfer::speed`] looks.
+const SPEED_WINDOW: Duration = Duration::from_secs(5);
+
+/// An [`Outgoing::offset`] that can no longer move: the file is on its way.
+const STARTED: u64 = u64::MAX;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum State {
@@ -28,13 +37,45 @@ pub enum State {
     Declined,
 }
 
+/// Which side could not be reached when no connection came about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unreachable {
+    /// We listened and the peer did not connect.
+    Us,
+    /// The peer listened and we could not connect.
+    Them,
+}
+
+/// How long each step of setting up a transfer may take.
+#[derive(Debug, Clone, Copy)]
+pub struct Timeouts {
+    /// For the peer to answer our offer or to connect to us.
+    pub accept: Duration,
+    /// For our connection to the peer.
+    pub connect: Duration,
+    /// For the sender to answer a RESUME before we start over.
+    pub resume: Duration,
+}
+
+impl Default for Timeouts {
+    fn default() -> Self {
+        Timeouts {
+            accept: murk_dcc::ACCEPT_TIMEOUT,
+            connect: murk_dcc::CONNECT_TIMEOUT,
+            resume: RESUME_TIMEOUT,
+        }
+    }
+}
+
 /// What an outgoing transfer's task and a later RESUME need to agree on.
 #[derive(Debug, Default)]
 struct Outgoing {
-    /// Zero until the task is listening.
+    /// Zero until the task is listening, and always for a passive offer.
     port: AtomicU32,
     /// Where to start once the peer connects; moved by an accepted RESUME.
     offset: AtomicU64,
+    /// Names a passive offer in the peer's answer and RESUME.
+    token: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -51,7 +92,16 @@ pub struct Transfer {
     pub path: Option<PathBuf>,
     /// Bytes per second over the transfer so far.
     pub rate: f64,
+    /// Set on a failure for want of a connection, when we know whose side it was.
+    pub unreachable: Option<Unreachable>,
+    /// The user stopped it. The state is `Failed`, as for any transfer cut short.
+    pub cancelled: bool,
+    /// Whether the two sides have been connected. A download is `Active` from
+    /// the moment it is accepted, which can be minutes earlier.
+    pub connected: bool,
     started: Option<Instant>,
+    /// Bytes done at recent moments, oldest first.
+    samples: VecDeque<(Instant, u64)>,
     offer: Option<DccOffer>,
     sending: Option<Arc<Outgoing>>,
 }
@@ -60,13 +110,102 @@ impl Transfer {
     pub fn finished(&self) -> bool {
         matches!(self.state, State::Done | State::Failed(_) | State::Declined)
     }
+
+    /// Bytes per second over the last few seconds. Unlike `rate`, it leaves out
+    /// the wait for a connection and what an earlier attempt had transferred.
+    pub fn speed(&self) -> Option<f64> {
+        if self.state != State::Active {
+            return None;
+        }
+        let (&(from, had), &(_, has)) = (self.samples.front()?, self.samples.back()?);
+        let secs = from.elapsed().as_secs_f64();
+        // Up to now rather than the last sample, so a stall shows. Too short a
+        // time would only show how fast the first chunk was read.
+        (self.samples.len() > 1 && secs >= 0.2).then(|| (has - had) as f64 / secs)
+    }
+
+    /// Seconds until the end at the current speed.
+    pub fn seconds_left(&self) -> Option<u64> {
+        let speed = self.speed().filter(|s| *s >= 1.0)?;
+        Some((self.size?.saturating_sub(self.done) as f64 / speed).ceil() as u64)
+    }
+
+    /// Whether accepting the same file again would go on from what this ended
+    /// download left. Looks at the disk.
+    pub fn resumable(&self) -> bool {
+        let Some(path) = self.path.as_ref() else {
+            return false;
+        };
+        !self.outgoing
+            && matches!(self.state, State::Failed(_))
+            && path
+                .file_name()
+                .is_some_and(|n| n == self.filename.as_str())
+            && resume_point(
+                file_len(path),
+                file_len(&murk_dcc::part_path(path)),
+                self.size,
+            )
+            .is_some()
+    }
+
+    /// Whether [`Transfers::retry`] applies: a send that failed or was cancelled.
+    pub fn can_retry(&self) -> bool {
+        self.outgoing && self.path.is_some() && matches!(self.state, State::Failed(_))
+    }
+
+    fn sample(&mut self, at: Instant, done: u64) {
+        self.samples.push_back((at, done));
+        while self.samples.len() > 2 && at.duration_since(self.samples[1].0) >= SPEED_WINDOW {
+            self.samples.pop_front();
+        }
+    }
+}
+
+struct Failure {
+    text: String,
+    unreachable: Option<Unreachable>,
+}
+
+impl From<std::io::Error> for Failure {
+    fn from(e: std::io::Error) -> Self {
+        Failure {
+            text: e.to_string(),
+            unreachable: None,
+        }
+    }
+}
+
+/// Wait on `listener` for the peer we told to connect to it.
+async fn await_peer(listener: TcpListener, within: Duration) -> Result<TcpStream, Failure> {
+    murk_dcc::accept_within(listener, within)
+        .await
+        .map_err(|e| {
+            if e.kind() != std::io::ErrorKind::TimedOut {
+                return e.into();
+            }
+            Failure {
+                text: "nobody connected to us: this machine is probably not reachable from outside"
+                    .into(),
+                unreachable: Some(Unreachable::Us),
+            }
+        })
+}
+
+async fn reach_peer(addr: SocketAddr, within: Duration) -> Result<TcpStream, Failure> {
+    murk_dcc::connect(addr, within).await.map_err(|e| Failure {
+        text: format!("could not connect to them at {addr}: {e}"),
+        unreachable: Some(Unreachable::Them),
+    })
 }
 
 enum Update {
     Active,
-    Progress(u64),
+    /// The two sides are connected, and the transfer starts from this byte.
+    Connected(u64, Instant),
+    Progress(u64, Instant),
     Done(u64),
-    Failed(String),
+    Failed(Failure),
     /// A resume was agreed; progress starts from here.
     Resumed(u64),
     /// The resume fell through and the download restarted at a new path.
@@ -88,8 +227,17 @@ pub struct Transfers {
     tx: mpsc::Sender<(u32, Update)>,
     rx: mpsc::Receiver<(u32, Update)>,
     resumes: HashMap<u32, PendingResume>,
+    /// Passive offers of ours that wait to hear where to connect.
+    answers: HashMap<u32, oneshot::Sender<SocketAddr>>,
+    running: HashMap<u32, AbortHandle>,
     /// Bumped on any change, so views can skip identical redraws.
     pub rev: u64,
+    /// Offer our files passively: the peer listens and we connect to them. For
+    /// when this machine cannot be reached from outside. Not every client
+    /// understands such offers.
+    pub passive: bool,
+    /// Used by transfers that start from now on.
+    pub timeouts: Timeouts,
 }
 
 impl Default for Transfers {
@@ -101,7 +249,11 @@ impl Default for Transfers {
             tx,
             rx,
             resumes: HashMap::new(),
+            answers: HashMap::new(),
+            running: HashMap::new(),
             rev: 0,
+            passive: false,
+            timeouts: Timeouts::default(),
         }
     }
 }
@@ -175,12 +327,73 @@ impl Transfers {
             let mut l = last.lock().unwrap();
             if l.elapsed() >= Duration::from_millis(250) {
                 *l = Instant::now();
-                let _ = tx.send((id, Update::Progress(n)));
+                let _ = tx.send((id, Update::Progress(n, Instant::now())));
             }
         })
     }
 
-    /// Record an incoming offer. Returns its id, or an explanation when it cannot be used.
+    /// Run a transfer to its end, or until it is cancelled: dropping `work`
+    /// closes the sockets and files it holds.
+    fn run(&mut self, id: u32, work: impl Future<Output = Result<u64, Failure>> + Send + 'static) {
+        let tx = self.tx.clone();
+        let task = tokio::spawn(async move {
+            let end = match work.await {
+                Ok(n) => Update::Done(n),
+                Err(e) => Update::Failed(e),
+            };
+            let _ = tx.send((id, end));
+        });
+        self.running.insert(id, task.abort_handle());
+    }
+
+    /// A token for a passive offer. Random, because whoever knows it and holds
+    /// the peer's nick can answer.
+    fn token(&self) -> String {
+        loop {
+            // Some clients read tokens as a positive 32-bit number.
+            let random = std::hash::RandomState::new().build_hasher().finish();
+            let token = (random as u32 >> 1).to_string();
+            let used = |t: &Transfer| {
+                t.sending
+                    .as_ref()
+                    .is_some_and(|s| s.token.as_ref() == Some(&token))
+            };
+            if !self.list.iter().any(used) {
+                return token;
+            }
+        }
+    }
+
+    /// If `offer` answers a passive offer of ours, connect to where it says and
+    /// return a line for the user.
+    fn answered(&mut self, network: NetworkId, from: &str, offer: &DccOffer) -> Option<String> {
+        // With port 0 it is a passive offer of their own, whatever its token.
+        let token = offer.token.as_ref().filter(|_| offer.port != 0)?;
+        let t = self.list.iter().find(|t| {
+            t.network == network
+                && t.peer.eq_ignore_ascii_case(from)
+                && t.sending
+                    .as_ref()
+                    .is_some_and(|s| s.token.as_ref() == Some(token))
+        })?;
+        let addr = SocketAddr::new(offer.ip, offer.port);
+        let taken = self
+            .answers
+            .remove(&t.id)
+            .is_some_and(|reply| reply.send(addr).is_ok());
+        Some(if taken {
+            format!("{from} accepted {}", t.filename)
+        } else {
+            format!(
+                "Ignored an answer from {from}: the offer of {} is no longer open",
+                t.filename
+            )
+        })
+    }
+
+    /// Record an incoming offer. Returns its id, or a line for the user when
+    /// there is nothing to accept: the offer cannot be used, or it is the
+    /// peer's answer to a passive offer of ours, which starts that transfer.
     pub fn offered(
         &mut self,
         network: NetworkId,
@@ -191,6 +404,9 @@ impl Transfers {
             return Err(format!(
                 "{from} offered a DCC chat, which Murk does not support yet"
             ));
+        }
+        if let Some(line) = self.answered(network, from, &offer) {
+            return Err(line);
         }
         let id = self.next;
         self.next += 1;
@@ -205,7 +421,11 @@ impl Transfers {
             outgoing: false,
             path: None,
             rate: 0.0,
+            unreachable: None,
+            cancelled: false,
+            connected: false,
             started: None,
+            samples: VecDeque::new(),
             offer: Some(offer),
             sending: None,
         }))
@@ -240,7 +460,7 @@ impl Transfers {
         };
         let dest = match resume {
             Some(_) => whole.clone(),
-            None => murk_dcc::unique_path(&dir, &t.filename),
+            None => murk_dcc::unique_path_except(&dir, &t.filename, &busy),
         };
         t.path = Some(dest.clone());
         t.state = State::Active;
@@ -282,84 +502,53 @@ impl Transfers {
             .filename
             .clone();
         let dest2 = dest.clone();
-        tokio::spawn(async move {
+        let timeouts = self.timeouts;
+        self.run(id, async move {
             let _ = tx.send((id, Update::Active));
             let mut dest = dest2;
             let mut offset = 0;
             if let (Some((ours, adopt)), Some(rx)) = (resume, accepted) {
-                match tokio::time::timeout(RESUME_TIMEOUT, rx).await {
+                match tokio::time::timeout(timeouts.resume, rx).await {
                     Ok(Ok(pos)) if pos <= ours => {
-                        let ready = if adopt {
-                            std::fs::rename(&whole, &part)
-                        } else {
-                            Ok(())
-                        };
-                        if let Err(e) = ready {
-                            let _ = tx.send((id, Update::Failed(e.to_string())));
-                            return;
+                        if adopt {
+                            std::fs::rename(&whole, &part)?;
                         }
                         offset = pos;
                         let _ = tx.send((id, Update::Resumed(pos)));
                     }
                     Ok(Ok(pos)) => {
-                        let _ = tx.send((
-                            id,
-                            Update::Failed(format!(
+                        return Err(Failure {
+                            text: format!(
                                 "sender wants to resume at byte {pos}, but only {ours} are here"
-                            )),
-                        ));
-                        return;
+                            ),
+                            unreachable: None,
+                        });
                     }
                     // No ACCEPT: the sender does not resume. Take the whole file
                     // under a fresh name so the partial survives for another try.
                     _ => {
-                        dest = murk_dcc::unique_path(&dir, &local_name);
+                        dest = murk_dcc::unique_path_except(&dir, &local_name, &busy);
                         let _ = tx.send((id, Update::Restarted(dest.clone())));
                     }
                 }
             }
-            let r = if offer.passive() {
+            let stream = if offer.passive() {
                 // They cannot listen; we do, and tell them where.
-                match murk_dcc::listen().await {
-                    Ok((l, port)) => {
-                        let body = murk_proto::dcc::encode_send(
-                            &name,
-                            murk_dcc::local_ip(),
-                            port,
-                            size.unwrap_or(0),
-                            offer.token.as_deref(),
-                        );
-                        ctcp_dcc(&engine, net, &peer, &body);
-                        match tokio::time::timeout(murk_dcc::ACCEPT_TIMEOUT, l.accept()).await {
-                            Ok(Ok((s, _))) => {
-                                murk_dcc::receive_on(s, size, &dest, offset, reporter).await
-                            }
-                            Ok(Err(e)) => Err(e),
-                            Err(_) => Err(std::io::Error::new(
-                                std::io::ErrorKind::TimedOut,
-                                "peer never connected",
-                            )),
-                        }
-                    }
-                    Err(e) => Err(e),
-                }
+                let (listener, port) = murk_dcc::listen().await?;
+                let body = murk_proto::dcc::encode_send(
+                    &name,
+                    murk_dcc::local_ip(),
+                    port,
+                    size.unwrap_or(0),
+                    offer.token.as_deref(),
+                );
+                ctcp_dcc(&engine, net, &peer, &body);
+                await_peer(listener, timeouts.accept).await?
             } else {
-                murk_dcc::receive(
-                    SocketAddr::new(offer.ip, offer.port),
-                    size,
-                    &dest,
-                    offset,
-                    reporter,
-                )
-                .await
+                reach_peer(SocketAddr::new(offer.ip, offer.port), timeouts.connect).await?
             };
-            let _ = tx.send((
-                id,
-                match r {
-                    Ok(n) => Update::Done(n),
-                    Err(e) => Update::Failed(e.to_string()),
-                },
-            ));
+            let _ = tx.send((id, Update::Connected(offset, Instant::now())));
+            Ok(murk_dcc::receive_on(stream, size, &dest, offset, reporter).await?)
         });
         self.rev += 1;
         Ok(dest)
@@ -380,7 +569,54 @@ impl Transfers {
         }
     }
 
-    /// Offer `path` to `nick` and wait for them to connect.
+    /// Stop a waiting or running transfer of either direction and close its
+    /// sockets. What a download got so far stays, to resume from. False when
+    /// there is nothing to stop; an offer still to be answered is for `decline`.
+    pub fn cancel(&mut self, id: u32) -> bool {
+        let Some(t) = self
+            .list
+            .iter_mut()
+            .find(|t| t.id == id && matches!(t.state, State::Waiting | State::Active))
+        else {
+            return false;
+        };
+        t.state = State::Failed("cancelled".into());
+        t.cancelled = true;
+        if let Some(task) = self.running.remove(&id) {
+            task.abort();
+        }
+        self.resumes.remove(&id);
+        self.answers.remove(&id);
+        self.rev += 1;
+        true
+    }
+
+    /// Take every transfer that has ended off the list. Files stay.
+    pub fn clear_finished(&mut self) {
+        let before = self.list.len();
+        self.list.retain(|t| !t.finished());
+        if self.list.len() != before {
+            self.rev += 1;
+        }
+    }
+
+    /// Offer the file of a failed or cancelled send again, the way `passive`
+    /// says now. The new transfer takes the old one's place and has a new id.
+    pub fn retry(&mut self, id: u32, engine: &Engine) -> Result<u32, String> {
+        let t = self
+            .list
+            .iter()
+            .find(|t| t.id == id && t.can_retry())
+            .ok_or("Only a failed send can be offered again")?;
+        let (network, peer) = (t.network, t.peer.clone());
+        let path = t.path.clone().ok_or("No file")?;
+        let new = self.send(network, &peer, path, engine)?;
+        self.list.retain(|t| t.id != id);
+        Ok(new)
+    }
+
+    /// Offer `path` to `nick` and wait for them to connect, or with `passive`
+    /// set, to say where we can connect.
     pub fn send(
         &mut self,
         network: NetworkId,
@@ -402,40 +638,45 @@ impl Transfers {
         let reporter = self.reporter(id);
         let tx = self.tx.clone();
         let engine = engine.clone();
-        let shared = Arc::new(Outgoing::default());
+        let shared = Arc::new(Outgoing {
+            token: self.passive.then(|| self.token()),
+            ..Default::default()
+        });
         let shared2 = shared.clone();
         let (nick2, name2, path2) = (nick.to_string(), name.clone(), path.clone());
-        tokio::spawn(async move {
-            let r = match murk_dcc::listen().await {
-                Ok((l, port)) => {
+        let answer = self.passive.then(|| {
+            let (reply, answer) = oneshot::channel();
+            self.answers.insert(id, reply);
+            answer
+        });
+        let timeouts = self.timeouts;
+        self.run(id, async move {
+            let ip = murk_dcc::local_ip();
+            let token = shared2.token.as_deref();
+            let stream = match answer {
+                Some(answer) => {
+                    let body = murk_proto::dcc::encode_send(&name2, ip, 0, size, token);
+                    ctcp_dcc(&engine, network, &nick2, &body);
+                    let Ok(Ok(addr)) = tokio::time::timeout(timeouts.accept, answer).await else {
+                        return Err(Failure {
+                            text: "they did not answer the offer".into(),
+                            unreachable: None,
+                        });
+                    };
+                    reach_peer(addr, timeouts.connect).await?
+                }
+                None => {
+                    let (listener, port) = murk_dcc::listen().await?;
                     // Recorded before the offer goes out, so a RESUME can never beat it.
                     shared2.port.store(port as u32, Ordering::SeqCst);
-                    let body = murk_proto::dcc::encode_send(
-                        &name2,
-                        murk_dcc::local_ip(),
-                        port,
-                        size,
-                        None,
-                    );
+                    let body = murk_proto::dcc::encode_send(&name2, ip, port, size, token);
                     ctcp_dcc(&engine, network, &nick2, &body);
-                    match murk_dcc::accept_peer(l).await {
-                        Ok(s) => {
-                            let _ = tx.send((id, Update::Active));
-                            let offset = shared2.offset.load(Ordering::SeqCst);
-                            murk_dcc::send_stream(s, &path2, offset, reporter).await
-                        }
-                        Err(e) => Err(e),
-                    }
+                    await_peer(listener, timeouts.accept).await?
                 }
-                Err(e) => Err(e),
             };
-            let _ = tx.send((
-                id,
-                match r {
-                    Ok(n) => Update::Done(n),
-                    Err(e) => Update::Failed(e.to_string()),
-                },
-            ));
+            let offset = shared2.offset.swap(STARTED, Ordering::SeqCst);
+            let _ = tx.send((id, Update::Connected(offset, Instant::now())));
+            Ok(murk_dcc::send_stream(stream, &path2, offset, reporter).await?)
         });
         Ok(self.push(Transfer {
             id,
@@ -448,7 +689,11 @@ impl Transfers {
             outgoing: true,
             path: Some(path),
             rate: 0.0,
+            unreachable: None,
+            cancelled: false,
+            connected: false,
             started: Some(Instant::now()),
+            samples: VecDeque::new(),
             offer: None,
             sending: Some(shared),
         }))
@@ -471,7 +716,8 @@ impl Transfers {
                         && t.peer.eq_ignore_ascii_case(from)
                         && t.sending.as_ref().is_some_and(|s| {
                             let port = s.port.load(Ordering::SeqCst) as u16;
-                            port != 0 && control_matches(&c, port, None)
+                            s.offset.load(Ordering::SeqCst) != STARTED
+                                && control_matches(&c, port, s.token.as_deref())
                         })
                 });
                 let Some(t) = t else {
@@ -487,11 +733,19 @@ impl Transfers {
                         c.position, t.filename
                     ));
                 }
-                t.sending
-                    .as_ref()
-                    .unwrap()
-                    .offset
-                    .store(c.position, Ordering::SeqCst);
+                // The task may have started in the meantime; agreeing then would
+                // have the peer append the start of the file to its partial.
+                let moved = t.sending.as_ref().unwrap().offset.fetch_update(
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                    |o| (o != STARTED).then_some(c.position),
+                );
+                if moved.is_err() {
+                    return Some(format!(
+                        "Ignored DCC RESUME from {from}: {} is already on its way",
+                        t.filename
+                    ));
+                }
                 t.done = c.position;
                 self.rev += 1;
                 let msg = format!(
@@ -530,12 +784,23 @@ impl Transfers {
             let Some(t) = self.list.iter_mut().find(|t| t.id == id) else {
                 continue;
             };
+            // Sent before a cancel took hold. A file that made it is still news.
+            if t.cancelled && !matches!(u, Update::Done(_)) {
+                continue;
+            }
             self.rev += 1;
             match u {
                 Update::Active => t.state = State::Active,
-                Update::Progress(n) => {
+                Update::Connected(n, at) => {
+                    t.state = State::Active;
+                    t.connected = true;
+                    t.done = n;
+                    t.sample(at, n);
+                }
+                Update::Progress(n, at) => {
                     t.state = State::Active;
                     t.done = n;
+                    t.sample(at, n);
                 }
                 Update::Resumed(n) => {
                     t.done = n;
@@ -560,6 +825,7 @@ impl Transfers {
                 Update::Done(n) => {
                     t.done = n;
                     t.state = State::Done;
+                    t.cancelled = false;
                     let verb = if t.outgoing { "Sent" } else { "Received" };
                     let place = t
                         .path
@@ -576,8 +842,12 @@ impl Transfers {
                         ),
                     ));
                 }
-                Update::Failed(e) => {
+                Update::Failed(Failure {
+                    text: e,
+                    unreachable,
+                }) => {
                     t.state = State::Failed(e.clone());
+                    t.unreachable = unreachable;
                     finished.push((
                         id,
                         format!("Transfer of {} with {} failed: {e}", t.filename, t.peer),
@@ -586,6 +856,8 @@ impl Transfers {
             }
             if t.finished() {
                 self.resumes.remove(&id);
+                self.answers.remove(&id);
+                self.running.remove(&id);
             }
             if let Some(s) = t.started {
                 let secs = s.elapsed().as_secs_f64().max(0.001);

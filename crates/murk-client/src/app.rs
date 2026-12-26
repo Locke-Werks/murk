@@ -3,21 +3,26 @@
 use crate::editor::Editor;
 use murk_config::{Config, NoSecrets, Secrets};
 mod backlog;
+mod catchup;
+mod lifecycle;
+mod options;
 mod outbox;
+mod reading;
 pub use backlog::is_wrong_clock;
-pub use outbox::Queued;
+pub use catchup::{CatchUp, Progress};
+pub use lifecycle::Invite;
+pub use options::Options;
+pub use outbox::{Delivery, Queued};
 
 use murk_core::input::{self, Action, CommandEq};
 use murk_core::session::contains_word;
-use murk_core::{Command, ConnState, Engine, Event, Line, LineKind, NetworkId, Pacing};
+use murk_core::{Command, ConnState, Engine, Event, Line, LineKind, NetworkId, Pacing, Refusal};
 use murk_store::{Position, Store};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-/// Lines kept in memory per buffer; older ones page back in from the store.
-const BUFFER_CAP: usize = 5000;
 const SEARCH_LIMIT: u32 = 30;
 const TYPING_SEND_INTERVAL: Duration = Duration::from_secs(3);
 const TYPING_EXPIRE: Duration = Duration::from_secs(6);
@@ -61,6 +66,10 @@ pub struct Alert {
     pub title: String,
     /// The message without formatting codes.
     pub text: String,
+    pub time: SystemTime,
+    pub msgid: Option<String>,
+    /// It was said while we were away, see `Options::count_missed`.
+    pub missed: bool,
 }
 
 /// The message a draft answers, with enough of it to show above the draft.
@@ -77,6 +86,8 @@ pub struct Buffer {
     pub name: Option<String>,
     pub lines: VecDeque<Line>,
     pub unread: u32,
+    /// How many of the unread messages name us or were written to us alone.
+    pub mentions: u32,
     pub highlighted: bool,
     /// Rows scrolled up from the bottom. Only the view knows how many rows a line
     /// takes, so it adjusts this itself when lines come or go below, from `place`.
@@ -91,6 +102,12 @@ pub struct Buffer {
     pub joined: bool,
     /// We were in this channel when the connection ended.
     was_joined: bool,
+    /// Why the server did not let us in when we last tried.
+    pub refusal: Option<Refusal>,
+    /// The read marker as the server last had it.
+    server_marker: Option<SystemTime>,
+    /// `read_marker` is when we came, and nobody has read anything yet.
+    marker_guessed: bool,
     /// Reactions by target msgid: emoji and who reacted, in arrival order.
     pub reactions: HashMap<String, Vec<(String, Vec<String>)>>,
     /// Time of the newest line seen before the user last left this buffer.
@@ -112,6 +129,7 @@ impl Buffer {
             name,
             lines: VecDeque::new(),
             unread: 0,
+            mentions: 0,
             highlighted: false,
             scroll: 0,
             place: None,
@@ -120,6 +138,9 @@ impl Buffer {
             typing: HashMap::new(),
             joined: false,
             was_joined: false,
+            refusal: None,
+            server_marker: None,
+            marker_guessed: false,
             reactions: HashMap::new(),
             read_marker: None,
             draft: String::new(),
@@ -272,6 +293,7 @@ impl Default for Host {
 pub struct App {
     pub engine: Engine,
     pub host: Host,
+    pub options: Options,
     /// Reconnect timing for networks connected from now on.
     pub pacing: Pacing,
     /// After a reconnect, join every channel that was open, not only those on the
@@ -290,6 +312,17 @@ pub struct App {
     pub alerts: Vec<Alert>,
     /// Messages waiting for a connection, oldest first.
     pub outbox: Vec<Queued>,
+    /// Messages on their way or lately arrived.
+    sent: Vec<outbox::Sent>,
+    catching: catchup::Catching,
+    /// Channels we are invited to. The front end empties this.
+    pub invites: Vec<Invite>,
+    /// Networks that are not connected because of the server's certificate. To accept
+    /// it, set `pin` in the settings and call `apply_network`.
+    pub certificates: HashMap<NetworkId, murk_core::CertificateError>,
+    /// Channels that did not let us in, also those without a conversation here. The
+    /// front end empties this.
+    pub refused_joins: Vec<(NetworkId, String, Refusal)>,
     next_queued: u64,
     /// A script is running a line as if typed.
     running_script: bool,
@@ -339,6 +372,12 @@ impl App {
     pub fn bare(engine: Engine, store: Option<Store>, config: Config) -> Self {
         App {
             host: Host::default(),
+            options: Options::default(),
+            sent: Vec::new(),
+            catching: Default::default(),
+            invites: Vec::new(),
+            certificates: HashMap::new(),
+            refused_joins: Vec::new(),
             pacing: Pacing::default(),
             rejoin: false,
             scripts: None,
@@ -406,8 +445,7 @@ impl App {
             }
         }
         for i in now {
-            self.buffers[i].unread = 0;
-            self.buffers[i].highlighted = false;
+            self.buffers[i].seen();
         }
     }
 
@@ -430,13 +468,31 @@ impl App {
     /// only then close the store, or their lines are missing from the log.
     pub fn suspend(&mut self) -> impl Future<Output = ()> + Send + use<> {
         self.mark_read();
+        if self.views.is_none() {
+            self.keep_draft(self.active, self.editor.text());
+        }
+        self.end_visits();
         self.engine
             .suspend(Some(self.config.identity.quit_message.clone()))
     }
 
-    /// Reconnect what `suspend` took down. Put the store back first.
-    pub fn resume(&self) {
+    /// Reconnect what `suspend` took down. Put the store back first. A network that
+    /// `refresh` has connected stays up and enters its channels.
+    pub fn resume(&mut self) {
+        let visited = self.end_visits();
         self.engine.resume();
+        for id in visited {
+            if self.registered(id) {
+                self.settle_in(id);
+            }
+        }
+    }
+
+    /// What follows registration when the connection is to stay.
+    fn settle_in(&mut self, network: NetworkId) {
+        self.rejoin_channels(network);
+        self.flush_outbox(network, None);
+        self.watch_friends(network, true, &self.config.ui.friends.clone());
     }
 
     /// See `Engine::network_changed`.
@@ -493,25 +549,7 @@ impl App {
                 ));
             }
         };
-        let mut cfg = self
-            .config
-            .engine_config(&net, self.host.secrets.as_ref())
-            .map_err(|e| e.to_string())?;
-        cfg.name = net.name.clone();
-        cfg.pacing = self.pacing.clone();
-        let id = self.engine.add_network(cfg);
-        self.networks.insert(
-            id,
-            Network {
-                name: net.name.clone(),
-                state: ConnState::Connecting,
-                nick: net
-                    .nick
-                    .clone()
-                    .unwrap_or_else(|| self.config.identity.nick.clone()),
-                detail: None,
-            },
-        );
+        let id = self.add_network(&net, true)?;
         let idx = self.buffer_index(id, None);
         self.active = idx;
         self.sync_draft();
@@ -552,9 +590,14 @@ impl App {
     fn drop_network(&mut self, id: NetworkId, reason: Option<String>) {
         self.engine.send(id, Command::Disconnect { reason });
         self.engine.remove_network(id);
+        for b in self.buffers.iter().filter(|b| b.network == id) {
+            self.keep_open(id, b.name.as_deref(), false);
+        }
         self.networks.remove(&id);
         self.online.remove(&id);
         self.outbox.retain(|q| q.network != id);
+        self.sent.retain(|s| !s.is_for(id));
+        self.forget_catch_up(id);
         let active = self.current().map(|b| (b.network, b.name.clone()));
         self.buffers.retain(|b| b.network != id);
         self.active = active
@@ -575,6 +618,8 @@ impl App {
             let name = name.unwrap_or(murk_store::SERVER_BUFFER);
             s.read_marker(&self.net_name(network), name).ok().flatten()
         });
+        buf.draft = self.kept_draft(network, name);
+        self.keep_open(network, name, true);
         let pos = match name {
             None => {
                 // Server buffers go after every existing network's group.
@@ -591,6 +636,9 @@ impl App {
         if pos <= self.active && self.buffers.len() > 1 {
             self.active += 1;
         }
+        if self.options.count_missed {
+            self.recount(pos);
+        }
         pos
     }
 
@@ -599,9 +647,7 @@ impl App {
             self.mark_read();
             self.active = idx;
             if self.views.is_none() {
-                let b = &mut self.buffers[idx];
-                b.unread = 0;
-                b.highlighted = false;
+                self.buffers[idx].seen();
             }
             self.sync_draft();
         }
@@ -647,6 +693,7 @@ impl App {
         };
         let old = self.editor.swap(next);
         if let Some(i) = self.find(before.0, before.1.as_deref()) {
+            self.keep_draft(i, &old);
             self.buffers[i].draft = old;
         }
     }
@@ -656,21 +703,6 @@ impl App {
         for i in self.viewed() {
             self.mark_place(i);
         }
-    }
-
-    fn mark_place(&mut self, idx: usize) {
-        let Some(b) = self.buffers.get_mut(idx) else {
-            return;
-        };
-        // Never back: the view may have been cleared.
-        b.read_marker = b.read_marker.max(b.newest_time());
-        let b = &self.buffers[idx];
-        let (Some(store), Some(time)) = (&self.store, b.read_marker) else {
-            return;
-        };
-        let net = self.net_name(b.network);
-        let name = b.name.as_deref().unwrap_or(murk_store::SERVER_BUFFER);
-        let _ = store.set_read_marker(&net, name, time);
     }
 
     pub fn handle_event(&mut self, ev: Event) {
@@ -684,7 +716,9 @@ impl App {
                 state,
                 detail,
             } => {
+                let mut was_up = false;
                 if let Some(n) = self.networks.get_mut(&network) {
+                    was_up = n.state == ConnState::Connected;
                     n.state = state;
                     n.detail = detail.clone();
                 }
@@ -699,16 +733,20 @@ impl App {
                     for b in self.buffers.iter_mut().filter(|b| b.network == network) {
                         b.was_joined |= b.joined;
                         b.joined = false;
+                        b.server_marker = None;
                         b.forget_asked();
                     }
+                    self.catch_up_stopped(network, was_up);
+                    self.unconfirmed(network);
                 }
                 self.local_line(network, None, LineKind::Server, &text);
                 let name = self.net_name(network);
                 match state {
                     ConnState::Connected => {
-                        self.rejoin_channels(network);
-                        self.flush_outbox(network, None);
-                        self.watch_friends(network, true, &self.config.ui.friends.clone());
+                        self.certificates.remove(&network);
+                        if !self.visiting(network) {
+                            self.settle_in(network);
+                        }
                         self.script_event(network, "connect", &[("network", &name)])
                     }
                     ConnState::Disconnected => {
@@ -732,8 +770,13 @@ impl App {
                     .retain(|(n, c)| !(*n == network && c.eq_ignore_ascii_case(&channel)));
                 let requested = self.pending_focus.len() != before;
                 let i = self.buffer_index(network, Some(&channel));
+                if self.options.count_missed {
+                    self.start_reading(i);
+                }
+                self.catch_up_on(network, &channel);
                 self.buffers[i].joined = true;
                 self.buffers[i].was_joined = false;
+                self.buffers[i].refusal = None;
                 self.flush_outbox(network, Some(&channel));
                 self.remember_channel(network, &channel, true);
                 if requested || on_server_buffer {
@@ -761,6 +804,61 @@ impl App {
                     self.closing.remove(pos);
                     self.remove_buffer(i);
                 }
+            }
+            Event::History { network, page } => self.history_page(network, page),
+            Event::HistoryFailed {
+                network,
+                query,
+                refusal,
+            } => self.history_failed(network, query, refusal),
+            Event::ReadMarker {
+                network,
+                target,
+                time,
+            } => self.marker_from_server(network, &target, time),
+            Event::JoinRefused {
+                network,
+                channel,
+                refusal,
+            } => self.join_refused(network, channel, refusal),
+            Event::SendRefused {
+                network,
+                target,
+                label,
+                refusal,
+            } => self.send_refused(network, &target, label.as_deref(), refusal),
+            Event::Written { network, id } => self.written(network, id),
+            Event::Unwritten {
+                network,
+                id,
+                started,
+                torn,
+                rest,
+            } => self.unwritten(network, id, started, torn, rest),
+            Event::Delivered {
+                network,
+                label,
+                msgid,
+            } => self.delivered(network, &label, msgid),
+            Event::Invited {
+                network,
+                channel,
+                by,
+                nick,
+            } => {
+                let me = self.networks.get(&network).map(|n| n.nick.as_str());
+                if me.is_some_and(|m| m.eq_ignore_ascii_case(&nick)) && !self.ignored(&by, None) {
+                    let invite = Invite {
+                        network,
+                        channel,
+                        by,
+                        time: SystemTime::now(),
+                    };
+                    lifecycle::keep(&mut self.invites, invite);
+                }
+            }
+            Event::Certificate { network, problem } => {
+                self.certificates.insert(network, problem);
             }
             Event::Typing {
                 network,
@@ -793,6 +891,11 @@ impl App {
                     use std::io::Write;
                     let dir = if outgoing { ">>" } else { "<<" };
                     let _ = writeln!(f, "{network} {dir} {}", msg.to_wire());
+                }
+                // The end of the message of the day, or its absence. Only by then has
+                // the server said what it can do.
+                if !outgoing && matches!(msg.command.as_str(), "376" | "422") {
+                    self.catch_up_ready(network);
                 }
             }
             Event::React {
@@ -942,14 +1045,8 @@ impl App {
 
     /// Only for lines that are shown: not from ignored people, not hidden by a
     /// script, and with highlight words already applied.
-    fn alert_for(&mut self, l: &Line) {
-        if l.own
-            || l.history
-            || !matches!(
-                l.kind,
-                LineKind::Privmsg | LineKind::Action | LineKind::Notice
-            )
-        {
+    fn alert_for(&mut self, l: &Line, missed: bool) {
+        if l.own || !l.is_chat() {
             return;
         }
         let sender = l.sender.clone().unwrap_or_default();
@@ -966,6 +1063,9 @@ impl App {
                     _ => sender,
                 },
                 text: murk_proto::format::strip(&l.text),
+                time: l.time,
+                msgid: l.msgid.clone(),
+                missed,
             });
         }
     }
@@ -1048,45 +1148,77 @@ impl App {
                 return;
             }
         }
-        self.alert_for(&line);
-        let idx = self.buffer_index(line.network, line.buffer.as_deref());
-        self.adding = None;
         if line.history {
+            let known = self.find(line.network, line.buffer.as_deref());
+            let idx = self.buffer_index(line.network, line.buffer.as_deref());
+            self.adding = None;
+            // Missed, and new to the log: for whoever wants to hear of it.
+            let missed = self.options.count_missed
+                && !line.own
+                && line.is_chat()
+                && !is_wrong_clock(line.time)
+                && self.buffers[idx].read_marker.is_none_or(|t| line.time > t);
+            if missed {
+                self.alert_for(&line, true);
+                // A conversation opened just now has counted it already.
+                if known.is_some() {
+                    self.count_line(idx, line.highlight);
+                }
+            }
             // Not news: it goes where it was said, and nothing announces it.
             self.buffers[idx].insert(line, logged);
+            if self.options.catch_up.is_some() {
+                self.buffers[idx].trim(self.options.line_cap);
+            }
             return;
         }
+        self.alert_for(&line, false);
+        let known = self.find(line.network, line.buffer.as_deref()).is_some();
+        let idx = self.buffer_index(line.network, line.buffer.as_deref());
+        self.adding = None;
         let on_screen = self.viewed().contains(&idx);
         let counts = matches!(
             line.kind,
             LineKind::Privmsg | LineKind::Notice | LineKind::Action
         ) && !line.own;
-        let is_query = line.buffer.is_some() && !self.buffers[idx].is_channel_like();
-        // Muted buffers stay quiet unless someone addresses us directly; silenced ones always do.
-        let level = self.notify_level(idx);
-        let muted = match level {
-            NotifyLevel::None => true,
-            NotifyLevel::Mentions => !line.highlight,
-            _ => false,
-        };
-        let alert_all = level == NotifyLevel::All;
-        let buf = &mut self.buffers[idx];
         if let Some(s) = &line.sender {
-            buf.typing.remove(s);
+            self.buffers[idx].typing.remove(s);
         }
-        if counts && !muted {
+        if counts && !self.is_quiet(idx, line.highlight) {
             self.flash = Some(Instant::now());
-        }
-        let buf = &mut self.buffers[idx];
-        if !on_screen && counts && !muted {
-            buf.unread += 1;
-            if line.highlight || is_query || alert_all {
-                buf.highlighted = true;
+            // A conversation opened by this very line has counted it already.
+            if !on_screen && self.options.count_missed && !known {
+                self.bell |= self.buffers[idx].highlighted;
+            } else if !on_screen && self.count_line(idx, line.highlight) {
                 self.bell = true;
             }
         }
+        let buf = &mut self.buffers[idx];
         buf.push(line, logged);
-        buf.trim();
+        buf.trim(self.options.line_cap);
+    }
+
+    /// Muted buffers stay quiet unless someone addresses us directly; silenced ones always do.
+    fn is_quiet(&self, idx: usize, highlight: bool) -> bool {
+        match self.notify_level(idx) {
+            NotifyLevel::None => true,
+            NotifyLevel::Mentions => !highlight,
+            _ => false,
+        }
+    }
+
+    /// Count an unread message. Returns whether it deserves attention.
+    fn count_line(&mut self, idx: usize, highlight: bool) -> bool {
+        if self.is_quiet(idx, highlight) || self.viewed().contains(&idx) {
+            return false;
+        }
+        let all = self.notify_level(idx) == NotifyLevel::All;
+        let b = &mut self.buffers[idx];
+        let for_us = highlight || b.name.is_some() && !b.is_channel_like();
+        b.unread += 1;
+        b.mentions += for_us as u32;
+        b.highlighted |= for_us || all;
+        for_us || all
     }
 
     fn local_line(
@@ -1586,6 +1718,7 @@ impl App {
     pub fn tick(&mut self) {
         let now = Instant::now();
         self.expire_queued();
+        self.catch_up_tick();
         for (_, msg) in self.transfers.poll() {
             self.info(&msg);
         }
@@ -1693,8 +1826,7 @@ impl App {
         if self.is_muted(idx)
             && let Some(b) = self.buffers.get_mut(idx)
         {
-            b.unread = 0;
-            b.highlighted = false;
+            b.seen();
         }
     }
 
@@ -1720,8 +1852,7 @@ impl App {
 
     pub fn mark_read_at(&mut self, idx: usize) {
         if let Some(b) = self.buffers.get_mut(idx) {
-            b.unread = 0;
-            b.highlighted = false;
+            b.seen();
         }
         self.mark_place(idx);
     }
@@ -2211,7 +2342,8 @@ impl App {
         if i >= self.buffers.len() {
             return;
         }
-        self.buffers.remove(i);
+        let b = self.buffers.remove(i);
+        self.keep_open(b.network, b.name.as_deref(), false);
         if self.active > i {
             self.active -= 1;
         }
@@ -2225,8 +2357,8 @@ impl App {
             (b.network, b.name.clone(), b.joined, b.is_channel_like());
         match name {
             Some(n) => {
-                self.outbox
-                    .retain(|q| !(q.network == net && q.target.eq_ignore_ascii_case(&n)));
+                self.drop_queued_where(|q| q.network == net && q.target.eq_ignore_ascii_case(&n));
+                self.keep_open(net, Some(&n), false);
                 if joined && channel {
                     self.engine.send(
                         net,

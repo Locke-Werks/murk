@@ -2,10 +2,14 @@
 //! reconnect, unless that takes so long that they would arrive out of nowhere.
 
 use super::App;
-use murk_core::{Command, LineKind, NetworkId};
+use murk_core::{Command, LineKind, NetworkId, Refusal};
+use murk_store::Unsent;
 use std::time::{Duration, SystemTime};
 
-const MAX_WAIT: Duration = Duration::from_secs(600);
+/// How many sent messages are remembered to tell what became of them.
+const REMEMBERED: usize = 200;
+/// A refusal that does not say which message it means is about one sent just now.
+const JUST_NOW: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Queued {
@@ -19,8 +23,47 @@ pub struct Queued {
     pub reply_to: Option<String>,
     /// When it was typed.
     pub time: SystemTime,
-    /// Waited too long. It is only sent by `App::send_queued`.
+    /// Waited too long, or was refused. It is only sent by `App::send_queued`.
     pub expired: bool,
+    /// Why it was not sent: the server refused it, or the channel it is for. In the
+    /// second case it still goes out by itself once we are in the channel.
+    pub refused: Option<Refusal>,
+    /// Its row in the log, with `Options::keep_unsent`.
+    stored: Option<i64>,
+}
+
+/// What became of a message sent with `App::send_tracked`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Delivery {
+    /// In `App::outbox`, or waiting for its turn on the way out.
+    Waiting,
+    /// On its way. It stays so on servers that do not confirm messages.
+    Sent,
+    /// The server passed it on.
+    Confirmed { msgid: Option<String> },
+    /// It is in `App::outbox` again, with the reason.
+    Refused(Refusal),
+}
+
+#[derive(Debug)]
+pub(super) struct Sent {
+    message: Queued,
+    /// The server will say whether it got it.
+    confirms: bool,
+    /// The engine has handed it to the system. Until then it waits for its turn.
+    written: bool,
+    at: SystemTime,
+    delivery: Delivery,
+}
+
+impl Sent {
+    pub(super) fn is_for(&self, network: NetworkId) -> bool {
+        self.message.network == network
+    }
+}
+
+fn label(id: u64) -> String {
+    format!("out{id}")
 }
 
 impl App {
@@ -34,23 +77,23 @@ impl App {
         action: bool,
         reply_to: Option<String>,
     ) {
-        let up = self.engine.with_state(network, |s| s.registered) == Some(true);
-        let behind_others = self
-            .outbox
-            .iter()
-            .any(|q| !q.expired && q.network == network && q.target.eq_ignore_ascii_case(&target));
-        if self.running_script || (up && !behind_others) {
-            return self.transmit(network, target, text, action, reply_to);
-        }
-        let when = if up {
-            format!("once {target} is joined")
-        } else {
-            "after reconnecting".to_string()
-        };
-        self.info(&format!("This will be sent {when}: {text}"));
+        let track = self.options.quiet_outbox && !self.running_script;
+        self.new_message(network, target, text, action, reply_to, track);
+    }
+
+    fn new_message(
+        &mut self,
+        network: NetworkId,
+        target: String,
+        text: String,
+        action: bool,
+        reply_to: Option<String>,
+        track: bool,
+    ) -> u64 {
         self.next_queued += 1;
-        self.outbox.push(Queued {
-            id: self.next_queued,
+        let id = self.next_queued;
+        let message = Queued {
+            id,
             network,
             target,
             text,
@@ -58,19 +101,180 @@ impl App {
             reply_to,
             time: SystemTime::now(),
             expired: false,
-        });
+            refused: None,
+            stored: None,
+        };
+        self.dispatch(message, track);
+        id
+    }
+
+    /// Send a message to buffer `idx` as it is, without looking for commands in it,
+    /// and follow it by the id this returns, see `App::delivery`.
+    pub fn send_tracked(&mut self, idx: usize, text: &str) -> Option<u64> {
+        let b = self.buffers.get_mut(idx)?;
+        let (network, target) = (b.network, b.name.clone()?);
+        let reply_to = b.reply.take().map(|r| r.msgid);
+        Some(self.new_message(network, target, text.to_string(), false, reply_to, true))
+    }
+
+    /// What became of a message, while it is remembered.
+    pub fn delivery(&self, id: u64) -> Option<Delivery> {
+        if let Some(q) = self.outbox.iter().find(|q| q.id == id) {
+            return Some(match &q.refused {
+                Some(r) if q.expired => Delivery::Refused(r.clone()),
+                _ => Delivery::Waiting,
+            });
+        }
+        let sent = self.sent.iter().find(|s| s.message.id == id)?;
+        Some(match sent.delivery {
+            Delivery::Sent if !sent.written => Delivery::Waiting,
+            ref d => d.clone(),
+        })
+    }
+
+    fn dispatch(&mut self, q: Queued, track: bool) {
+        let (network, target) = (q.network, q.target.clone());
+        let up = self.registered(network) && !self.visiting(network);
+        let behind_others = self
+            .outbox
+            .iter()
+            .any(|o| !o.expired && o.network == network && o.target.eq_ignore_ascii_case(&target));
+        let outside = self.options.quiet_outbox && self.waits_for_join(network, &target);
+        if self.running_script || (up && !behind_others && !outside) {
+            return self.transmit(q, track);
+        }
+        if !self.options.quiet_outbox {
+            let when = if up {
+                format!("once {target} is joined")
+            } else {
+                "after reconnecting".to_string()
+            };
+            self.info(&format!("This will be sent {when}: {}", q.text));
+        }
+        self.enqueue(q);
         self.engine.retry(network);
     }
 
-    fn transmit(
+    /// Whether we were in this channel and are not back in it yet.
+    fn waits_for_join(&self, network: NetworkId, target: &str) -> bool {
+        self.find(network, Some(target))
+            .is_some_and(|i| self.buffers[i].was_joined && !self.buffers[i].joined)
+    }
+
+    fn enqueue(&mut self, mut q: Queued) {
+        if self.options.keep_unsent
+            && q.stored.is_none()
+            && let Some(store) = &self.store
+        {
+            let row = Unsent {
+                id: 0,
+                target: q.target.clone(),
+                text: q.text.clone(),
+                action: q.action,
+                reply_to: q.reply_to.clone(),
+                time: q.time,
+            };
+            q.stored = store.add_unsent(&self.net_name(q.network), &row).ok();
+        }
+        self.outbox.push(q);
+    }
+
+    /// Put back what was on its way, in the order it was typed.
+    fn put_back(&mut self, q: Queued) {
+        let id = q.id;
+        self.enqueue(q);
+        if let Some(at) = self.outbox.iter().position(|o| o.id > id) {
+            self.outbox[at..].rotate_right(1);
+        }
+    }
+
+    pub(super) fn written(&mut self, network: NetworkId, id: u64) {
+        let mine = |s: &&mut Sent| s.is_for(network) && s.message.id == id;
+        if let Some(s) = self.sent.iter_mut().find(mine) {
+            s.written = true;
+            s.at = SystemTime::now();
+        }
+    }
+
+    /// The connection ended before all of this was written.
+    pub(super) fn unwritten(
         &mut self,
         network: NetworkId,
-        target: String,
-        text: String,
-        action: bool,
-        reply_to: Option<String>,
+        id: Option<u64>,
+        started: bool,
+        torn: Option<String>,
+        rest: String,
     ) {
-        let cmd = match reply_to {
+        let Some(id) = id else {
+            if self.options.quiet_outbox && !self.visiting(network) {
+                let text = format!("The connection ended before this was sent: {rest}");
+                self.local_line(network, None, LineKind::Server, &text);
+            }
+            return;
+        };
+        let mine = |s: &Sent| s.is_for(network) && s.message.id == id;
+        let Some(i) = self.sent.iter().position(mine) else {
+            return;
+        };
+        let mut q = self.sent.remove(i).message;
+        if let Some(text) = torn {
+            // Whoever wrote it decides whether to risk sending it twice.
+            let mut part = q.clone();
+            part.text = text;
+            part.expired = true;
+            if !rest.is_empty() {
+                self.next_queued += 1;
+                q.id = self.next_queued;
+            }
+            self.put_back(part);
+        }
+        if !rest.is_empty() {
+            if started {
+                q.text = rest;
+                q.reply_to = None;
+            }
+            self.put_back(q);
+        }
+    }
+
+    fn forget_stored(&self, q: &mut Queued) {
+        if let (Some(store), Some(row)) = (&self.store, q.stored.take()) {
+            let _ = store.remove_unsent(row);
+        }
+    }
+
+    /// What waited for this network when the program last ran.
+    pub(super) fn load_unsent(&mut self, network: NetworkId) {
+        if !self.options.keep_unsent {
+            return;
+        }
+        let Some(store) = &self.store else { return };
+        let mut kept = store.unsent(&self.net_name(network)).unwrap_or_default();
+        kept.sort_by_key(|u| u.time);
+        for u in kept {
+            self.next_queued += 1;
+            self.outbox.push(Queued {
+                id: self.next_queued,
+                network,
+                target: u.target,
+                text: u.text,
+                action: u.action,
+                reply_to: u.reply_to,
+                time: u.time,
+                expired: false,
+                refused: None,
+                stored: Some(u.id),
+            });
+        }
+    }
+
+    fn transmit(&mut self, mut q: Queued, track: bool) {
+        self.forget_stored(&mut q);
+        q.expired = false;
+        q.refused = None;
+        let network = q.network;
+        let (target, text, action) = (q.target.clone(), q.text.clone(), q.action);
+        let cmd = match q.reply_to.clone() {
             Some(msgid) if self.relays_tag(network, "draft/reply") => Command::Reply {
                 target,
                 msgid,
@@ -98,23 +302,109 @@ impl App {
                 action,
             },
         };
+        if !track {
+            self.engine.send(network, cmd);
+            return;
+        }
+        let confirms = self.engine.with_state(network, |s| {
+            s.has_cap("labeled-response") && s.has_cap("echo-message")
+        }) == Some(true);
+        let cmd = Command::Labeled {
+            label: label(q.id),
+            command: Box::new(cmd),
+        };
+        let cmd = Command::Typed {
+            id: q.id,
+            command: Box::new(cmd),
+        };
         self.engine.send(network, cmd);
+        if self.sent.len() >= REMEMBERED
+            && let Some(old) = self.sent.iter().position(|s| s.written)
+        {
+            self.sent.remove(old);
+        }
+        self.sent.push(Sent {
+            message: q,
+            confirms,
+            written: false,
+            at: SystemTime::now(),
+            delivery: Delivery::Sent,
+        });
+    }
+
+    pub(super) fn delivered(&mut self, network: NetworkId, name: &str, msgid: Option<String>) {
+        let mine = |s: &&mut Sent| s.message.network == network && label(s.message.id) == name;
+        if let Some(s) = self.sent.iter_mut().find(mine) {
+            s.delivery = Delivery::Confirmed { msgid };
+        }
+    }
+
+    pub(super) fn send_refused(
+        &mut self,
+        network: NetworkId,
+        target: &str,
+        name: Option<&str>,
+        refusal: Refusal,
+    ) {
+        let at = self.sent.iter().rposition(|s| {
+            s.message.network == network
+                && s.delivery == Delivery::Sent
+                && match name {
+                    Some(l) => label(s.message.id) == l,
+                    None => {
+                        !s.confirms
+                            && s.message.target.eq_ignore_ascii_case(target)
+                            && s.at.elapsed().is_ok_and(|d| d < JUST_NOW)
+                    }
+                }
+        });
+        if let Some(i) = at {
+            let mut q = self.sent.remove(i).message;
+            q.expired = true;
+            q.refused = Some(refusal);
+            self.enqueue(q);
+        }
+    }
+
+    /// Messages the server never confirmed before the connection ended may be lost
+    /// or not. Whoever wrote them decides.
+    pub(super) fn unconfirmed(&mut self, network: NetworkId) {
+        let open =
+            |s: &Sent| s.message.network == network && s.confirms && s.delivery == Delivery::Sent;
+        let (lost, kept) = std::mem::take(&mut self.sent).into_iter().partition(open);
+        self.sent = kept;
+        for s in lost {
+            let mut q = s.message;
+            q.expired = true;
+            self.enqueue(q);
+        }
+    }
+
+    /// The messages for a channel that did not let us in wait, and say why.
+    pub(super) fn hold_queued(&mut self, network: NetworkId, channel: &str, refusal: &Refusal) {
+        for q in &mut self.outbox {
+            if q.network == network && !q.expired && q.target.eq_ignore_ascii_case(channel) {
+                q.refused = Some(refusal.clone());
+            }
+        }
     }
 
     /// Send what waits for this network. Messages to a channel we were in go out
     /// when we are back in it, so this runs again, with its name, after each join.
     pub(super) fn flush_outbox(&mut self, network: NetworkId, joined: Option<&str>) {
+        if self.visiting(network) {
+            return;
+        }
         self.expire_queued();
+        let track = self.options.quiet_outbox;
         let mut join: Vec<String> = Vec::new();
         for q in std::mem::take(&mut self.outbox) {
             let mine = !q.expired
                 && q.network == network
                 && joined.is_none_or(|c| c.eq_ignore_ascii_case(&q.target));
-            let waits = self
-                .find(network, Some(&q.target))
-                .is_some_and(|i| self.buffers[i].was_joined && !self.buffers[i].joined);
+            let waits = self.waits_for_join(network, &q.target);
             if mine && !waits {
-                self.transmit(network, q.target, q.text, q.action, q.reply_to);
+                self.transmit(q, track);
                 continue;
             }
             if mine && !join.iter().any(|c| c.eq_ignore_ascii_case(&q.target)) {
@@ -133,31 +423,68 @@ impl App {
 
     pub(super) fn expire_queued(&mut self) {
         let now = SystemTime::now();
+        let age = self.options.queue_age;
         let mut late = Vec::new();
         for q in &mut self.outbox {
-            if !q.expired && now.duration_since(q.time).is_ok_and(|d| d > MAX_WAIT) {
+            if !q.expired && now.duration_since(q.time).is_ok_and(|d| d > age) {
                 q.expired = true;
                 late.push((q.network, q.target.clone(), q.text.clone()));
             }
         }
+        if self.options.quiet_outbox {
+            return;
+        }
+        let minutes = age.as_secs() / 60;
         for (network, target, text) in late {
-            let text = format!("Not sent, it waited more than 10 minutes: {text}");
+            let text = format!("Not sent, it waited more than {minutes} minutes: {text}");
             let buffer = self.find(network, Some(&target)).map(|_| target);
             self.local_line(network, buffer, LineKind::Server, &text);
         }
     }
 
     /// Send a queued message now, also one that expired. Without a connection it
-    /// goes back in the queue.
+    /// goes back in the queue, as if it had just been typed.
     pub fn send_queued(&mut self, id: u64) {
         if let Some(i) = self.outbox.iter().position(|q| q.id == id) {
-            let q = self.outbox.remove(i);
-            self.say(q.network, q.target, q.text, q.action, q.reply_to);
+            let mut q = self.outbox.remove(i);
+            self.forget_stored(&mut q);
+            q.time = SystemTime::now();
+            q.expired = false;
+            q.refused = None;
+            self.dispatch(q, self.options.quiet_outbox);
         }
+    }
+
+    /// Change the text of a waiting message, which also makes it young again. One
+    /// the server refused still waits for `send_queued`. False when it is gone.
+    pub fn edit_queued(&mut self, id: u64, text: &str) -> bool {
+        let Some(q) = self.outbox.iter_mut().find(|q| q.id == id) else {
+            return false;
+        };
+        q.text = text.to_string();
+        q.time = SystemTime::now();
+        q.expired &= q.refused.is_some();
+        let (network, stored) = (q.network, q.stored);
+        if let (Some(store), Some(row)) = (&self.store, stored) {
+            let _ = store.update_unsent_text(row, text);
+        }
+        if self.registered(network) {
+            self.flush_outbox(network, None);
+        }
+        true
     }
 
     /// Forget a queued message.
     pub fn drop_queued(&mut self, id: u64) {
-        self.outbox.retain(|q| q.id != id);
+        self.drop_queued_where(|q| q.id == id);
+    }
+
+    pub(super) fn drop_queued_where(&mut self, gone: impl Fn(&Queued) -> bool) {
+        let (dropped, kept): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.outbox).into_iter().partition(gone);
+        self.outbox = kept;
+        for mut q in dropped {
+            self.forget_stored(&mut q);
+        }
     }
 }

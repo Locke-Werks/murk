@@ -25,6 +25,10 @@ use std::path::Path;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+mod info;
+use info::Record;
+pub use info::{EVENTS, ScriptError, ScriptInfo};
+
 /// Where a hook ran: script output goes back here unless it names a target.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Ctx {
@@ -65,32 +69,78 @@ pub struct Message {
     pub msgid: Option<String>,
 }
 
+/// A function and the script that registered it.
+#[derive(Clone)]
+struct Callback {
+    func: Function,
+    script: Rc<str>,
+}
+
 struct Timer {
     id: u64,
     due: Instant,
     every: Option<Duration>,
-    func: Function,
+    func: Callback,
     ctx: Ctx,
 }
 
 #[derive(Default)]
 struct State {
-    hooks: HashMap<String, Vec<Function>>,
-    commands: HashMap<String, (Function, String)>,
+    hooks: HashMap<String, Vec<Callback>>,
+    commands: HashMap<String, (Callback, String)>,
     timers: Vec<Timer>,
     next_timer: u64,
     ctx: Ctx,
     actions: Vec<(Ctx, Action)>,
-    /// Script currently loading, for error messages.
-    loading: Option<String>,
+    /// The script that is loading or called: what is registered now is its own.
+    running: Rc<str>,
+    /// Every script that was tried, in that order.
+    records: Vec<Record>,
+}
+
+impl State {
+    fn own(&self, func: Function) -> Callback {
+        Callback {
+            func,
+            script: self.running.clone(),
+        }
+    }
+
+    fn record(&mut self, name: &str) -> &mut Record {
+        let i = match self.records.iter().position(|r| r.name == name) {
+            Some(i) => i,
+            None => {
+                self.records.push(Record {
+                    name: name.to_string(),
+                    ..Default::default()
+                });
+                self.records.len() - 1
+            }
+        };
+        &mut self.records[i]
+    }
+
+    fn failed(&mut self, name: &str, error: &str) {
+        let known: Vec<&str> = self.records.iter().map(|r| r.name.as_str()).collect();
+        let error = ScriptError::parse(name, &known, error);
+        self.record(name).last_error = Some(error);
+    }
+}
+
+#[derive(Default)]
+struct Limit {
+    /// When the running callback has had its time.
+    deadline: Cell<Option<Instant>>,
+    /// Where the running callback was when told to stop, as `name.lua:12: `. Lua does
+    /// not add it to this error.
+    hit: RefCell<Option<String>>,
 }
 
 pub struct ScriptHost {
     lua: Lua,
     state: Rc<RefCell<State>>,
     loaded: Vec<String>,
-    /// When the running callback has had its time.
-    deadline: Rc<Cell<Option<Instant>>>,
+    limit: Rc<Limit>,
 }
 
 /// Keep runaway scripts from freezing the client.
@@ -104,14 +154,14 @@ impl ScriptHost {
         let lua = Lua::new_with(libs, LuaOptions::default()).map_err(|e| e.to_string())?;
         let _ = lua.set_memory_limit(MEMORY_LIMIT);
         let state = Rc::new(RefCell::new(State::default()));
-        let deadline = Rc::default();
-        limit_time(&lua, &deadline).map_err(|e| e.to_string())?;
+        let limit = Rc::default();
+        limit_time(&lua, &limit).map_err(|e| e.to_string())?;
         install_api(&lua, &state).map_err(|e| e.to_string())?;
         Ok(ScriptHost {
             lua,
             state,
             loaded: Vec::new(),
-            deadline,
+            limit,
         })
     }
 
@@ -138,23 +188,72 @@ impl ScriptHost {
                         errors.push(e);
                     }
                 }
-                Err(e) => errors.push(format!("{name}: {e}")),
+                Err(e) => {
+                    self.state.borrow_mut().record(&name).last_error = Some(ScriptError {
+                        script: name.clone(),
+                        line: None,
+                        message: e.to_string(),
+                    });
+                    errors.push(format!("{name}: {e}"));
+                }
             }
         }
         errors
     }
 
     pub fn load(&mut self, name: &str, src: &str) -> Result<(), String> {
-        self.state.borrow_mut().loading = Some(name.to_string());
+        {
+            let mut st = self.state.borrow_mut();
+            *st.record(name) = Record {
+                name: name.to_string(),
+                ..Default::default()
+            };
+            st.running = name.into();
+        }
         let r = self.lua.load(src).set_name(format!("@{name}.lua")).exec();
-        self.state.borrow_mut().loading = None;
-        r.map_err(|e| format!("{name}: {}", short(&e)))?;
+        let mut st = self.state.borrow_mut();
+        if let Err(e) = r {
+            st.failed(name, &e.to_string());
+            return Err(format!("{name}: {}", short(&e)));
+        }
+        st.record(name).loaded = true;
         self.loaded.push(name.to_string());
         Ok(())
     }
 
     pub fn loaded(&self) -> &[String] {
         &self.loaded
+    }
+
+    /// Every script that was tried, also those that failed to load, in load order.
+    pub fn scripts(&self) -> Vec<ScriptInfo> {
+        let st = self.state.borrow();
+        st.records
+            .iter()
+            .map(|r| {
+                let own = |c: &Callback| *c.script == *r.name;
+                let mut commands: Vec<_> = st
+                    .commands
+                    .iter()
+                    .filter(|(_, (c, _))| own(c))
+                    .map(|(name, (_, help))| (name.clone(), help.clone()))
+                    .collect();
+                commands.sort();
+                ScriptInfo {
+                    name: r.name.clone(),
+                    loaded: r.loaded,
+                    events: EVENTS
+                        .iter()
+                        .filter(|e| st.hooks.get(**e).is_some_and(|h| h.iter().any(own)))
+                        .map(|e| e.to_string())
+                        .collect(),
+                    commands,
+                    timers: st.timers.iter().filter(|t| own(&t.func)).count(),
+                    stopped: r.stopped.clone(),
+                    last_error: r.last_error.clone(),
+                }
+            })
+            .collect()
     }
 
     /// Custom commands with their help text, sorted.
@@ -170,10 +269,22 @@ impl ScriptHost {
         v
     }
 
-    fn call<R: FromLuaMulti>(&self, f: &Function, args: impl IntoLuaMulti) -> mlua::Result<R> {
-        self.deadline.set(Some(Instant::now() + TIME_LIMIT));
-        let r = f.call(args);
-        self.deadline.set(None);
+    fn call<R: FromLuaMulti>(&self, f: &Callback, args: impl IntoLuaMulti) -> mlua::Result<R> {
+        self.state.borrow_mut().running = f.script.clone();
+        self.limit.deadline.set(Some(Instant::now() + TIME_LIMIT));
+        let r = f.func.call(args);
+        self.limit.deadline.set(None);
+        let hit = self.limit.hit.take();
+        if let Err(e) = &r {
+            let mut st = self.state.borrow_mut();
+            match hit {
+                Some(place) => {
+                    st.failed(&f.script, &format!("{place}{}", out_of_time()));
+                    st.record(&f.script).stopped = Some(out_of_time());
+                }
+                None => st.failed(&f.script, &e.to_string()),
+            }
+        }
         r
     }
 
@@ -181,7 +292,7 @@ impl ScriptHost {
         self.state.borrow_mut().ctx = ctx.clone();
     }
 
-    fn hooks(&self, event: &str) -> Vec<Function> {
+    fn hooks(&self, event: &str) -> Vec<Callback> {
         self.state
             .borrow()
             .hooks
@@ -261,7 +372,7 @@ impl ScriptHost {
 
     /// Fire due timers. Errors are returned; a failing timer is dropped.
     pub fn tick(&self, now: Instant) -> Vec<String> {
-        let due: Vec<(u64, Function, Ctx)> = {
+        let due: Vec<(u64, Callback, Ctx)> = {
             let mut st = self.state.borrow_mut();
             let mut out = Vec::new();
             st.timers.retain_mut(|t| {
@@ -316,28 +427,39 @@ fn short(e: &mlua::Error) -> String {
     s.lines().next().unwrap_or("").to_string()
 }
 
+fn out_of_time() -> String {
+    format!("stopped after {} ms", TIME_LIMIT.as_millis())
+}
+
 /// Stop a callback once its deadline has passed. Built-in functions are not
 /// interrupted, only the script between them.
-fn limit_time(lua: &Lua, deadline: &Rc<Cell<Option<Instant>>>) -> mlua::Result<()> {
-    let check = |deadline: &Cell<Option<Instant>>| {
-        if deadline.get().is_some_and(|d| Instant::now() >= d) {
-            return Err(mlua::Error::runtime(format!(
-                "stopped after {} ms",
-                TIME_LIMIT.as_millis()
-            )));
+fn limit_time(lua: &Lua, limit: &Rc<Limit>) -> mlua::Result<()> {
+    let check = |limit: &Limit, place: &dyn Fn() -> Option<String>| {
+        if limit.deadline.get().is_some_and(|d| Instant::now() >= d) {
+            limit
+                .hit
+                .borrow_mut()
+                .get_or_insert_with(|| place().unwrap_or_default());
+            return Err(mlua::Error::runtime(out_of_time()));
         }
         Ok(())
     };
     // Coroutines take the hook over from the thread that makes them.
-    let d = deadline.clone();
+    let l = limit.clone();
     lua.set_global_hook(
         HookTriggers::new().every_nth_instruction(1000),
-        move |_, _| check(&d).map(|()| VmState::Continue),
+        move |_, debug| {
+            let place = || {
+                let line = debug.current_line()?;
+                Some(format!("{}:{line}: ", debug.source().short_src?))
+            };
+            check(&l, &place).map(|()| VmState::Continue)
+        },
     )?;
     // A script that catches the error and tries again would never end, so whatever
     // catches errors passes this one on.
-    let d = deadline.clone();
-    let check = lua.create_function(move |_, ()| check(&d))?;
+    let l = limit.clone();
+    let check = lua.create_function(move |_, ()| check(&l, &|| None))?;
     lua.load(
         r#"
         local check = ...
@@ -359,14 +481,15 @@ fn install_api(lua: &Lua, state: &Rc<RefCell<State>>) -> mlua::Result<()> {
     murk.set(
         "on",
         lua.create_function(move |_, (event, f): (String, Function)| {
-            let known = ["message", "input", "join", "part", "connect", "disconnect"];
-            if !known.contains(&event.as_str()) {
+            if !EVENTS.contains(&event.as_str()) {
                 return Err(mlua::Error::runtime(format!(
                     "unknown event '{event}', expected one of: {}",
-                    known.join(", ")
+                    EVENTS.join(", ")
                 )));
             }
-            st.borrow_mut().hooks.entry(event).or_default().push(f);
+            let mut s = st.borrow_mut();
+            let f = s.own(f);
+            s.hooks.entry(event).or_default().push(f);
             Ok(())
         })?,
     )?;
@@ -378,7 +501,9 @@ fn install_api(lua: &Lua, state: &Rc<RefCell<State>>) -> mlua::Result<()> {
             move |_, (name, f, help): (String, Function, Option<String>)| {
                 let name = name.trim_start_matches('/').to_lowercase();
                 let help = help.unwrap_or_else(|| format!("/{name}"));
-                st.borrow_mut().commands.insert(name, (f, help));
+                let mut s = st.borrow_mut();
+                let f = s.own(f);
+                s.commands.insert(name, (f, help));
                 Ok(())
             },
         )?,
@@ -468,11 +593,12 @@ fn install_api(lua: &Lua, state: &Rc<RefCell<State>>) -> mlua::Result<()> {
             s.next_timer += 1;
             let id = s.next_timer;
             let ctx = s.ctx.clone();
+            let func = s.own(f);
             s.timers.push(Timer {
                 id,
                 due: Instant::now() + d,
                 every: repeat.unwrap_or(false).then_some(d),
-                func: f,
+                func,
                 ctx,
             });
             Ok(id)

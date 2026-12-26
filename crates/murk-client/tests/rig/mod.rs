@@ -171,6 +171,32 @@ impl Rig {
         s
     }
 
+    /// Take the next connection and register the client with these capabilities, as
+    /// servers do it, up to the end of the message of the day.
+    pub async fn accept_with(&mut self, caps: &str) -> Server {
+        let s = soon(self.incoming.recv()).await.unwrap();
+        let (r, write) = tokio::io::split(s);
+        let mut s = Server {
+            lines: BufReader::new(r).lines(),
+            write,
+        };
+        s.until("USER").await.unwrap();
+        s.say(&format!(":srv CAP * LS :{caps}")).await;
+        s.until("CAP REQ").await.unwrap();
+        s.say(&format!(":srv CAP * ACK :{caps}")).await;
+        s.until("CAP END").await.unwrap();
+        s.say(":srv 001 murk :Welcome").await;
+        s.say(":srv 422 murk :No message of the day").await;
+        s.say(":irc.example NOTICE murk :ready").await;
+        let ready = |a: &App| {
+            let lines = a.buffers.iter().flat_map(|b| &b.lines);
+            lines.filter(|l| l.text == "ready").count()
+        };
+        let before = ready(&self.app);
+        self.pump(|a| ready(a) > before).await;
+        s
+    }
+
     /// Feed events to the app until `done` holds.
     pub async fn pump(&mut self, done: impl Fn(&App) -> bool) {
         soon(async {
@@ -180,6 +206,20 @@ impl Rig {
             }
         })
         .await
+    }
+
+    /// The next line from the client that starts with `prefix`, while the app goes on
+    /// handling what comes in.
+    pub async fn until(&mut self, s: &mut Server, prefix: &str) -> String {
+        let line = s.until(prefix);
+        tokio::pin!(line);
+        loop {
+            tokio::select! {
+                biased;
+                e = self.events.recv() => self.app.handle_event(e.unwrap()),
+                l = &mut line => return l.unwrap(),
+            }
+        }
     }
 
     /// Feed the app every event that is already waiting.

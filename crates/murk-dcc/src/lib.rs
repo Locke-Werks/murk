@@ -11,11 +11,14 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::fs::{File, OpenOptions};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+pub use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinHandle;
 
 const CHUNK: usize = 64 * 1024;
 /// How long a listening sender waits for the peer to connect.
 pub const ACCEPT_TIMEOUT: Duration = Duration::from_secs(180);
+/// How long we try to reach a peer that listens.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Progress callback: bytes transferred so far.
@@ -51,7 +54,13 @@ pub fn part_path(dest: &Path) -> PathBuf {
 /// `file.txt`, `file (1).txt`, ... Skipping partials keeps a fresh download
 /// from clobbering one that could still be resumed.
 pub fn unique_path(dir: &Path, name: &str) -> PathBuf {
-    let free = |p: &Path| !p.exists() && !part_path(p).exists();
+    unique_path_except(dir, name, &[])
+}
+
+/// Like [`unique_path`], also avoiding `taken`: paths promised to transfers
+/// that have not created their file yet.
+pub fn unique_path_except(dir: &Path, name: &str, taken: &[PathBuf]) -> PathBuf {
+    let free = |p: &Path| !taken.iter().any(|t| t == p) && !p.exists() && !part_path(p).exists();
     let p = dir.join(name);
     if free(&p) {
         return p;
@@ -66,6 +75,14 @@ pub fn unique_path(dir: &Path, name: &str) -> PathBuf {
         .unwrap()
 }
 
+/// Connect to a peer that listens. Apart from the transfer itself, so that a
+/// caller can tell a peer out of reach from a transfer that broke.
+pub async fn connect(addr: SocketAddr, within: Duration) -> io::Result<TcpStream> {
+    tokio::time::timeout(within, TcpStream::connect(addr))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connect timed out"))?
+}
+
 /// Connect to a sender and save the file at `dest`. Stops at `size` when known,
 /// otherwise when the sender closes. With `offset` above zero, appends to the
 /// existing `.part` of `dest` from that byte on (the sender must have agreed
@@ -77,13 +94,27 @@ pub async fn receive(
     offset: u64,
     progress: Progress,
 ) -> io::Result<u64> {
-    let stream = tokio::time::timeout(Duration::from_secs(30), TcpStream::connect(addr))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connect timed out"))??;
+    let stream = connect(addr, CONNECT_TIMEOUT).await?;
     receive_on(stream, size, dest, offset, progress).await
 }
 
-/// Receive over an already connected stream (used for passive offers, where we listened).
+/// The `.part` of a running download. One with data in it is worth keeping for
+/// a resume; an empty one is clutter, also when the download is dropped midway.
+struct Partial {
+    path: PathBuf,
+    total: u64,
+}
+
+impl Drop for Partial {
+    fn drop(&mut self) {
+        if self.total == 0 {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Receive over an already connected stream (used for passive offers, where we
+/// listened). Never keeps more than `size` bytes, whatever the sender sends.
 pub async fn receive_on(
     mut stream: TcpStream,
     size: Option<u64>,
@@ -93,6 +124,11 @@ pub async fn receive_on(
 ) -> io::Result<u64> {
     stream.set_nodelay(true)?;
     let part = part_path(dest);
+    // Declared before the file, so that the file is closed by the time this drops.
+    let mut partial = Partial {
+        path: part.clone(),
+        total: offset,
+    };
     let mut file = if offset > 0 {
         let mut f = OpenOptions::new().write(true).open(&part).await?;
         let have = f.metadata().await?.len();
@@ -110,55 +146,43 @@ pub async fn receive_on(
         File::create(&part).await?
     };
     let mut buf = vec![0u8; CHUNK];
-    let mut total: u64 = offset;
+    let total = &mut partial.total;
     let result: io::Result<()> = async {
         loop {
-            if size.is_some_and(|s| total >= s) {
-                break;
-            }
-            let n = tokio::time::timeout(IDLE_TIMEOUT, stream.read(&mut buf))
+            let room = match size {
+                Some(s) if *total >= s => break,
+                Some(s) => (s - *total).min(CHUNK as u64) as usize,
+                None => CHUNK,
+            };
+            let n = tokio::time::timeout(IDLE_TIMEOUT, stream.read(&mut buf[..room]))
                 .await
                 .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "transfer stalled"))??;
             if n == 0 {
                 break;
             }
             file.write_all(&buf[..n]).await?;
-            total += n as u64;
-            stream.write_all(&ack_bytes(total)).await?;
-            progress(total);
+            *total += n as u64;
+            stream.write_all(&ack_bytes(*total)).await?;
+            progress(*total);
         }
         file.flush().await?;
         Ok(())
     }
     .await;
     drop(file);
-    match result {
-        Ok(()) if size.is_none_or(|s| total >= s) => {
-            tokio::fs::rename(&part, dest).await?;
-            Ok(total)
-        }
-        Ok(()) => {
-            discard_if_empty(&part, total).await;
-            Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                format!(
-                    "sender stopped after {total} of {} bytes",
-                    size.unwrap_or(0)
-                ),
-            ))
-        }
-        Err(e) => {
-            discard_if_empty(&part, total).await;
-            Err(e)
-        }
+    result?;
+    let total = partial.total;
+    if size.is_some_and(|s| total < s) {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            format!(
+                "sender stopped after {total} of {} bytes",
+                size.unwrap_or(0)
+            ),
+        ));
     }
-}
-
-/// A partial with data in it is worth keeping for a resume; an empty one is clutter.
-async fn discard_if_empty(part: &Path, total: u64) {
-    if total == 0 {
-        let _ = tokio::fs::remove_file(part).await;
-    }
+    tokio::fs::rename(&part, dest).await?;
+    Ok(total)
 }
 
 /// Listen on an ephemeral port on every interface.
@@ -170,7 +194,13 @@ pub async fn listen() -> io::Result<(TcpListener, u16)> {
 
 /// Wait for the peer on `listener`.
 pub async fn accept_peer(listener: TcpListener) -> io::Result<TcpStream> {
-    let (stream, _) = tokio::time::timeout(ACCEPT_TIMEOUT, listener.accept())
+    accept_within(listener, ACCEPT_TIMEOUT).await
+}
+
+/// Wait for the peer on `listener`, giving up after `within`. The error kind is
+/// `TimedOut` when nobody came.
+pub async fn accept_within(listener: TcpListener, within: Duration) -> io::Result<TcpStream> {
+    let (stream, _) = tokio::time::timeout(within, listener.accept())
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "nobody connected"))??;
     Ok(stream)
@@ -189,10 +219,20 @@ pub async fn send_to(
     offset: u64,
     progress: Progress,
 ) -> io::Result<u64> {
-    let stream = tokio::time::timeout(Duration::from_secs(30), TcpStream::connect(addr))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connect timed out"))??;
+    let stream = connect(addr, CONNECT_TIMEOUT).await?;
     send_stream(stream, path, offset, progress).await
+}
+
+/// Ends the task reading acknowledgements when a send is dropped or fails: it
+/// holds half of the socket, which would otherwise stay open.
+struct Acks(Option<JoinHandle<()>>);
+
+impl Drop for Acks {
+    fn drop(&mut self) {
+        if let Some(task) = &self.0 {
+            task.abort();
+        }
+    }
 }
 
 /// Stream `path` from byte `offset` (zero unless a RESUME was accepted).
@@ -215,10 +255,10 @@ pub async fn send_stream(
     file.seek(io::SeekFrom::Start(offset)).await?;
     let (mut rd, mut wr) = stream.into_split();
     // Drain acknowledgements so the peer never blocks on a full socket buffer.
-    let acks = tokio::spawn(async move {
+    let mut acks = Acks(Some(tokio::spawn(async move {
         let mut a = [0u8; 4];
         while rd.read_exact(&mut a).await.is_ok() {}
-    });
+    })));
     let mut buf = vec![0u8; CHUNK];
     let mut sent: u64 = offset;
     loop {
@@ -234,7 +274,12 @@ pub async fn send_stream(
     }
     wr.flush().await?;
     // Give the receiver a moment to read the tail before we close.
-    let _ = tokio::time::timeout(Duration::from_secs(10), acks).await;
+    if let Some(task) = &mut acks.0 {
+        let _ = tokio::time::timeout(Duration::from_secs(10), task).await;
+    }
+    // A slow receiver may still be reading; closing with its acknowledgements
+    // unread would reset the connection and cost it the tail.
+    acks.0 = None;
     if sent != size {
         return Err(io::Error::other("file changed while sending"));
     }
@@ -280,6 +325,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn never_keeps_more_than_announced() {
+        let dir = std::env::temp_dir().join(format!("murk-dcc-over-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (listener, port) = listen().await.unwrap();
+        let sender = tokio::spawn(async move {
+            let mut s = accept_peer(listener).await.unwrap();
+            let _ = s.write_all(&[7; 5000]).await;
+        });
+        let dest = dir.join("out.bin");
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let got = receive(addr, Some(1234), &dest, 0, Box::new(|_| {})).await;
+        assert_eq!(got.unwrap(), 1234);
+        assert_eq!(std::fs::read(&dest).unwrap(), [7; 1234]);
+        sender.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn acks_wrap_past_four_gib() {
         assert_eq!(ack_bytes(0), [0, 0, 0, 0]);
@@ -299,6 +362,11 @@ mod tests {
         std::fs::write(dir.join("a.zip.part"), b"x").unwrap();
         // A lingering partial reserves its name, so a fresh download goes elsewhere.
         assert_eq!(unique_path(&dir, "a.zip"), dir.join("a (1).zip"));
+        // So does a transfer that has not created its file yet.
+        assert_eq!(
+            unique_path_except(&dir, "a.zip", &[dir.join("a (1).zip")]),
+            dir.join("a (2).zip")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

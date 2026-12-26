@@ -4,8 +4,8 @@
 //! a live line stands last whatever its clock says. So every shown line knows its
 //! place in the log, and a page brings only what is not shown already.
 
-use super::{App, BUFFER_CAP, Buffer};
-use murk_core::{Command, Line, LineKind, NetworkId};
+use super::{App, Buffer};
+use murk_core::{Command, Line, NetworkId};
 use murk_store::Position;
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -35,13 +35,6 @@ fn key(logged: Option<Position>) -> Key {
         serial: NEXT.fetch_add(1, Ordering::Relaxed),
         logged,
     }
-}
-
-fn is_chat(l: &Line) -> bool {
-    matches!(
-        l.kind,
-        LineKind::Privmsg | LineKind::Action | LineKind::Notice
-    )
 }
 
 #[derive(Debug, Default)]
@@ -78,9 +71,9 @@ impl Buffer {
 
     /// Drop the oldest line when there are too many, unless somebody is reading back
     /// and may be looking at it. It can be paged in again.
-    pub(super) fn trim(&mut self) {
+    pub(super) fn trim(&mut self, cap: usize) {
         self.sync_keys();
-        if self.lines.len() <= BUFFER_CAP || self.scroll > 0 {
+        if self.lines.len() <= cap || self.scroll > 0 {
             return;
         }
         self.lines.pop_front();
@@ -162,7 +155,7 @@ impl Buffer {
         let now = SystemTime::now();
         self.lines
             .iter()
-            .filter(|l| !l.own && is_chat(l))
+            .filter(|l| !l.own && l.is_chat())
             .map(|l| l.time)
             .filter(|t| !is_wrong_clock(*t))
             .max()
@@ -171,7 +164,7 @@ impl Buffer {
 
     /// What to ask the server for older messages than: a msgid or a timestamp.
     fn anchor(&self) -> Option<String> {
-        let chat = self.lines.iter().find(|l| is_chat(l));
+        let chat = self.lines.iter().find(|l| l.is_chat());
         if let Some(id) = chat.and_then(|l| l.msgid.clone()) {
             return Some(id);
         }
@@ -288,7 +281,7 @@ impl App {
         );
     }
 
-    fn registered(&self, network: NetworkId) -> bool {
+    pub(super) fn registered(&self, network: NetworkId) -> bool {
         self.engine.with_state(network, |s| s.registered) == Some(true)
     }
 }

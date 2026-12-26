@@ -10,11 +10,12 @@ authors.workspace = true
 murk-config = { path = "../murk-config" }
 murk-dcc = { path = "../murk-dcc" }
 murk-proto = { path = "../murk-proto" }
-murk-core = { path = "../murk-core" }
+murk-core = { path = "../murk-core", default-features = false }
 murk-script = { path = "../murk-script" }
 murk-store = { path = "../murk-store" }
 unicode-width = "0.2.3"
 tokio = { version = "1.54.1", features = ["rt", "sync", "time"] }
 
 [dev-dependencies]
-tokio = { version = "1.54.1", features = ["io-util", "macros"] }
+murk-core = { path = "../murk-core" }
+tokio = { version = "1.54.1", features = ["io-util", "macros", "test-util"] }
