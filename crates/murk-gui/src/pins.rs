@@ -2,7 +2,7 @@
 //! front ends, and a change there must not change the desktop by accident.
 
 #[path = "../../murk-client/tests/rig/mod.rs"]
-mod rig;
+pub mod rig;
 
 use crate::view;
 use murk_shared::rows::Shown;

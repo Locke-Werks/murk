@@ -5,6 +5,7 @@
 mod bridge;
 mod gif;
 mod html;
+mod networks;
 #[cfg(test)]
 mod pins;
 mod spell;

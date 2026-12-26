@@ -1432,120 +1432,12 @@ impl qobject::Controller {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(&json.to_string()) else {
             return qs("Invalid network data");
         };
-        let s = |k: &str| {
-            v.get(k)
-                .and_then(|x| x.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_string()
-        };
-        let name = s("name");
-        let host = s("host");
-        if name.is_empty() || host.is_empty() {
-            return qs("A network needs a name and a server address");
-        }
-        let path = self.path.clone();
         let Some(app) = self.as_mut().app_mut() else {
             return qs("Not ready");
         };
-        let original = s("original");
-        let key = if original.is_empty() {
-            &name
-        } else {
-            &original
-        };
-        let existing = app
-            .config
-            .networks
-            .iter()
-            .position(|n| n.name.eq_ignore_ascii_case(key));
-        let mut n = existing
-            .map(|i| app.config.networks[i].clone())
-            .unwrap_or_default();
-        n.name = name.clone();
-        n.host = host;
-        n.port = v.get("port").and_then(|x| x.as_u64()).unwrap_or(6697) as u16;
-        n.tls = v.get("tls").and_then(|x| x.as_bool()).unwrap_or(true);
-        let nick = s("nick");
-        n.nick = (!nick.is_empty()).then_some(nick);
-        n.autojoin = s("autojoin")
-            .split([' ', ','])
-            .filter(|c| !c.is_empty())
-            .map(|c| {
-                if c.starts_with(['#', '&']) {
-                    c.to_string()
-                } else {
-                    format!("#{c}")
-                }
-            })
-            .collect();
-        n.autoconnect = v
-            .get("autoconnect")
-            .and_then(|x| x.as_bool())
-            .unwrap_or(true);
-        // Secrets go to the OS keyring (Credential Manager on Windows), never the config file.
-        let password = s("password");
-        if !password.is_empty() {
-            match murk_config::Secret::store(
-                app.host.secrets.as_ref(),
-                &format!("{name}/server"),
-                &password,
-            ) {
-                Ok(secret) => n.password = Some(secret),
-                Err(e) => {
-                    return qs(&format!(
-                        "Could not save the password to the system keyring: {e}"
-                    ));
-                }
-            }
-        }
-        let sasl_user = s("saslUser");
-        let sasl_pass = s("saslPassword");
-        if sasl_user.is_empty() {
-            n.sasl = None;
-        } else if !sasl_pass.is_empty() {
-            match murk_config::Secret::store(
-                app.host.secrets.as_ref(),
-                &format!("{name}/sasl"),
-                &sasl_pass,
-            ) {
-                Ok(secret) => {
-                    n.sasl = Some(murk_config::SaslConfig::Plain {
-                        username: sasl_user,
-                        password: secret,
-                    })
-                }
-                Err(e) => {
-                    return qs(&format!(
-                        "Could not save the password to the system keyring: {e}"
-                    ));
-                }
-            }
-        } else if let Some(murk_config::SaslConfig::Plain { username, .. }) = &mut n.sasl {
-            // Account renamed, password unchanged.
-            *username = sasl_user;
-        } else {
-            return qs("Enter the account password to log in with SASL");
-        }
-        match existing {
-            Some(i) => app.config.networks[i] = n,
-            None => app.config.networks.push(n),
-        }
-        let mut msg = String::new();
-        if let Err(e) = app.config.save(&path) {
-            msg = format!("Could not save: {e}");
-        }
-        if connect && msg.is_empty() {
-            let running = app
-                .networks
-                .values()
-                .any(|x| x.name.eq_ignore_ascii_case(&name) && x.state != ConnState::Disconnected);
-            if !running && let Err(e) = app.connect(&name) {
-                msg = e;
-            }
-        }
+        let saved = crate::networks::save(app, &v, connect);
         self.refresh();
-        qs(&msg)
+        qs(&saved.err().unwrap_or_default())
     }
 
     pub fn remove_network(mut self: Pin<&mut Self>, name: &QString) {
@@ -1660,20 +1552,6 @@ impl qobject::Controller {
                     self.install_update();
                 }
             }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_settings_file_is_known_before_the_start() {
-        // The settings panel asks once, while the window is being made.
-        assert_eq!(
-            ControllerRust::default().settings_file(),
-            crate::config_path()
-        );
-    }
-}
             Ok(None) if manual => self.publish_update(serde_json::json!({
                 "state": "current", "version": env!("CARGO_PKG_VERSION"), "manual": true,
             })),
@@ -1780,5 +1658,19 @@ mod tests {
 
     pub fn dismiss_update(self: Pin<&mut Self>) {
         self.publish_update(serde_json::json!({ "state": "" }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_settings_file_is_known_before_the_start() {
+        // The settings panel asks once, while the window is being made.
+        assert_eq!(
+            ControllerRust::default().settings_file(),
+            crate::config_path()
+        );
     }
 }
