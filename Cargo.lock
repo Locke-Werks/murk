@@ -2372,7 +2372,7 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
 name = "murk-client"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "murk-config",
  "murk-core",
@@ -2387,7 +2387,7 @@ dependencies = [
 
 [[package]]
 name = "murk-config"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "murk-core",
  "serde",
@@ -2398,7 +2398,7 @@ dependencies = [
 
 [[package]]
 name = "murk-core"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "base64 0.23.1",
  "murk-proto",
@@ -2412,14 +2412,14 @@ dependencies = [
 
 [[package]]
 name = "murk-dcc"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "tokio",
 ]
 
 [[package]]
 name = "murk-desktop"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "dirs",
  "keyring",
@@ -2433,7 +2433,7 @@ dependencies = [
 
 [[package]]
 name = "murk-files"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -2450,7 +2450,7 @@ dependencies = [
 
 [[package]]
 name = "murk-gui"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "arboard",
  "chrono",
@@ -2478,7 +2478,7 @@ dependencies = [
 
 [[package]]
 name = "murk-mcp"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -2503,7 +2503,7 @@ dependencies = [
 
 [[package]]
 name = "murk-media"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "futures-util",
  "murk-proto",
@@ -2515,18 +2515,18 @@ dependencies = [
 
 [[package]]
 name = "murk-proto"
-version = "0.9.0"
+version = "0.10.0"
 
 [[package]]
 name = "murk-script"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "mlua",
 ]
 
 [[package]]
 name = "murk-shared"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "chrono",
  "murk-client",
@@ -2540,7 +2540,7 @@ dependencies = [
 
 [[package]]
 name = "murk-store"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "murk-core",
  "rusqlite",
@@ -2549,7 +2549,7 @@ dependencies = [
 
 [[package]]
 name = "murk-tui"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "chrono",
  "crossterm",
@@ -2572,7 +2572,7 @@ dependencies = [
 
 [[package]]
 name = "murk-update"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "futures-util",
  "reqwest",
