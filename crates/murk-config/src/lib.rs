@@ -530,7 +530,9 @@ fn harmless(line: &str) -> bool {
     }
 }
 
-fn mentions_login(body: &str) -> bool {
+/// Whether one of the words is there that come with a password when talking to a
+/// server or its services.
+pub fn mentions_login(body: &str) -> bool {
     const WORDS: [&str; 11] = [
         "auth", "ghost", "identify", "login", "oper", "pass", "password", "recover", "regain",
         "register", "release",

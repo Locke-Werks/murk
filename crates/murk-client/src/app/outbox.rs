@@ -24,11 +24,19 @@ pub struct Queued {
     pub reply_to: Option<String>,
     /// When it was typed.
     pub time: SystemTime,
-    /// Waited too long, or was refused. It is only sent by `App::send_queued`.
+    /// Waited too long, was refused or is in doubt. It is only sent by
+    /// `App::send_queued`.
     pub expired: bool,
+    /// The connection or the program ended while it was on its way, so it may have
+    /// arrived. Without this an expired message was certainly not delivered.
+    pub in_doubt: bool,
     /// Why it was not sent: the server refused it, or the channel it is for. In the
     /// second case it still goes out by itself once we are in the channel.
     pub refused: Option<Refusal>,
+    /// It is for a service of the network and may hold a password. Such a message is
+    /// not kept in the log, and once it could not go out only `App::send_queued` sends
+    /// it.
+    pub private: bool,
     /// Its row in the log, with `Options::keep_unsent`.
     stored: Option<i64>,
     /// Typed before the program was last started.
@@ -73,7 +81,76 @@ fn label(id: u64) -> String {
     format!("out{id}")
 }
 
+/// The services networks commonly have, in lower case.
+const SERVICES: [&str; 18] = [
+    "authserv",
+    "botserv",
+    "chanserv",
+    "groupserv",
+    "helpserv",
+    "hostserv",
+    "l",
+    "memoserv",
+    "nickserv",
+    "operserv",
+    "passserv",
+    "q",
+    "regserv",
+    "saslserv",
+    "spamserv",
+    "userserv",
+    "w",
+    "x",
+];
+/// What services take besides the words `mentions_login` knows.
+const SHORT_LOGINS: [&str; 5] = ["id", "resetpass", "setpass", "sidentify", "sregister"];
+
+/// Whether a host is one networks give to their services.
+fn service_host(host: &str) -> bool {
+    let host = host.rsplit('@').next().unwrap_or(host);
+    host.split(['.', '/'])
+        .any(|part| part.eq_ignore_ascii_case("services"))
+}
+
 impl App {
+    /// Whether this is for a service and may hold a password.
+    pub(super) fn is_private(&self, network: NetworkId, target: &str, text: &str) -> bool {
+        let login = murk_config::mentions_login(text)
+            || text
+                .split_whitespace()
+                .next()
+                .is_some_and(|w| SHORT_LOGINS.iter().any(|s| w.eq_ignore_ascii_case(s)));
+        if !login || is_channel(target) {
+            return false;
+        }
+        // Also written as Q@CServe.example.
+        let (name, host) = target.split_once('@').unwrap_or((target, ""));
+        let known = SERVICES.contains(&name.to_lowercase().as_str()) || service_host(host);
+        known
+            || self.find(network, Some(target)).is_some_and(|i| {
+                let theirs = |l: &&murk_core::Line| {
+                    let from = l.sender.as_deref().unwrap_or_default();
+                    from.eq_ignore_ascii_case(target) && l.sender_host.is_some()
+                };
+                let last = self.buffers[i].lines.iter().rev().find(theirs);
+                last.is_some_and(|l| service_host(l.sender_host.as_deref().unwrap_or_default()))
+            })
+    }
+
+    /// A private message that did not go out. Front ends that show the outbox offer it
+    /// there; for the others it is gone.
+    fn park(&mut self, mut q: Queued) {
+        let text = format!(
+            "The message to {} was not sent and has to be typed again. It may hold a password, so it is not repeated here.",
+            q.target
+        );
+        self.note(q.network, &q.target.clone(), &text);
+        if self.options.quiet_outbox {
+            q.expired = true;
+            self.put_back(q);
+        }
+    }
+
     /// Send what the user typed, or keep it while that is not possible. What a
     /// script sends is not kept: a timer would fill the queue.
     pub(super) fn say(
@@ -99,7 +176,9 @@ impl App {
     ) -> u64 {
         self.next_queued += 1;
         let id = self.next_queued;
+        let private = !self.running_script && self.is_private(network, &target, &text);
         let message = Queued {
+            private,
             id,
             network,
             target,
@@ -108,6 +187,7 @@ impl App {
             reply_to,
             time: SystemTime::now(),
             expired: false,
+            in_doubt: false,
             refused: None,
             stored: None,
             earlier: false,
@@ -147,6 +227,14 @@ impl App {
             .outbox
             .iter()
             .any(|o| !o.expired && o.network == network && o.target.eq_ignore_ascii_case(&target));
+        if q.private {
+            if up {
+                return self.transmit(q, track);
+            }
+            self.park(q);
+            self.engine.retry(network);
+            return;
+        }
         let outside = self.options.quiet_outbox && self.waits_for_join(network, &target);
         if self.running_script || (up && !behind_others && !outside) {
             return self.transmit(q, track);
@@ -170,8 +258,9 @@ impl App {
     }
 
     fn enqueue(&mut self, mut q: Queued) {
-        if self.options.keep_unsent || self.quit {
-            self.keep(&mut q);
+        if self.options.keep_unsent || self.quit || q.stored.is_some() {
+            let (held, in_doubt) = (q.expired, q.in_doubt);
+            self.keep(&mut q, held, in_doubt);
         }
         self.outbox.push(q);
     }
@@ -180,15 +269,25 @@ impl App {
     pub(super) fn keep_waiting(&mut self) {
         let mut waiting = std::mem::take(&mut self.outbox);
         for q in waiting.iter_mut().filter(|q| !q.expired) {
-            self.keep(q);
+            self.keep(q, false, false);
         }
         self.outbox = waiting;
+        let mut leaving = std::mem::take(&mut self.sent);
+        for s in leaving.iter_mut().filter(|s| !s.written) {
+            self.keep(&mut s.message, true, true);
+        }
+        self.sent = leaving;
     }
 
-    fn keep(&self, q: &mut Queued) {
-        if q.stored.is_none()
-            && let Some(store) = &self.store
-        {
+    /// Have the message in the log. `held` when it must not go out by itself later.
+    fn keep(&self, q: &mut Queued, held: bool, in_doubt: bool) {
+        if q.private {
+            return;
+        }
+        let Some(store) = &self.store else { return };
+        if let Some(row) = q.stored {
+            let _ = store.update_unsent(row, &q.text, held, in_doubt);
+        } else {
             let row = Unsent {
                 id: 0,
                 target: q.target.clone(),
@@ -196,7 +295,8 @@ impl App {
                 action: q.action,
                 reply_to: q.reply_to.clone(),
                 time: q.time,
-                held: q.expired,
+                held,
+                in_doubt,
             };
             q.stored = store.add_unsent(&self.net_name(q.network), &row).ok();
         }
@@ -221,11 +321,17 @@ impl App {
             s.ticks += 1;
             if s.ticks == 2 {
                 let m = &s.message;
-                slow.push((m.network, m.target.clone(), m.text.clone()));
+                let text = match m.private {
+                    true => format!(
+                        "Your message to {} will be sent when its turn comes",
+                        m.target
+                    ),
+                    false => format!("This will be sent when its turn comes: {}", m.text),
+                };
+                slow.push((m.network, m.target.clone(), text));
             }
         }
         for (network, target, text) in slow {
-            let text = format!("This will be sent when its turn comes: {text}");
             self.note(network, &target, &text);
         }
     }
@@ -244,6 +350,21 @@ impl App {
         if let Some(s) = self.sent.iter_mut().find(mine) {
             s.written = true;
             s.at = SystemTime::now();
+            if !s.confirms {
+                let mut done = s.message.clone();
+                s.message.stored = None;
+                self.forget_stored(&mut done);
+            }
+        }
+    }
+
+    /// The network is gone, and with it what was sent there.
+    pub(super) fn forget_sent(&mut self, network: NetworkId) {
+        let sent = std::mem::take(&mut self.sent);
+        let (gone, kept): (Vec<_>, Vec<_>) = sent.into_iter().partition(|s| s.is_for(network));
+        self.sent = kept;
+        for mut s in gone {
+            self.forget_stored(&mut s.message);
         }
     }
 
@@ -259,7 +380,10 @@ impl App {
         let Some(id) = id else {
             let known = self.networks.contains_key(&network);
             if self.options.quiet_outbox && known && !self.visiting(network) {
-                let text = format!("The connection ended before this was sent: {rest}");
+                let text = match murk_config::mentions_login(&rest) {
+                    true => "The connection ended before a command was sent that may hold a password. It has to be typed again.".to_string(),
+                    false => format!("The connection ended before this was sent: {rest}"),
+                };
                 self.local_line(network, None, LineKind::Server, &text);
             }
             return;
@@ -270,6 +394,9 @@ impl App {
         };
         let mut q = self.sent.remove(i).message;
         let target = q.target.clone();
+        if q.private {
+            return self.park(q);
+        }
         if let Some(text) = torn {
             let note = format!(
                 "The connection ended while this was being sent, so it may not have arrived: {text}"
@@ -279,9 +406,14 @@ impl App {
             let mut part = q.clone();
             part.text = text;
             part.expired = true;
+            part.in_doubt = true;
             if !rest.is_empty() {
                 self.next_queued += 1;
                 q.id = self.next_queued;
+                q.stored = None;
+            }
+            if !self.options.quiet_outbox && !self.quit {
+                self.forget_stored(&mut part);
             }
             self.put_back(part);
         }
@@ -309,12 +441,19 @@ impl App {
         kept.sort_by_key(|u| u.time);
         for u in kept {
             self.next_queued += 1;
-            let note = match u.held {
+            let private = self.is_private(network, &u.target, &u.text);
+            if private && let Some(store) = &self.store {
+                let _ = store.remove_unsent(u.id);
+            }
+            let note = match u.in_doubt {
                 true => format!("This may not have arrived last time: {}", u.text),
                 false => format!("This is still waiting to be sent: {}", u.text),
             };
-            self.note(network, &u.target, &note);
+            if !private {
+                self.note(network, &u.target, &note);
+            }
             let mut q = Queued {
+                private,
                 id: self.next_queued,
                 network,
                 target: u.target,
@@ -323,10 +462,16 @@ impl App {
                 reply_to: u.reply_to,
                 time: u.time,
                 expired: u.held,
+                in_doubt: u.in_doubt,
                 refused: None,
                 stored: Some(u.id),
                 earlier: true,
             };
+            if private {
+                q.stored = None;
+                self.park(q);
+                continue;
+            }
             if q.expired && !self.options.quiet_outbox {
                 self.forget_stored(&mut q);
             }
@@ -335,8 +480,8 @@ impl App {
     }
 
     fn transmit(&mut self, mut q: Queued, track: bool) {
-        self.forget_stored(&mut q);
         q.expired = false;
+        q.in_doubt = false;
         q.refused = None;
         let network = q.network;
         let (target, text, action) = (q.target.clone(), q.text.clone(), q.action);
@@ -372,6 +517,11 @@ impl App {
             self.engine.send(network, cmd);
             return;
         }
+        // Until it is written, a program that is killed leaves it in the log as a
+        // message that may have arrived.
+        if self.options.keep_unsent || q.stored.is_some() {
+            self.keep(&mut q, true, true);
+        }
         let confirms = track
             && self.engine.with_state(network, |s| {
                 s.has_cap("labeled-response") && s.has_cap("echo-message")
@@ -391,7 +541,8 @@ impl App {
         if self.sent.len() >= REMEMBERED
             && let Some(old) = self.sent.iter().position(|s| s.written)
         {
-            self.sent.remove(old);
+            let mut old = self.sent.remove(old);
+            self.forget_stored(&mut old.message);
         }
         self.sent.push(Sent {
             message: q,
@@ -408,6 +559,9 @@ impl App {
         let mine = |s: &&mut Sent| s.message.network == network && label(s.message.id) == name;
         if let Some(s) = self.sent.iter_mut().find(mine) {
             s.delivery = Delivery::Confirmed { msgid };
+            let mut done = s.message.clone();
+            s.message.stored = None;
+            self.forget_stored(&mut done);
         }
     }
 
@@ -440,15 +594,19 @@ impl App {
     }
 
     /// Messages the server never confirmed before the connection ended may be lost
-    /// or not. Whoever wrote them decides.
+    /// or not. Whoever wrote them decides. The engine still reports the ones it has
+    /// not written.
     pub(super) fn unconfirmed(&mut self, network: NetworkId) {
-        let open =
-            |s: &Sent| s.message.network == network && s.confirms && s.delivery == Delivery::Sent;
+        let open = |s: &Sent| {
+            let unanswered = s.written && s.confirms && s.delivery == Delivery::Sent;
+            unanswered && s.message.network == network
+        };
         let (lost, kept) = std::mem::take(&mut self.sent).into_iter().partition(open);
         self.sent = kept;
         for s in lost {
             let mut q = s.message;
             q.expired = true;
+            q.in_doubt = true;
             self.enqueue(q);
         }
     }
@@ -530,6 +688,7 @@ impl App {
             self.forget_stored(&mut q);
             q.time = SystemTime::now();
             q.expired = false;
+            q.in_doubt = false;
             q.refused = None;
             self.dispatch(q, self.options.quiet_outbox);
         }
@@ -538,15 +697,24 @@ impl App {
     /// Change the text of a waiting message, which also makes it young again. One
     /// the server refused still waits for `send_queued`. False when it is gone.
     pub fn edit_queued(&mut self, id: u64, text: &str) -> bool {
+        let Some(q) = self.outbox.iter().find(|q| q.id == id) else {
+            return false;
+        };
+        let private = self.is_private(q.network, &q.target, text);
         let Some(q) = self.outbox.iter_mut().find(|q| q.id == id) else {
             return false;
         };
         q.text = text.to_string();
         q.time = SystemTime::now();
-        q.expired &= q.refused.is_some();
+        q.private = private;
+        q.expired = private || q.expired && q.refused.is_some();
+        q.in_doubt = false;
         let (network, stored, held) = (q.network, q.stored, q.expired);
         if let (Some(store), Some(row)) = (&self.store, stored) {
-            let _ = store.update_unsent(row, text, held);
+            let _ = match private {
+                true => store.remove_unsent(row),
+                false => store.update_unsent(row, text, held, false),
+            };
         }
         if self.registered(network) {
             self.flush_outbox(network, None);

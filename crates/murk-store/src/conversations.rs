@@ -54,8 +54,10 @@ pub struct Unsent {
     pub action: bool,
     pub reply_to: Option<String>,
     pub time: SystemTime,
-    /// Only to be sent when somebody asks for it: it may have arrived already.
+    /// Only to be sent when somebody asks for it.
     pub held: bool,
+    /// Held because it may have arrived. False when it certainly did not.
+    pub in_doubt: bool,
 }
 
 fn gap_row(r: &Row<'_>) -> Result<Gap> {
@@ -65,6 +67,17 @@ fn gap_row(r: &Row<'_>) -> Result<Gap> {
         to: from_ms(r.get("to_ms")?),
         reason: GapReason::from_name(&r.get::<_, String>("reason")?),
     })
+}
+
+const IN_DOUBT: i64 = 1;
+const NOT_DELIVERED: i64 = 2;
+
+fn held_as(held: bool, in_doubt: bool) -> i64 {
+    match (held, in_doubt) {
+        (false, _) => 0,
+        (true, true) => IN_DOUBT,
+        (true, false) => NOT_DELIVERED,
+    }
 }
 
 impl Store {
@@ -165,16 +178,16 @@ impl Store {
                 unsent.action,
                 unsent.reply_to,
                 to_ms(unsent.time),
-                unsent.held
+                held_as(unsent.held, unsent.in_doubt)
             ],
         )?;
         Ok(self.conn.last_insert_rowid())
     }
 
-    pub fn update_unsent(&self, id: i64, text: &str, held: bool) -> Result<()> {
+    pub fn update_unsent(&self, id: i64, text: &str, held: bool, in_doubt: bool) -> Result<()> {
         self.conn.execute(
             "UPDATE unsent SET text = ?2, held = ?3 WHERE id = ?1",
-            params![id, text, held],
+            params![id, text, held_as(held, in_doubt)],
         )?;
         Ok(())
     }
@@ -193,6 +206,8 @@ impl Store {
                  WHERE network = ?1 ORDER BY time_ms, id",
             )?
             .query_map([network], |r| {
+                // Missing in rows from before the column.
+                let held = r.get::<_, Option<i64>>(6)?.unwrap_or(IN_DOUBT);
                 Ok(Unsent {
                     id: r.get(0)?,
                     target: r.get(1)?,
@@ -200,7 +215,8 @@ impl Store {
                     action: r.get(3)?,
                     reply_to: r.get(4)?,
                     time: from_ms(r.get(5)?),
-                    held: r.get::<_, Option<bool>>(6)?.unwrap_or(true),
+                    held: held != 0,
+                    in_doubt: held == IN_DOUBT,
                 })
             })?
             .collect()

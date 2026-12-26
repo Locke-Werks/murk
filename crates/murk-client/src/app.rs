@@ -596,7 +596,7 @@ impl App {
         self.networks.remove(&id);
         self.online.remove(&id);
         self.drop_queued_where(|q| q.network == id);
-        self.sent.retain(|s| !s.is_for(id));
+        self.forget_sent(id);
         self.forget_catch_up(id);
         let active = self.current().map(|b| (b.network, b.name.clone()));
         self.buffers.retain(|b| b.network != id);

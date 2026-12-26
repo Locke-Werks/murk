@@ -74,6 +74,7 @@ fn unsent(target: &str, text: &str, ms: u64) -> Unsent {
         reply_to: Some("m1".into()),
         time: at(ms),
         held: false,
+        in_doubt: false,
     }
 }
 
@@ -177,7 +178,7 @@ fn unsent_messages_and_drafts_survive_a_restart() {
         let s = Store::open(dir.log()).unwrap();
         let second = s.add_unsent("net", &unsent("#Rust", "two", 20)).unwrap();
         let first = s.add_unsent("net", &unsent("amy", "one", 10)).unwrap();
-        s.update_unsent(first, "one, better", true).unwrap();
+        s.update_unsent(first, "one, better", true, true).unwrap();
         s.set_draft("net", "#Rust", "half a").unwrap();
         s.set_draft("net", "#rust", "half a thought").unwrap();
         s.set_draft("net", "amy", "x").unwrap();
@@ -185,9 +186,15 @@ fn unsent_messages_and_drafts_survive_a_restart() {
         (first, second)
     };
     let s = Store::open(dir.log()).unwrap();
+    s.update_unsent(second, "two", true, false).unwrap();
+    let kept = s.unsent("net").unwrap();
+    let marks: Vec<_> = kept.iter().map(|u| (u.held, u.in_doubt)).collect();
+    assert_eq!(marks, [(true, true), (true, false)]);
+    s.update_unsent(second, "two", false, false).unwrap();
     let mut expected = [unsent("amy", "one, better", 10), unsent("#Rust", "two", 20)];
     expected[0].id = first;
     expected[0].held = true;
+    expected[0].in_doubt = true;
     expected[1].id = second;
     assert_eq!(s.unsent("net").unwrap(), expected);
     s.remove_unsent(first).unwrap();

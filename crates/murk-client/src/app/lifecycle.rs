@@ -281,6 +281,12 @@ impl App {
             && let (Some(store), Some(b)) = (&self.store, self.buffers.get(idx))
             && let Some(name) = &b.name
         {
+            // A command that logs in, or a message to a service that does.
+            let command = text.starts_with('/') && murk_config::mentions_login(text);
+            let text = match command || self.is_private(b.network, name, text) {
+                true => "",
+                false => text,
+            };
             let _ = store.set_draft(&self.net_name(b.network), name, text);
         }
     }

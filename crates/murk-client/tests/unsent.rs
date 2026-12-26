@@ -46,6 +46,17 @@ fn label(line: &str) -> &str {
         .unwrap()
 }
 
+/// Until the server has confirmed a message, the log keeps it as one that may have
+/// arrived.
+async fn confirm(r: &mut Rig, s: &mut Server, line: &str) {
+    let kept = |r: &Rig| r.app.store.as_ref().unwrap().unsent("Test").unwrap();
+    r.sync(s).await;
+    assert!(matches!(&kept(r)[..], [u] if u.held));
+    let echo = format!("@label={};msgid=x9 :murk!u@h PRIVMSG #a :-", label(line));
+    s.say(&echo).await;
+    r.sync(s).await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn the_server_says_what_became_of_a_message() {
     let mut r = Rig::new();
@@ -73,6 +84,7 @@ async fn the_server_says_what_became_of_a_message() {
     assert_eq!(r.app.delivery(one), Some(Delivery::Confirmed { msgid }));
     let q = r.app.outbox[0].clone();
     assert_eq!((q.id, q.text.as_str(), q.expired), (two, "two", true));
+    assert!(!q.in_doubt);
     let why = q.refused.unwrap();
     assert_eq!(why.reason, Reason::NotAllowed);
     assert_eq!(why.text, "Cannot send to channel (+m)");
@@ -88,6 +100,7 @@ async fn the_server_says_what_became_of_a_message() {
     cut(&mut r, s).await;
     let q = &r.app.outbox[0];
     assert_eq!((q.id, q.expired, &q.refused), (two, true, &None));
+    assert!(q.in_doubt);
 }
 
 #[tokio::test(start_paused = true)]
@@ -161,7 +174,9 @@ async fn waiting_messages_and_views_outlive_the_program() {
     let mut s = r.accept_with(CAPS).await;
     s.say(":murk!u@h JOIN #a").await;
     r.pump(|p| p.outbox.is_empty()).await;
-    assert!(s.until("@").await.unwrap().ends_with("PRIVMSG #a later"));
+    let line = s.until("@").await.unwrap();
+    assert!(line.ends_with("PRIVMSG #a later"));
+    confirm(&mut r, &mut s, &line).await;
     let kept = r.app.store.as_ref().unwrap().unsent("Test").unwrap();
     assert!(kept.is_empty());
 }
@@ -346,7 +361,11 @@ async fn what_may_have_arrived_is_not_sent_again_by_the_next_start() {
         // The server reads no further, so the writer stops within the line.
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         cut(&mut r, s).await;
-        assert!(r.app.outbox[0].expired);
+        assert!(r.app.outbox[0].expired && r.app.outbox[0].in_doubt);
+        // Growing old does not settle whether it arrived.
+        r.app.options.queue_age = std::time::Duration::ZERO;
+        r.app.tick();
+        assert!(r.app.outbox[0].in_doubt);
         let config = r.app.config.clone();
         drop(r);
 
@@ -365,14 +384,218 @@ async fn what_may_have_arrived_is_not_sent_again_by_the_next_start() {
             panic!("{:?}", r.app.outbox)
         };
         assert_eq!((q.text.as_str(), q.expired), (text.trim(), true));
+        assert!(q.in_doubt);
 
         let id = q.id;
         r.app.send_queued(id);
         let line = r.until(&mut s, "@").await;
         assert!(line.contains("PRIVMSG #a :too long"), "{line}");
         r.pump(|a| a.outbox.is_empty()).await;
+        confirm(&mut r, &mut s, &line).await;
         let kept = r.app.store.as_ref().unwrap().unsent("Test").unwrap();
         assert!(kept.is_empty());
         drop(r);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_killed_program_leaves_what_was_on_its_way() {
+    let log = Log::new("killed");
+    let mut r = Rig::new();
+    r.app.store = Some(log.open());
+    quiet(&mut r);
+    let (_, a, mut s) = in_channel(&mut r).await;
+    for i in 0..20 {
+        r.app.submit_to(a, &format!("line {i}"));
+    }
+    // The first is confirmed, the second is written, the others have not all been.
+    let first = r.until(&mut s, "@").await;
+    r.until(&mut s, "@").await;
+    s.say(&format!(
+        "@label={};msgid=x0 :murk!u@h PRIVMSG #a :line 0",
+        label(&first)
+    ))
+    .await;
+    r.sync(&mut s).await;
+    let config = r.app.config.clone();
+    drop(r);
+
+    let mut r = Rig::with(config, Some(log.open()));
+    quiet(&mut r);
+    let (_, _, mut s) = in_channel(&mut r).await;
+    let sent = s.sent().await;
+    assert!(!sent.iter().any(|l| l.contains("PRIVMSG")), "{sent:?}");
+    let back: Vec<String> = r.app.outbox.iter().map(|q| q.text.clone()).collect();
+    let expected: Vec<String> = (1..20).map(|i| format!("line {i}")).collect();
+    assert_eq!(back, expected);
+    assert!(r.app.outbox.iter().all(|q| q.expired && q.in_doubt));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_orderly_end_tells_what_was_not_begun() {
+    let log = Log::new("orderly");
+    let mut r = Rig::new();
+    r.app.store = Some(log.open());
+    quiet(&mut r);
+    // Without confirmations a written message is done.
+    let id = r.app.connect("Test").unwrap();
+    let mut s = r.accept().await;
+    s.say(":murk!u@h JOIN #a").await;
+    r.sync(&mut s).await;
+    let a = r.app.find(id, Some("#a")).unwrap();
+    for i in 0..20 {
+        r.app.submit_to(a, &format!("line {i}"));
+    }
+    let kept = |r: &Rig| r.app.store.as_ref().unwrap().unsent("Test").unwrap();
+    assert_eq!(kept(&r).len(), 20);
+    let done = tokio::spawn(r.app.suspend());
+    while s.until("").await.is_some() {}
+    done.await.unwrap();
+    r.drain();
+    let left = kept(&r);
+    assert!((1..20).contains(&left.len()), "{}", left.len());
+    assert!(left.iter().all(|u| !u.held));
+    assert_eq!(left.len(), r.app.outbox.len());
+}
+
+fn everything_shown(r: &Rig) -> String {
+    let lines = r.app.buffers.iter().flat_map(|b| &b.lines);
+    lines
+        .map(|l| l.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_password_for_a_service_is_not_kept_or_repeated() {
+    for shows_outbox in [true, false] {
+        let log = Log::new(if shows_outbox {
+            "service"
+        } else {
+            "service-lines"
+        });
+        let mut r = Rig::new();
+        r.app.store = Some(log.open());
+        quiet(&mut r);
+        r.app.options.quiet_outbox = shows_outbox;
+        let (_, a, mut s) = in_channel(&mut r).await;
+        s.say(":Guard!g@services.example PRIVMSG murk :hello").await;
+        s.say(":amy!a@h PRIVMSG murk :hello").await;
+        r.sync(&mut s).await;
+        // The pace is used up, so all of these have to wait.
+        for i in 0..10 {
+            r.app.submit_to(a, &format!("line {i}"));
+        }
+        r.app.submit_to(a, "/msg NickServ IDENTIFY hunter2");
+        r.app.submit_to(a, "/msg Q@CServe.example AUTH me hunter2");
+        r.app.submit_to(a, "/msg nickserv id hunter2");
+        r.app.submit_to(a, "/msg Guard login hunter2");
+        r.app.submit_to(a, "/msg amy the password is swordfish");
+        r.app.submit_to(a, "/msg ChanServ op #a");
+        r.app.submit_to(a, "/quote NICKSERV identify hunter2");
+        r.app.tick();
+        r.app.tick();
+        assert!(!everything_shown(&r).contains("hunter2"));
+        let kept = |r: &Rig| {
+            let rows = r.app.store.as_ref().unwrap().unsent("Test").unwrap();
+            rows.into_iter().map(|u| u.text).collect::<Vec<_>>()
+        };
+        let texts = kept(&r);
+        assert!(!texts.iter().any(|t| t.contains("hunter2")), "{texts:?}");
+        for ordinary in ["the password is swordfish", "op #a"] {
+            assert!(texts.iter().any(|t| t == ordinary), "{texts:?}");
+        }
+        cut(&mut r, s).await;
+        // What the engine had not begun comes back right after that.
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        r.drain();
+        // Typed without a connection it is the same. That also makes a new one.
+        r.app.submit_to(a, "/msg NickServ IDENTIFY hunter2 again");
+        assert!(!everything_shown(&r).contains("hunter2"));
+        assert!(!kept(&r).iter().any(|t| t.contains("hunter2")));
+        let private = r.app.outbox.iter().filter(|q| q.private).count();
+        assert_eq!(private, if shows_outbox { 5 } else { 0 });
+        assert!(r.app.outbox.iter().all(|q| q.expired || !q.private));
+        if !shows_outbox {
+            let told = everything_shown(&r)
+                .matches("has to be typed again")
+                .count();
+            assert_eq!(told, 5);
+        }
+
+        let mut s = r.accept_with(CAPS).await;
+        s.say(":murk!u@h JOIN #a").await;
+        r.sync(&mut s).await;
+        let mut sent = Vec::new();
+        for _ in 0..20 {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            sent.extend(s.sent().await);
+        }
+        // Nothing had been written, so the others all go out now.
+        for ordinary in ["line 0", "line 9", "swordfish", "op #a"] {
+            assert!(sent.iter().any(|l| l.contains(ordinary)), "{sent:?}");
+        }
+        assert!(!sent.iter().any(|l| l.contains("hunter2")), "{sent:?}");
+    }
+}
+
+#[test]
+fn a_draft_with_a_password_is_not_kept() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mut r = Rig::new();
+        quiet(&mut r);
+        let id = r.app.restore("Test").unwrap();
+        let a = r.app.buffer_index(id, Some("#a"));
+        let ns = r.app.buffer_index(id, Some("NickServ"));
+        r.app.set_draft(a, "/msg NickServ identify hunter2");
+        r.app.set_draft(ns, "identify hunter2");
+        let drafts = |r: &Rig| r.app.store.as_ref().unwrap().drafts("Test").unwrap();
+        assert!(drafts(&r).is_empty());
+        r.app.set_draft(a, "my password is long");
+        assert_eq!(drafts(&r).len(), 1);
+    });
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_certainly_did_not_arrive_is_not_in_doubt() {
+    let log = Log::new("certain");
+    let mut r = Rig::new();
+    r.app.store = Some(log.open());
+    quiet(&mut r);
+    let (_, a, mut s) = in_channel(&mut r).await;
+    r.app.submit_to(a, "refused");
+    let line = r.until(&mut s, "@").await;
+    s.say(&format!("@label={} :srv 404 murk #a :no", label(&line)))
+        .await;
+    r.pump(|a| !a.outbox.is_empty()).await;
+    cut(&mut r, s).await;
+    r.app.submit_to(a, "too old");
+    r.app.options.queue_age = std::time::Duration::ZERO;
+    r.app.tick();
+    let marks = |r: &Rig| {
+        let mut all: Vec<_> = r.app.outbox.iter().collect();
+        all.sort_by_key(|q| q.time);
+        all.iter()
+            .map(|q| (q.text.clone(), q.expired, q.in_doubt))
+            .collect::<Vec<_>>()
+    };
+    let expected = [
+        ("refused".to_string(), true, false),
+        ("too old".to_string(), true, false),
+    ];
+    assert_eq!(marks(&r), expected);
+    let config = r.app.config.clone();
+    drop(r);
+
+    let mut r = Rig::with(config, Some(log.open()));
+    quiet(&mut r);
+    r.app.options.queue_age = std::time::Duration::ZERO;
+    let (_, _, mut s) = in_channel(&mut r).await;
+    let sent = s.sent().await;
+    assert!(!sent.iter().any(|l| l.contains("PRIVMSG")), "{sent:?}");
+    assert_eq!(marks(&r), expected);
 }
