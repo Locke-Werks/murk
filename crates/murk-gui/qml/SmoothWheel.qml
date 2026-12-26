@@ -15,6 +15,8 @@ WheelHandler {
     required property Flickable flick
     // Emitted after any wheel movement, with whether the view ended up at the bottom.
     signal scrolled(bool atEnd)
+    // The wheel was turned, but everything is in view already.
+    signal pushed(bool up)
 
     // One notch, in pixels: the system's lines-per-notch times a comfortable line.
     readonly property real notch: Math.max(1, Qt.styleHints.wheelScrollLines) * 26
@@ -32,6 +34,7 @@ WheelHandler {
     onWheel: function (ev) {
         if (flick.contentHeight <= flick.height) {
             ev.accepted = false
+            root.pushed(ev.angleDelta.y > 0 || ev.pixelDelta.y > 0)
             return
         }
         // Continue from where the glide is heading, so fast notches add up.

@@ -42,6 +42,7 @@ Item {
     // Change the model without moving what is being read.
     function keepPlace(change) {
         if (list.stick) {
+            wheel.glide.stop()
             change()
             list.positionViewAtEnd()
             settle.restart()
@@ -79,6 +80,7 @@ Item {
                 list.contentY = target.y + target.height - offset
         }
         function onHeightChanged() { apply() }
+        function onYChanged() { apply() }
     }
     Timer { id: letGo; interval: 100; onTriggered: held.target = null }
 
@@ -116,7 +118,11 @@ Item {
                 root.celebrate()
         }
         function onLinesMoved(dropped, inserted, changed) {
-            root.keepPlace(function () {
+            // Rows that go far above move nothing; past the limit that is every message,
+            // and must not interrupt somebody scrolling.
+            const unseen = inserted === "[]" && !list.itemAtIndex(dropped - 1)
+            const run = unseen ? change => change() : root.keepPlace
+            run(function () {
                 if (dropped > 0) {
                     root.shift(0, -dropped)
                     model.remove(0, dropped)
@@ -253,6 +259,8 @@ Item {
                 SmoothWheel {
                     id: wheel
                     flick: list
+                    // A page can fold to a few rows, which leave nothing to scroll.
+                    onPushed: function (up) { if (up) Core.ctl.loadOlder() }
                     onScrolled: function (atEnd) {
                         held.target = null
                         list.stick = atEnd
@@ -263,11 +271,29 @@ Item {
                 onMovementEnded: { stick = atYEnd; if (stick) missed = 0 }
                 // Previews and reactions grow lines after they land; stay pinned while that happens.
                 onContentHeightChanged: if (stick && !moving) Qt.callLater(positionViewAtEnd)
-                onAtYEndChanged: if (atYEnd) { stick = true; missed = 0 }
-                onAtYBeginningChanged: if (atYBeginning && count > 0 && !stick) Qt.callLater(Core.ctl.loadOlder)
-                ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded; width: 8 }
+                // It shrinks once a short conversation fills the view, after the above.
+                onTopMarginChanged: if (stick && !moving) settle.restart()
+                // While lines are put in above, the end is only passed by.
+                onAtYEndChanged: if (atYEnd && root.placeIndex < 0) { stick = true; missed = 0 }
+                function wantOlder() {
+                    if (atYBeginning && count > 0 && !stick)
+                        Qt.callLater(Core.ctl.loadOlder)
+                }
+                onAtYBeginningChanged: wantOlder()
+                // One movement from the end to the top gets there before `stick` is off.
+                onStickChanged: wantOlder()
+                ScrollBar.vertical: ScrollBar {
+                    policy: ScrollBar.AsNeeded
+                    width: 8
+                    // Dragging it is no movement of the list either.
+                    onPositionChanged: if (pressed) list.stick = list.atYEnd
+                }
 
                 function page(dir) {
+                    if (dir < 0 && contentHeight <= height) {
+                        Core.ctl.loadOlder()
+                        return
+                    }
                     contentY = Math.max(originY - topMargin, Math.min(contentY + dir * height * 0.85, originY + contentHeight - height + bottomMargin))
                     stick = atYEnd
                 }
