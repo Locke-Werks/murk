@@ -18,6 +18,9 @@ mod address_tests;
 #[cfg(test)]
 #[path = "previewer_cache_tests.rs"]
 mod cache_tests;
+#[cfg(test)]
+#[path = "previewer_picture_tests.rs"]
+mod picture_tests;
 
 #[derive(Clone)]
 pub struct Previewer {
@@ -96,14 +99,7 @@ impl Previewer {
             return Ok(None);
         }
         if let Some(thumb) = page::youtube_picture(url) {
-            let image = self.image(&thumb).await.ok();
-            let page = match self.get(url).await {
-                Ok(resp) => self.page(url, resp).await.ok().flatten(),
-                Err(_) => None,
-            };
-            let mut p = page::youtube_preview(url, page);
-            p.image = image;
-            return Ok(Some(p));
+            return Ok(Some(self.video(url, &thumb).await));
         }
         let resp = self.get(url).await?;
         // `get` parsed the same text.
@@ -119,12 +115,32 @@ impl Previewer {
         }
     }
 
-    async fn page(&self, url: &str, resp: reqwest::Response) -> Result<Option<Preview>, String> {
+    async fn video(&self, url: &str, thumb: &str) -> Preview {
+        let mut image = self.image(thumb).await.ok();
+        let card = match self.get(url).await {
+            Ok(resp) => self.card(url, resp).await.ok().flatten(),
+            Err(_) => None,
+        };
+        // The picture of the page only stands in for the video's own.
+        if let (None, Some(picture)) = (&image, card.as_ref().and_then(|c| c.picture.as_ref())) {
+            image = self.image(picture).await.ok();
+        }
+        let mut p = page::youtube_preview(url, card.map(|c| c.preview));
+        p.image = image;
+        p
+    }
+
+    async fn card(&self, url: &str, resp: reqwest::Response) -> Result<Option<Card>, String> {
+        let address = resp.url().to_string();
         let html = read_capped(resp, self.limits.html, true).await?;
+        Ok(page::card_at(url, &address, &html))
+    }
+
+    async fn page(&self, url: &str, resp: reqwest::Response) -> Result<Option<Preview>, String> {
         let Some(Card {
             mut preview,
             picture,
-        }) = page::card(url, &html)
+        }) = self.card(url, resp).await?
         else {
             return Ok(None);
         };

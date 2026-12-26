@@ -103,8 +103,13 @@ pub fn youtube_preview(url: &str, page: Option<Preview>) -> Preview {
 }
 
 /// The card of the page at `url` from its first bytes, or `None` if it says nothing
-/// about itself.
+/// about itself. When redirects led elsewhere, `card_at` finds its picture.
 pub fn card(url: &str, html: &[u8]) -> Option<Card> {
+    card_at(url, url, html)
+}
+
+/// The card for the link `url`, whose page was in the end found at `address`.
+pub fn card_at(url: &str, address: &str, html: &[u8]) -> Option<Card> {
     let html = &String::from_utf8_lossy(html);
     let meta = parse_meta(html);
     let get = |keys: &[&str]| {
@@ -134,7 +139,7 @@ pub fn card(url: &str, html: &[u8]) -> Option<Card> {
             site,
             image: None,
         },
-        picture: (!picture.is_empty()).then(|| absolute(url, &picture)),
+        picture: (!picture.is_empty()).then(|| absolute(address, &picture)),
     })
 }
 
@@ -157,12 +162,36 @@ fn absolute(base: &str, link: &str) -> String {
         return format!("{scheme}://{rest}");
     }
     let rest = base.split_once("://").map(|(_, r)| r).unwrap_or(base);
-    let authority = &rest[..rest.find('/').unwrap_or(rest.len())];
-    if link.starts_with('/') {
-        format!("{scheme}://{authority}{link}")
+    let rest = &rest[..rest.find(['?', '#']).unwrap_or(rest.len())];
+    let (authority, page) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let (path, query) = link.split_at(link.find(['?', '#']).unwrap_or(link.len()));
+    let folder = &page[..page.rfind('/').unwrap_or(0)];
+    let path = if path.is_empty() {
+        page.to_string()
+    } else if path.starts_with('/') {
+        without_dots(path)
     } else {
-        format!("{scheme}://{authority}/{link}")
+        without_dots(&format!("{folder}/{path}"))
+    };
+    format!("{scheme}://{authority}{path}{query}")
+}
+
+/// A path that starts with a slash, its `.` and `..` worked out.
+fn without_dots(path: &str) -> String {
+    let mut out = Vec::new();
+    let mut parts = path.split('/').skip(1).peekable();
+    while let Some(part) = parts.next() {
+        let dots = matches!(part, "." | "..");
+        if part == ".." {
+            out.pop();
+        }
+        if !dots {
+            out.push(part);
+        } else if parts.peek().is_none() {
+            out.push("");
+        }
     }
+    format!("/{}", out.join("/"))
 }
 
 /// `<meta property|name=... content=...>` pairs, keys lowercased, entities decoded.
@@ -320,6 +349,50 @@ mod tests {
                 image: None,
             }
         );
+    }
+
+    #[test]
+    fn a_picture_named_relative_to_its_page() {
+        for (page, link, want) in [
+            ("https://ex.com/a/b", "c.png", "https://ex.com/a/c.png"),
+            ("https://ex.com/a/b/", "c.png", "https://ex.com/a/b/c.png"),
+            ("https://ex.com/a/b/c", "../d.png", "https://ex.com/a/d.png"),
+            (
+                "https://ex.com/a/",
+                "./d.png?v=../1",
+                "https://ex.com/a/d.png?v=../1",
+            ),
+            ("https://ex.com/a", "../../d.png", "https://ex.com/d.png"),
+            ("https://ex.com/a/b", "/x/../d.png", "https://ex.com/d.png"),
+            (
+                "https://ex.com/a/b?p=/x/y#/z/",
+                "c.png",
+                "https://ex.com/a/c.png",
+            ),
+            (
+                "https://ex.com/a/b?x=1#t",
+                "?pic=1",
+                "https://ex.com/a/b?pic=1",
+            ),
+            ("http://ex.com:8080", "c.png", "http://ex.com:8080/c.png"),
+            ("http://ex.com/a/b", "//cdn.ex", "http://cdn.ex"),
+        ] {
+            assert_eq!(absolute(page, link), want, "{link} on {page}");
+        }
+    }
+
+    #[test]
+    fn a_query_right_after_the_host_stays_out_of_the_picture_address() {
+        for page in [
+            "https://ex.com?x=1",
+            "https://ex.com?x=/a/b",
+            "https://ex.com#t",
+            "https://ex.com#/a/b",
+        ] {
+            for link in ["/c.png", "c.png"] {
+                assert_eq!(absolute(page, link), "https://ex.com/c.png", "{page}");
+            }
+        }
     }
 
     #[test]
