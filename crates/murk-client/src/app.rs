@@ -595,7 +595,7 @@ impl App {
         }
         self.networks.remove(&id);
         self.online.remove(&id);
-        self.outbox.retain(|q| q.network != id);
+        self.drop_queued_where(|q| q.network == id);
         self.sent.retain(|s| !s.is_for(id));
         self.forget_catch_up(id);
         let active = self.current().map(|b| (b.network, b.name.clone()));
@@ -1718,6 +1718,7 @@ impl App {
     pub fn tick(&mut self) {
         let now = Instant::now();
         self.expire_queued();
+        self.show_waiting();
         self.catch_up_tick();
         for (_, msg) in self.transfers.poll() {
             self.info(&msg);
@@ -2322,6 +2323,7 @@ impl App {
                 }
                 self.mark_read();
                 self.quit = true;
+                self.keep_waiting();
             }
             Action::Window(w) => {
                 if let Ok(n) = w.parse::<usize>() {

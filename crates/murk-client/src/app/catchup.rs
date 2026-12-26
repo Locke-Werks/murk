@@ -99,7 +99,7 @@ pub(super) struct Catching {
     left: HashMap<NetworkId, SystemTime>,
 }
 
-fn is_channel(name: &str) -> bool {
+pub(super) fn is_channel(name: &str) -> bool {
     name.starts_with(['#', '&', '!', '+'])
 }
 

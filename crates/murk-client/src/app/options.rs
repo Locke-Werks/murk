@@ -18,7 +18,9 @@ pub struct Options {
     /// front end shows `App::outbox` instead, where messages the server refused and
     /// those it may not have received turn up as well.
     pub quiet_outbox: bool,
-    /// Keep waiting messages and drafts in the log over a restart.
+    /// Keep waiting messages and drafts in the log at any time, for programs that
+    /// may be stopped without notice. Messages still waiting when the program is
+    /// closed are kept in any case.
     pub keep_unsent: bool,
     /// Keep in the log which conversations are open, for `App::restore`.
     pub open_views: bool,

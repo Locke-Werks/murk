@@ -2,6 +2,7 @@
 //! reconnect, unless that takes so long that they would arrive out of nowhere.
 
 use super::App;
+use super::catchup::is_channel;
 use murk_core::{Command, LineKind, NetworkId, Refusal};
 use murk_store::Unsent;
 use std::time::{Duration, SystemTime};
@@ -30,6 +31,8 @@ pub struct Queued {
     pub refused: Option<Refusal>,
     /// Its row in the log, with `Options::keep_unsent`.
     stored: Option<i64>,
+    /// Typed before the program was last started.
+    earlier: bool,
 }
 
 /// What became of a message sent with `App::send_tracked`.
@@ -52,6 +55,10 @@ pub(super) struct Sent {
     confirms: bool,
     /// The engine has handed it to the system. Until then it waits for its turn.
     written: bool,
+    /// The label or `send_tracked` tells whose answer a refusal is.
+    tracked: bool,
+    /// Calls of `App::tick` it has waited through.
+    ticks: u8,
     at: SystemTime,
     delivery: Delivery,
 }
@@ -103,6 +110,7 @@ impl App {
             expired: false,
             refused: None,
             stored: None,
+            earlier: false,
         };
         self.dispatch(message, track);
         id
@@ -162,8 +170,23 @@ impl App {
     }
 
     fn enqueue(&mut self, mut q: Queued) {
-        if self.options.keep_unsent
-            && q.stored.is_none()
+        if self.options.keep_unsent || self.quit {
+            self.keep(&mut q);
+        }
+        self.outbox.push(q);
+    }
+
+    /// The program is closing: keep what waits for the next start.
+    pub(super) fn keep_waiting(&mut self) {
+        let mut waiting = std::mem::take(&mut self.outbox);
+        for q in waiting.iter_mut().filter(|q| !q.expired) {
+            self.keep(q);
+        }
+        self.outbox = waiting;
+    }
+
+    fn keep(&self, q: &mut Queued) {
+        if q.stored.is_none()
             && let Some(store) = &self.store
         {
             let row = Unsent {
@@ -177,7 +200,34 @@ impl App {
             };
             q.stored = store.add_unsent(&self.net_name(q.network), &row).ok();
         }
-        self.outbox.push(q);
+    }
+
+    /// Tell in the conversation what becomes of a message, for front ends that do not
+    /// show the outbox.
+    fn note(&mut self, network: NetworkId, target: &str, text: &str) {
+        if self.options.quiet_outbox {
+            return;
+        }
+        let there = self.find(network, Some(target)).is_some();
+        let buffer = there.then(|| target.to_string());
+        self.local_line(network, buffer, LineKind::Server, text);
+    }
+
+    /// A message shows up when it is written. One that has to wait for that is
+    /// announced, so that it does not look lost.
+    pub(super) fn show_waiting(&mut self) {
+        let mut slow = Vec::new();
+        for s in self.sent.iter_mut().filter(|s| !s.written && s.ticks < 2) {
+            s.ticks += 1;
+            if s.ticks == 2 {
+                let m = &s.message;
+                slow.push((m.network, m.target.clone(), m.text.clone()));
+            }
+        }
+        for (network, target, text) in slow {
+            let text = format!("This will be sent when its turn comes: {text}");
+            self.note(network, &target, &text);
+        }
     }
 
     /// Put back what was on its way, in the order it was typed.
@@ -207,7 +257,8 @@ impl App {
         rest: String,
     ) {
         let Some(id) = id else {
-            if self.options.quiet_outbox && !self.visiting(network) {
+            let known = self.networks.contains_key(&network);
+            if self.options.quiet_outbox && known && !self.visiting(network) {
                 let text = format!("The connection ended before this was sent: {rest}");
                 self.local_line(network, None, LineKind::Server, &text);
             }
@@ -218,7 +269,12 @@ impl App {
             return;
         };
         let mut q = self.sent.remove(i).message;
+        let target = q.target.clone();
         if let Some(text) = torn {
+            let note = format!(
+                "The connection ended while this was being sent, so it may not have arrived: {text}"
+            );
+            self.note(network, &target, &note);
             // Whoever wrote it decides whether to risk sending it twice.
             let mut part = q.clone();
             part.text = text;
@@ -230,6 +286,8 @@ impl App {
             self.put_back(part);
         }
         if !rest.is_empty() {
+            let note = format!("This will be sent after reconnecting: {rest}");
+            self.note(network, &target, &note);
             if started {
                 q.text = rest;
                 q.reply_to = None;
@@ -246,15 +304,17 @@ impl App {
 
     /// What waited for this network when the program last ran.
     pub(super) fn load_unsent(&mut self, network: NetworkId) {
-        if !self.options.keep_unsent {
-            return;
-        }
         let Some(store) = &self.store else { return };
         let mut kept = store.unsent(&self.net_name(network)).unwrap_or_default();
         kept.sort_by_key(|u| u.time);
         for u in kept {
             self.next_queued += 1;
-            self.outbox.push(Queued {
+            let note = match u.held {
+                true => format!("This may not have arrived last time: {}", u.text),
+                false => format!("This is still waiting to be sent: {}", u.text),
+            };
+            self.note(network, &u.target, &note);
+            let mut q = Queued {
                 id: self.next_queued,
                 network,
                 target: u.target,
@@ -265,7 +325,12 @@ impl App {
                 expired: u.held,
                 refused: None,
                 stored: Some(u.id),
-            });
+                earlier: true,
+            };
+            if q.expired && !self.options.quiet_outbox {
+                self.forget_stored(&mut q);
+            }
+            self.outbox.push(q);
         }
     }
 
@@ -303,16 +368,20 @@ impl App {
                 action,
             },
         };
-        if !track {
+        if self.running_script {
             self.engine.send(network, cmd);
             return;
         }
-        let confirms = self.engine.with_state(network, |s| {
-            s.has_cap("labeled-response") && s.has_cap("echo-message")
-        }) == Some(true);
-        let cmd = Command::Labeled {
-            label: label(q.id),
-            command: Box::new(cmd),
+        let confirms = track
+            && self.engine.with_state(network, |s| {
+                s.has_cap("labeled-response") && s.has_cap("echo-message")
+            }) == Some(true);
+        let cmd = match track {
+            true => Command::Labeled {
+                label: label(q.id),
+                command: Box::new(cmd),
+            },
+            false => cmd,
         };
         let cmd = Command::Typed {
             id: q.id,
@@ -328,6 +397,8 @@ impl App {
             message: q,
             confirms,
             written: false,
+            tracked: track,
+            ticks: 0,
             at: SystemTime::now(),
             delivery: Delivery::Sent,
         });
@@ -348,7 +419,8 @@ impl App {
         refusal: Refusal,
     ) {
         let at = self.sent.iter().rposition(|s| {
-            s.message.network == network
+            s.tracked
+                && s.message.network == network
                 && s.delivery == Delivery::Sent
                 && match name {
                     Some(l) => label(s.message.id) == l,
@@ -403,43 +475,50 @@ impl App {
             let mine = !q.expired
                 && q.network == network
                 && joined.is_none_or(|c| c.eq_ignore_ascii_case(&q.target));
-            let waits = self.waits_for_join(network, &q.target);
+            let outside = || {
+                let at = self.find(network, Some(&q.target));
+                !at.is_some_and(|i| self.buffers[i].joined)
+            };
+            // There is no conversation yet that would know we were in it.
+            let new_here = q.earlier && is_channel(&q.target) && outside();
+            let waits = new_here || self.waits_for_join(network, &q.target);
             if mine && !waits {
                 self.transmit(q, track);
                 continue;
             }
-            if mine && !join.iter().any(|c| c.eq_ignore_ascii_case(&q.target)) {
+            // `rejoin_channels` has asked for the others already.
+            let asked = self.rejoin && self.waits_for_join(network, &q.target);
+            let ask = mine && !asked;
+            if ask && !join.iter().any(|c| c.eq_ignore_ascii_case(&q.target)) {
                 join.push(q.target.clone());
             }
             self.outbox.push(q);
         }
-        // `rejoin_channels` has asked for them already.
-        if !self.rejoin {
-            for channel in join {
-                self.engine
-                    .send(network, Command::Join { channel, key: None });
-            }
+        for channel in join {
+            self.engine
+                .send(network, Command::Join { channel, key: None });
         }
     }
 
     pub(super) fn expire_queued(&mut self) {
         let now = SystemTime::now();
         let age = self.options.queue_age;
+        let quiet = self.options.quiet_outbox;
         let mut late = Vec::new();
         for q in &mut self.outbox {
             if !q.expired && now.duration_since(q.time).is_ok_and(|d| d > age) {
                 q.expired = true;
                 late.push((q.network, q.target.clone(), q.text.clone()));
+                // Said once, in the conversation, and not again at every start.
+                if !quiet && let (Some(store), Some(row)) = (&self.store, q.stored.take()) {
+                    let _ = store.remove_unsent(row);
+                }
             }
-        }
-        if self.options.quiet_outbox {
-            return;
         }
         let minutes = age.as_secs() / 60;
         for (network, target, text) in late {
             let text = format!("Not sent, it waited more than {minutes} minutes: {text}");
-            let buffer = self.find(network, Some(&target)).map(|_| target);
-            self.local_line(network, buffer, LineKind::Server, &text);
+            self.note(network, &target, &text);
         }
     }
 
