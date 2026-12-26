@@ -1,7 +1,7 @@
 //! A link posted by a stranger must not make this machine talk to its own network.
 
 use super::*;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -116,6 +116,30 @@ fn public_and_private_addresses() {
         "fe80::1",
         "fec0::1",
         "ff02::1",
+        // Benchmarking, protocol, documentation and reserved ranges.
+        "198.18.0.1",
+        "198.19.255.255",
+        "192.0.0.1",
+        "192.0.0.170",
+        "192.0.2.1",
+        "192.88.99.1",
+        "198.51.100.1",
+        "203.0.113.1",
+        "240.0.0.1",
+        "254.1.1.1",
+        "2001:db8::1",
+        "3fff::1",
+        "100::1",
+        "4000::1",
+        // Private IPv4 addresses inside IPv6 ones.
+        "::ffff:0:10.0.0.1",
+        "::ffff:198.18.0.1",
+        "64:ff9b::192.168.1.1",
+        "64:ff9b:1::1.1.1.1",
+        "2002:c0a8:101::1",
+        "2001:0:102:304::1",
+        "2606:4700::5efe:192.168.1.1",
+        "2606:4700::200:5efe:10.0.0.1",
     ] {
         assert!(!is_public(ip.parse().unwrap()), "{ip}");
     }
@@ -128,6 +152,13 @@ fn public_and_private_addresses() {
         "2606:4700::1111",
         "::ffff:1.1.1.1",
         "64:ff9b::101:101",
+        "192.0.1.1",
+        "198.17.0.1",
+        "198.20.0.1",
+        "223.255.255.1",
+        "2002:101:101::1",
+        "2001:4860:4860::8888",
+        "2a00:1450:4001::1",
     ] {
         assert!(is_public(ip.parse().unwrap()), "{ip}");
     }

@@ -4,28 +4,25 @@
 //! Fetching a link tells its host your address, so frontends make this opt-in
 //! (on by default, with a setting to turn it off).
 
-use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+use net::{Allowed, Resolver, install_crypto, is_public, literal_ip};
 use reqwest::header::{CONTENT_TYPE, USER_AGENT};
 use reqwest::redirect::Policy;
 use serde::Serialize;
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
 
 const MAX_IMAGE: usize = 12 * 1024 * 1024;
 const MAX_HTML: usize = 512 * 1024;
+pub mod net;
 pub mod upload;
 
 #[cfg(test)]
 mod address_tests;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
-
-/// Which addresses a preview may contact.
-type Allowed = fn(IpAddr) -> bool;
 
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]
 pub struct Preview {
@@ -45,72 +42,6 @@ pub struct Previewer {
     allowed: Allowed,
     cache_dir: PathBuf,
     memo: Arc<Mutex<HashMap<String, Option<Preview>>>>,
-}
-
-fn install_crypto() {
-    static ONCE: OnceLock<()> = OnceLock::new();
-    ONCE.get_or_init(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    });
-}
-
-/// Whether an address is out on the internet, not this machine or its own network.
-/// 100.64.0.0/10 counts as private: carriers and VPNs use it inside.
-fn is_public(ip: IpAddr) -> bool {
-    let ip = match ip {
-        IpAddr::V4(ip) => ip,
-        IpAddr::V6(ip) => {
-            let s = ip.segments();
-            let v4 = |hi: u16, lo: u16| Ipv4Addr::from((u32::from(hi) << 16) | u32::from(lo));
-            match s {
-                // An IPv4 address in IPv6 clothes: mapped, compatible (which covers ::
-                // and ::1), behind NAT64, or 6to4. The one inside decides.
-                [0, 0, 0, 0, 0, 0xffff | 0, hi, lo] => v4(hi, lo),
-                [0x64, 0xff9b, .., hi, lo] => v4(hi, lo),
-                [0x2002, hi, lo, ..] => v4(hi, lo),
-                _ => {
-                    return !(ip.is_unique_local()
-                        || ip.is_unicast_link_local()
-                        || ip.is_multicast()
-                        || s[0] & 0xffc0 == 0xfec0);
-                }
-            }
-        }
-    };
-    let [a, b, ..] = ip.octets();
-    !(a == 0
-        || ip.is_loopback()
-        || ip.is_private()
-        || ip.is_link_local()
-        || ip.is_multicast()
-        || ip.is_broadcast()
-        || (a == 100 && b & 0xc0 == 64))
-}
-
-/// The address a URL names directly. A host name gives `None`; `Resolver` checks those.
-fn literal_ip(url: &reqwest::Url) -> Option<IpAddr> {
-    let host = url.host_str()?;
-    host.trim_matches(['[', ']']).parse().ok()
-}
-
-/// The system's name lookup without the addresses a preview may not contact. The
-/// connection uses exactly what is returned here, so a name cannot change in between.
-struct Resolver(Allowed);
-
-impl Resolve for Resolver {
-    fn resolve(&self, name: Name) -> Resolving {
-        let allowed = self.0;
-        Box::pin(async move {
-            let found: Vec<SocketAddr> = tokio::net::lookup_host((name.as_str(), 0))
-                .await?
-                .filter(|a| allowed(a.ip()))
-                .collect();
-            if found.is_empty() {
-                return Err("no public address".into());
-            }
-            Ok(Box::new(found.into_iter()) as Addrs)
-        })
-    }
 }
 
 impl Previewer {
