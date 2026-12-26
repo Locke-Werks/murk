@@ -11,3 +11,9 @@ dirs = "7.0.0"
 keyring = "4.2.0"
 murk-client = { path = "../murk-client" }
 murk-config = { path = "../murk-config" }
+
+[dev-dependencies]
+murk-core = { path = "../murk-core" }
+murk-store = { path = "../murk-store" }
+tempfile = "3.27.0"
+tokio = { version = "1.54.1", features = ["macros", "rt", "sync", "time"] }

@@ -7,6 +7,9 @@ use murk_config::{SecretError, Secrets};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+mod keeper;
+pub use keeper::Keeper;
+
 const SERVICE: &str = "murk";
 
 pub fn config_dir() -> PathBuf {

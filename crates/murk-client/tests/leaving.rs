@@ -262,8 +262,29 @@ async fn a_message_waiting_for_its_turn_can_be_seen() {
     r.app.tick();
     r.app.tick();
     r.app.tick();
-    let told = notes(&r, "This will be sent when its turn comes: ");
-    assert_eq!([shown(&r, a), told].concat(), all());
+    // Once, and not again while some still wait.
+    let left = 20 - shown(&r, a).len();
+    let told = format!("{left} messages will be sent when their turn comes");
+    let about = |r: &Rig| r.texts(a).iter().filter(|t| t.contains("turn")).count();
+    assert!(r.texts(a).contains(&told.as_str()));
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    r.drain();
+    r.app.tick();
+    assert!(shown(&r, a).len() > 20 - left);
+    assert_eq!(about(&r), 1);
+    // When all are out, the next one that has to wait is told of again.
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    r.drain();
+    r.app.tick();
+    assert_eq!(shown(&r, a), all());
+    for i in 0..10 {
+        r.app.submit_to(a, &format!("more {i}"));
+    }
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    r.drain();
+    r.app.tick();
+    r.app.tick();
+    assert_eq!(about(&r), 2);
 }
 
 #[tokio::test(start_paused = true)]

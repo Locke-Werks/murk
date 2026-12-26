@@ -2425,6 +2425,10 @@ dependencies = [
  "keyring",
  "murk-client",
  "murk-config",
+ "murk-core",
+ "murk-store",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

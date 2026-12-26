@@ -354,6 +354,9 @@ impl App {
             return;
         }
         let Some(store) = &self.store else { return };
+        // Whoever starts next must not send what we are about to send ourselves.
+        let ours = self.options.log_shared && !self.quit;
+        let (held, in_doubt) = (held || ours, in_doubt || ours);
         // Another program that shares the log may have removed it.
         let there = q
             .stored
@@ -384,28 +387,52 @@ impl App {
         self.local_line(network, buffer, LineKind::Server, text);
     }
 
-    /// A message shows up when it is written. One that has to wait for that is
-    /// announced, so that it does not look lost.
+    /// A message shows up when it is written. That some have to wait for it is told
+    /// once for each conversation until none does, so that they do not look lost.
     pub(super) fn show_waiting(&mut self) {
+        let unwritten = |s: &&mut Sent| !s.written;
         let mut slow = Vec::new();
-        for s in self.sent.iter_mut().filter(|s| !s.written && s.ticks < 2) {
-            s.ticks += 1;
-            if s.ticks == 2 {
-                let m = &s.message;
-                let text = match m.private {
-                    true => format!(
-                        "Your message to {} will be sent when its turn comes",
-                        m.target
-                    ),
-                    false => format!(
-                        "This will be sent when its turn comes: {}",
-                        readable(&m.text)
-                    ),
-                };
-                slow.push((m.network, m.target.clone(), text));
+        for s in self.sent.iter_mut().filter(unwritten) {
+            s.ticks = s.ticks.saturating_add(1);
+            if s.ticks >= 2 {
+                slow.push((s.message.network, s.message.target.clone()));
             }
         }
-        for (network, target, text) in slow {
+        let sent = &self.sent;
+        let of = |network: NetworkId, target: &str| {
+            let target = target.to_lowercase();
+            sent.iter().filter(move |s| {
+                !s.written && s.is_for(network) && s.message.target.to_lowercase() == target
+            })
+        };
+        self.told_waiting
+            .retain(|(network, target)| of(*network, target).next().is_some());
+        let mut notes = Vec::new();
+        for (network, target) in slow {
+            let told = |(n, t): &(NetworkId, String)| {
+                *n == network && t.to_lowercase() == target.to_lowercase()
+            };
+            if self.told_waiting.iter().any(told) {
+                continue;
+            }
+            let waiting: Vec<&Queued> = of(network, &target).map(|s| &s.message).collect();
+            let text = match waiting[..] {
+                [m] if m.private => {
+                    format!("Your message to {target} will be sent when its turn comes")
+                }
+                [m] => format!(
+                    "This will be sent when its turn comes: {}",
+                    readable(&m.text)
+                ),
+                _ => format!(
+                    "{} messages will be sent when their turn comes",
+                    waiting.len()
+                ),
+            };
+            self.told_waiting.push((network, target.clone()));
+            notes.push((network, target, text));
+        }
+        for (network, target, text) in notes {
             self.note(network, &target, &text);
         }
     }
@@ -553,12 +580,23 @@ impl App {
 
     /// What waited for this network when the program last ran.
     pub(super) fn load_unsent(&mut self, network: NetworkId) {
+        if self.options.log_shared {
+            return;
+        }
         let Some(store) = &self.store else { return };
         // Another program with this log must not send them as well.
         let mut kept = store
             .claim_unsent(&self.net_name(network))
             .unwrap_or_default();
         kept.sort_by_key(|u| u.time);
+        let ours = |u: &Unsent| {
+            let sent = self.sent.iter().map(|s| &s.message);
+            self.outbox
+                .iter()
+                .chain(sent)
+                .any(|q| q.stored == Some(u.id))
+        };
+        kept.retain(|u| !ours(u));
         for u in kept {
             self.next_queued += 1;
             let private = self.is_private(network, &u.target, &u.text);
@@ -570,6 +608,11 @@ impl App {
                 false => format!("This is still waiting to be sent: {}", readable(&u.text)),
             };
             if !private {
+                if !self.options.quiet_outbox {
+                    // The row goes with the note, so it belongs where it is looked for.
+                    self.buffer_index(network, None);
+                    self.buffer_index(network, Some(&u.target));
+                }
                 self.note(network, &u.target, &note);
             }
             let mut q = Queued {
@@ -600,6 +643,30 @@ impl App {
                 self.keep(&mut q, false, false);
             }
             self.outbox.push(q);
+        }
+    }
+
+    /// The program that had the log has ended, and nobody else can take its place now:
+    /// the end of `Options::log_shared`. What it left waiting is ours to send.
+    pub fn take_over_unsent(&mut self) {
+        if !std::mem::take(&mut self.options.log_shared) {
+            return;
+        }
+        let networks: Vec<NetworkId> = self.networks.keys().copied().collect();
+        for id in &networks {
+            self.load_unsent(*id);
+        }
+        // So far they were only there as ones that may have arrived.
+        let mut waiting = std::mem::take(&mut self.outbox);
+        for q in waiting.iter_mut().filter(|q| q.stored.is_some()) {
+            let (held, in_doubt) = (q.expired, q.in_doubt);
+            self.keep(q, held, in_doubt);
+        }
+        self.outbox = waiting;
+        for id in networks {
+            if self.registered(id) {
+                self.flush_outbox(id, None);
+            }
         }
     }
 

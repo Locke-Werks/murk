@@ -320,6 +320,8 @@ pub struct ControllerRust {
     update_info: QString,
     upd: Upd,
     app: Option<App>,
+    /// Whether the waiting messages in the log are ours to send. None without a log.
+    keeper: Option<murk_desktop::Keeper>,
     path: PathBuf,
     /// What the view currently shows, to send appends instead of full resets.
     shown: Shown,
@@ -612,6 +614,8 @@ impl qobject::Controller {
         let engine = Engine::new();
         let mut events = engine.subscribe();
         let mut app = App::new(engine, store, config, murk_desktop::host());
+        let logging = app.store.is_some();
+        let keeper = logging.then(|| murk_desktop::Keeper::new(&dir, &mut app));
         let startup: Vec<String> = app
             .config
             .networks
@@ -629,6 +633,7 @@ impl qobject::Controller {
         {
             let r = self.as_mut().rust_mut().get_mut();
             r.app = Some(app);
+            r.keeper = keeper;
             r.path = path;
         }
         self.as_mut().set_settings(settings);
@@ -917,7 +922,11 @@ impl qobject::Controller {
         self.with_app(|app| app.load_older());
     }
 
-    pub fn tick(self: Pin<&mut Self>) {
+    pub fn tick(mut self: Pin<&mut Self>) {
+        let r = self.as_mut().rust_mut().get_mut();
+        if let (Some(keeper), Some(app)) = (&mut r.keeper, &mut r.app) {
+            keeper.tick(app);
+        }
         self.with_app(|app| app.tick());
     }
 

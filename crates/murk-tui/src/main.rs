@@ -123,6 +123,9 @@ async fn main() {
     let engine = Engine::new();
     let mut app = App::new(engine.clone(), store, config, murk_desktop::host());
     app.config_path = Some(args.config.clone());
+    let logging = app.store.is_some();
+    let mut keeper =
+        logging.then(|| murk_desktop::Keeper::new(&murk_desktop::data_dir(), &mut app));
 
     let mut startup: Vec<String> = app
         .config
@@ -145,7 +148,15 @@ async fn main() {
     let _ = execute!(std::io::stdout(), EnableBracketedPaste, EnableMouseCapture);
     let mut updater = update::Updater::new();
     updater.startup(&mut app);
-    let result = run(&mut terminal, &mut app, &mut updater, engine, tz_offset).await;
+    let result = run(
+        &mut terminal,
+        &mut app,
+        &mut keeper,
+        &mut updater,
+        engine,
+        tz_offset,
+    )
+    .await;
     let _ = execute!(
         std::io::stdout(),
         DisableBracketedPaste,
@@ -161,6 +172,7 @@ async fn main() {
 async fn run(
     terminal: &mut ratatui::DefaultTerminal,
     app: &mut App,
+    keeper: &mut Option<murk_desktop::Keeper>,
     updater: &mut update::Updater,
     engine: Engine,
     tz_offset: i64,
@@ -282,7 +294,12 @@ async fn run(
                 }
             }
             Some(m) = updater.rx.recv() => updater.handle(app, m),
-            _ = tick.tick() => app.tick(),
+            _ = tick.tick() => {
+                if let Some(k) = keeper {
+                    k.tick(app);
+                }
+                app.tick();
+            }
         }
     }
 }

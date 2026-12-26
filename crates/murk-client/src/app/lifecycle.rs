@@ -294,6 +294,7 @@ impl App {
 
     pub(super) fn keep_draft(&self, idx: usize, text: &str) {
         if self.options.keep_unsent
+            && !self.options.log_shared
             && let (Some(store), Some(b)) = (&self.store, self.buffers.get(idx))
             && let Some(name) = &b.name
         {
@@ -311,7 +312,7 @@ impl App {
         let (Some(store), Some(name)) = (&self.store, name) else {
             return String::new();
         };
-        if !self.options.keep_unsent {
+        if !self.options.keep_unsent || self.options.log_shared {
             return String::new();
         }
         let drafts = store.drafts(&self.net_name(network)).unwrap_or_default();

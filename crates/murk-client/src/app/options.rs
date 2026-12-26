@@ -24,6 +24,12 @@ pub struct Options {
     /// itself, as another one would send what waits here too. Messages still waiting when the
     /// program is closed are kept in any case.
     pub keep_unsent: bool,
+    /// Another program has this log and looks after the messages waiting in it: leave
+    /// them alone, and keep our own there, with `keep_unsent`, only as ones that may
+    /// have arrived, which nobody sends by itself. Once the other program has ended,
+    /// `App::take_over_unsent` ends this. When we end first, what still waits is kept
+    /// as ever.
+    pub log_shared: bool,
     /// Keep in the log which conversations are open, for `App::restore`.
     pub open_views: bool,
     /// Lines of a conversation held in memory. Older ones are paged in again.
@@ -48,6 +54,7 @@ impl Default for Options {
             count_missed: false,
             quiet_outbox: false,
             keep_unsent: false,
+            log_shared: false,
             open_views: false,
             line_cap: 5000,
             hold_untrusted: false,

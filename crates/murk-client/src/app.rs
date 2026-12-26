@@ -371,6 +371,8 @@ pub struct App {
     /// The hidden words that what is loaded was chosen by.
     hidden: Vec<String>,
     more_refusals: Vec<outbox::MoreRefusals>,
+    /// Conversations that were told their messages wait for their turn.
+    told_waiting: Vec<(NetworkId, String)>,
     /// Whose log was deleted when, also of conversations that are not open. Without a
     /// name it was everything of the network.
     deletions: Vec<(NetworkId, Option<String>, SystemTime)>,
@@ -411,6 +413,7 @@ impl App {
         App {
             hidden,
             more_refusals: Vec::new(),
+            told_waiting: Vec::new(),
             deletions: Vec::new(),
             host: Host::default(),
             options: Options::default(),
