@@ -18,6 +18,54 @@ Item {
         list.positionViewAtEnd()
     }
 
+    // The line at the top of the view while lines above it come or go.
+    property int placeIndex: -1
+
+    // Lines came (or went, if `n` is negative) at `at`: what is remembered by index
+    // moves along.
+    function shift(at, n) {
+        const moved = i => i < at ? i : Math.max(at, i + n)
+        if (root.unreadIndex >= 0)
+            root.unreadIndex = root.unreadIndex < -n ? -1 : moved(root.unreadIndex)
+        if (root.placeIndex >= 0)
+            root.placeIndex = moved(root.placeIndex)
+        if (list.selA && list.selB) {
+            if (Math.min(list.selA.index, list.selB.index) < -n) {
+                list.clearSelection()
+            } else {
+                list.selA = { index: moved(list.selA.index), pos: list.selA.pos }
+                list.selB = { index: moved(list.selB.index), pos: list.selB.pos }
+            }
+        }
+    }
+
+    // Change the model without moving what is being read.
+    function keepPlace(change) {
+        if (list.stick) {
+            change()
+            list.positionViewAtEnd()
+            settle.restart()
+            return
+        }
+        // Folded lines have no height, and there is a margin above the first one.
+        let top = -1
+        for (let y = 1; y < list.height && top < 0; y += 8)
+            top = list.indexAt(10, list.contentY + y)
+        const item = top >= 0 ? list.itemAtIndex(top) : null
+        const offset = item ? item.y - list.contentY : 0
+        wheel.glide.stop()
+        root.placeIndex = top
+        change()
+        if (root.placeIndex >= 0) {
+            list.positionViewAtIndex(root.placeIndex, ListView.Beginning)
+            list.forceLayout()
+            const now = list.itemAtIndex(root.placeIndex)
+            if (now)
+                list.contentY = now.y - offset
+        }
+        root.placeIndex = -1
+    }
+
     Connections {
         target: Core.ctl
         function onLinesReset(lines) {
@@ -51,9 +99,39 @@ Item {
             if (party)
                 root.celebrate()
         }
+        function onLinesInserted(blocks) {
+            root.keepPlace(function () {
+                for (const [at, lines] of JSON.parse(blocks)) {
+                    root.shift(at, lines.length)
+                    model.insert(at, lines.map(l => ({ j: JSON.stringify(l) })))
+                    const i = lines.findIndex(l => l.unread)
+                    if (i >= 0) {
+                        root.unreadIndex = at + i
+                        root.unreadDigest = lines[i].digest
+                    }
+                }
+            })
+        }
+        function onLinesDropped(count) {
+            root.keepPlace(function () {
+                root.shift(0, -count)
+                model.remove(0, count)
+            })
+        }
         function onLineChanged(index, line) {
-            if (index >= 0 && index < model.count)
-                model.set(index, { j: line })
+            if (index < 0 || index >= model.count)
+                return
+            model.set(index, { j: line })
+            // The divider can move when older messages arrive.
+            if (root.unreadIndex >= 0) {
+                const l = JSON.parse(line)
+                if (l.unread) {
+                    root.unreadIndex = index
+                    root.unreadDigest = l.digest
+                } else if (root.unreadIndex === index) {
+                    root.unreadIndex = -1
+                }
+            }
         }
     }
 
@@ -157,6 +235,7 @@ Item {
                 // Wheel scrolling moves contentY directly, so the flick signals that
                 // normally decide `stick` never fire; this does it instead.
                 SmoothWheel {
+                    id: wheel
                     flick: list
                     onScrolled: function (atEnd) {
                         list.stick = atEnd
@@ -168,7 +247,7 @@ Item {
                 // Previews and reactions grow lines after they land; stay pinned while that happens.
                 onContentHeightChanged: if (stick && !moving) Qt.callLater(positionViewAtEnd)
                 onAtYEndChanged: if (atYEnd) { stick = true; missed = 0 }
-                onAtYBeginningChanged: if (atYBeginning && count > 0 && !stick) Core.ctl.loadOlder()
+                onAtYBeginningChanged: if (atYBeginning && count > 0 && !stick) Qt.callLater(Core.ctl.loadOlder)
                 ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded; width: 8 }
 
                 function page(dir) {

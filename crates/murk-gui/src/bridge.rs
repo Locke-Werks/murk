@@ -44,6 +44,15 @@ pub mod qobject {
         #[qsignal]
         fn lines_appended(self: Pin<&mut Controller>, lines: QString);
 
+        /// Lines that belong above ones already shown, from the top down: a JSON array
+        /// of `[index, [line, ...]]`.
+        #[qsignal]
+        fn lines_inserted(self: Pin<&mut Controller>, blocks: QString);
+
+        /// This many lines are gone from the top of the active buffer.
+        #[qsignal]
+        fn lines_dropped(self: Pin<&mut Controller>, count: i32);
+
         /// One line of the active buffer changed in place (reactions).
         #[qsignal]
         fn line_changed(self: Pin<&mut Controller>, index: i32, line: QString);
@@ -804,7 +813,15 @@ impl qobject::Controller {
         }
         if let Some(r) = changes.reset {
             this.as_mut().lines_reset(json_str(&r.into()));
-        } else if let Some(a) = changes.appended
+        }
+        if changes.dropped > 0 {
+            this.as_mut().lines_dropped(changes.dropped as i32);
+        }
+        if !changes.inserted.is_empty() {
+            let v = serde_json::json!(changes.inserted);
+            this.as_mut().lines_inserted(json_str(&v));
+        }
+        if let Some(a) = changes.appended
             && !a.is_empty()
         {
             this.as_mut().lines_appended(json_str(&a.into()));
@@ -878,13 +895,8 @@ impl qobject::Controller {
         self.with_app(|app| app.switch_activity());
     }
 
-    pub fn load_older(mut self: Pin<&mut Self>) {
-        if let Some(app) = self.as_mut().app_mut() {
-            app.load_older();
-        }
-        // Prepends invalidate positions; force a full reset.
-        self.as_mut().rust_mut().get_mut().shown.last = None;
-        self.refresh();
+    pub fn load_older(self: Pin<&mut Self>) {
+        self.with_app(|app| app.load_older());
     }
 
     pub fn tick(self: Pin<&mut Self>) {

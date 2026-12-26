@@ -2,13 +2,14 @@
 
 use crate::editor::Editor;
 use murk_config::{Config, NoSecrets, Secrets};
+mod backlog;
 mod outbox;
 pub use outbox::Queued;
 
 use murk_core::input::{self, Action, CommandEq};
 use murk_core::session::contains_word;
 use murk_core::{Command, ConnState, Engine, Event, Line, LineKind, NetworkId, Pacing};
-use murk_store::Store;
+use murk_store::{Position, Store};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -96,6 +97,7 @@ pub struct Buffer {
     pub reply: Option<Reply>,
     /// Bumped on every visible change, so views can skip identical redraws.
     pub rev: u64,
+    backlog: backlog::Backlog,
 }
 
 impl Buffer {
@@ -117,6 +119,7 @@ impl Buffer {
             draft: String::new(),
             reply: None,
             rev: 0,
+            backlog: Default::default(),
         }
     }
 
@@ -585,71 +588,6 @@ impl App {
         pos
     }
 
-    fn load_history(&self, buf: &mut Buffer) {
-        let Some(store) = &self.store else { return };
-        let net = self.net_name(buf.network);
-        let name = buf.name.as_deref().unwrap_or(murk_store::SERVER_BUFFER);
-        let before = buf.oldest_id.or(self.adding);
-        let Ok(page) = store.page(&net, name, before, self.config.ui.scrollback_page) else {
-            return;
-        };
-        if (page.len() as u32) < self.config.ui.scrollback_page {
-            buf.history_exhausted = true;
-        }
-        if let Some(first) = page.first() {
-            buf.oldest_id = Some(first.id);
-        }
-        let ids: Vec<&str> = page.iter().filter_map(|s| s.msgid.as_deref()).collect();
-        if let Ok(rs) = store.reactions(&net, name, &ids) {
-            for (msgid, emoji, nick) in rs {
-                buf.add_reaction(msgid, emoji, nick);
-            }
-        }
-        for s in page.into_iter().rev() {
-            buf.rev += 1;
-            buf.lines.push_front(Line {
-                network: buf.network,
-                buffer: buf.name.clone(),
-                kind: s.kind,
-                sender: s.sender,
-                sender_host: None,
-                text: s.text,
-                time: s.time,
-                msgid: s.msgid,
-                own: s.own,
-                highlight: s.highlight,
-                history: true,
-                reply_to: s.reply_to,
-            });
-        }
-    }
-
-    /// Page older lines into the active buffer when scrolled to the top.
-    pub fn load_older(&mut self) {
-        self.load_older_in(self.active);
-    }
-
-    pub fn load_older_in(&mut self, idx: usize) {
-        if idx >= self.buffers.len() {
-            return;
-        }
-        let mut buf = self.buffers.remove(idx);
-        if !buf.history_exhausted {
-            self.load_history(&mut buf);
-        } else if let Some(name) = buf.name.clone() {
-            let before = buf.lines.front().and_then(|l| l.msgid.clone());
-            self.engine.send(
-                buf.network,
-                Command::History {
-                    target: name,
-                    before,
-                    limit: 100,
-                },
-            );
-        }
-        self.buffers.insert(idx, buf);
-    }
-
     pub fn switch(&mut self, idx: usize) {
         if idx < self.buffers.len() {
             self.mark_read();
@@ -715,18 +653,17 @@ impl App {
     }
 
     fn mark_place(&mut self, idx: usize) {
-        if let Some(b) = self.buffers.get_mut(idx) {
-            b.read_marker = b.lines.back().map(|l| l.time);
-        }
-        let Some(b) = self.buffers.get(idx) else {
+        let Some(b) = self.buffers.get_mut(idx) else {
             return;
         };
-        let (Some(store), Some(last)) = (&self.store, b.lines.back()) else {
+        b.read_marker = b.newest_time();
+        let b = &self.buffers[idx];
+        let (Some(store), Some(time)) = (&self.store, b.read_marker) else {
             return;
         };
         let net = self.net_name(b.network);
         let name = b.name.as_deref().unwrap_or(murk_store::SERVER_BUFFER);
-        let _ = store.set_read_marker(&net, name, last.time);
+        let _ = store.set_read_marker(&net, name, time);
     }
 
     pub fn handle_event(&mut self, ev: Event) {
@@ -755,6 +692,7 @@ impl App {
                     for b in self.buffers.iter_mut().filter(|b| b.network == network) {
                         b.was_joined |= b.joined;
                         b.joined = false;
+                        b.forget_asked();
                     }
                 }
                 self.local_line(network, None, LineKind::Server, &text);
@@ -1052,8 +990,17 @@ impl App {
         self.adding = match self.store.as_ref().map(|s| s.insert(&net, &line)) {
             Some(Ok(None)) => return,
             Some(Ok(id)) => id,
-            _ => None,
+            _ => {
+                let shown = self
+                    .find(line.network, line.buffer.as_deref())
+                    .is_some_and(|i| self.buffers[i].shows(&line));
+                if line.history && shown {
+                    return;
+                }
+                None
+            }
         };
+        let logged = self.adding.map(|id| Position::new(line.time, id));
         // Script hooks see live chat only: replayed history must not wake up bots.
         if !line.history
             && self.scripts.is_some()
@@ -1097,6 +1044,16 @@ impl App {
         self.alert_for(&line);
         let idx = self.buffer_index(line.network, line.buffer.as_deref());
         self.adding = None;
+        if line.history {
+            // Not news: it goes where it was said, and nothing announces it.
+            let buf = &mut self.buffers[idx];
+            if let Some(below) = buf.insert(line, logged)
+                && below < buf.scroll
+            {
+                buf.scroll += 1;
+            }
+            return;
+        }
         let on_screen = self.viewed().contains(&idx);
         let counts = matches!(
             line.kind,
@@ -1115,11 +1072,11 @@ impl App {
         if let Some(s) = &line.sender {
             buf.typing.remove(s);
         }
-        if counts && !line.history && !muted {
+        if counts && !muted {
             self.flash = Some(Instant::now());
         }
         let buf = &mut self.buffers[idx];
-        if !on_screen && counts && !line.history && !muted {
+        if !on_screen && counts && !muted {
             buf.unread += 1;
             if line.highlight || is_query || alert_all {
                 buf.highlighted = true;
@@ -1130,13 +1087,8 @@ impl App {
             // Keep the viewport steady while reading back.
             buf.scroll += 1;
         }
-        buf.rev += 1;
-        buf.lines.push_back(line);
-        if buf.lines.len() > BUFFER_CAP {
-            buf.lines.pop_front();
-            buf.history_exhausted = false;
-            buf.oldest_id = None;
-        }
+        buf.push(line, logged);
+        buf.trim();
     }
 
     fn local_line(
@@ -1147,8 +1099,7 @@ impl App {
         text: &str,
     ) {
         let idx = self.buffer_index(network, buffer.as_deref());
-        self.buffers[idx].rev += 1;
-        self.buffers[idx].lines.push_back(Line {
+        let note = Line {
             network,
             buffer,
             kind,
@@ -1161,7 +1112,8 @@ impl App {
             highlight: false,
             history: false,
             reply_to: None,
-        });
+        };
+        self.buffers[idx].push(note, None);
     }
 
     fn info(&mut self, text: &str) {
@@ -2208,9 +2160,7 @@ impl App {
             Action::Search(q) => self.search(&q),
             Action::Clear => {
                 if let Some(b) = self.buffers.get_mut(self.active) {
-                    b.lines.clear();
-                    b.rev += 1;
-                    b.scroll = 0;
+                    b.clear();
                 }
             }
             Action::Help(topic) => {

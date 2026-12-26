@@ -10,6 +10,10 @@ use serde_json::{Value, json};
 #[derive(Default)]
 pub struct Changes {
     pub reset: Option<Vec<Value>>,
+    /// Rows to remove at the top, before anything else.
+    pub dropped: usize,
+    /// Rows to insert and where, from the top down.
+    pub inserted: Vec<(usize, Vec<Value>)>,
     pub appended: Option<Vec<Value>>,
     pub changed: Vec<(i32, Value)>,
 }
@@ -27,7 +31,7 @@ pub fn line(b: &Buffer, i: usize, me: &str) -> Value {
 }
 
 pub fn changes(app: &App, prev: &Shown, dirty: &[String]) -> (Shown, Changes) {
-    let (shown, c) = rows::changes(app, app.active, prev, dirty);
+    let (shown, c) = rows::updates(app, app.active, prev, dirty);
     let mut out = Changes::default();
     let Some(b) = app.buffers.get(app.active) else {
         out.reset = c.reset.then(Vec::new);
@@ -41,6 +45,12 @@ pub fn changes(app: &App, prev: &Shown, dirty: &[String]) -> (Shown, Changes) {
     if c.reset {
         out.reset = Some((0..b.lines.len()).map(|i| line(b, i, me)).collect());
     } else {
+        out.dropped = c.dropped;
+        out.inserted = c
+            .inserted
+            .into_iter()
+            .map(|r| (r.start, r.map(|i| line(b, i, me)).collect()))
+            .collect();
         out.appended = Some(c.appended.map(|i| line(b, i, me)).collect());
         out.changed = c
             .changed

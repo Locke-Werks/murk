@@ -6,6 +6,7 @@ use crate::text::{self, Run};
 use murk_client::{App, Buffer};
 use murk_core::{Line, LineKind};
 use serde::Serialize;
+use std::collections::HashSet;
 use std::ops::Range;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -281,7 +282,9 @@ pub fn row(b: &Buffer, i: usize, me: &str) -> Row {
 pub struct Shown {
     pub buffer: Option<(u32, Option<String>)>,
     rev: u64,
-    len: usize,
+    /// The rows, by the numbers of their lines, and which of them have the divider.
+    rows: Vec<u64>,
+    divided: Vec<u64>,
     /// Cleared to have everything sent again.
     pub last: Option<(SystemTime, String)>,
 }
@@ -297,55 +300,156 @@ pub struct Changes {
     pub changed: Vec<usize>,
 }
 
+/// Like `Changes`, for a view that can also take rows out and put them in between,
+/// and so keeps its place when older lines arrive. In this order: remove `dropped`,
+/// insert `inserted`, add `appended`, replace `changed`. All indexes are of the
+/// lines as they are now.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Updates {
+    /// Replace every row.
+    pub reset: bool,
+    /// How many rows to remove at the top.
+    pub dropped: usize,
+    /// Rows to insert, from the top down.
+    pub inserted: Vec<Range<usize>>,
+    pub appended: Range<usize>,
+    pub changed: Vec<usize>,
+}
+
 /// How to get from `prev` to conversation `idx` as it is now. `dirty` holds msgids
-/// whose reactions changed.
+/// whose reactions changed. Older lines are a reset, which loses the reading place,
+/// and lines gone from the top are not mentioned; `updates` does better.
 pub fn changes(app: &App, idx: usize, prev: &Shown, dirty: &[String]) -> (Shown, Changes) {
-    let mut out = Changes::default();
+    let (shown, u) = updates(app, idx, prev, dirty);
+    if u.reset || !u.inserted.is_empty() {
+        let out = Changes {
+            reset: true,
+            ..Default::default()
+        };
+        return (shown, out);
+    }
+    let out = Changes {
+        reset: false,
+        appended: u.appended,
+        changed: u.changed,
+    };
+    (shown, out)
+}
+
+/// `changes` without a reset for lines that came or went anywhere else than at the end.
+pub fn updates(app: &App, idx: usize, prev: &Shown, dirty: &[String]) -> (Shown, Updates) {
+    let mut out = Updates::default();
     let Some(b) = app.buffers.get(idx) else {
         out.reset = prev.buffer.is_some();
         return (Shown::default(), out);
     };
+    let buffer = Some((b.network, b.name.clone()));
+    if prev.buffer == buffer && prev.last.is_some() && prev.rev == b.rev {
+        return (prev.clone(), out);
+    }
+    let serials = b.serials().map(|s| s.collect::<Vec<u64>>());
+    let known = serials.is_some();
+    let rows = serials.unwrap_or_default();
     let shown = Shown {
-        buffer: Some((b.network, b.name.clone())),
+        buffer,
         rev: b.rev,
-        len: b.lines.len(),
+        divided: (0..rows.len())
+            .filter(|&i| is_first_missed(b, i))
+            .map(|i| rows[i])
+            .collect(),
+        rows,
         last: b.lines.back().map(|l| (l.time, l.text.clone())),
     };
-    if prev.buffer != shown.buffer || prev.last.is_none() {
-        out.reset = true;
+    if !known
+        || prev.buffer != shown.buffer
+        || prev.last.is_none()
+        || !place(&prev.rows, &shown.rows, &mut out)
+    {
+        out = Updates {
+            reset: true,
+            ..Default::default()
+        };
         return (shown, out);
     }
-    if prev.rev == shown.rev {
-        return (shown, out);
+
+    let foldable = |i: usize| b.lines.get(i).is_some_and(murk_client::fold::is_foldable);
+    // The line before may have been the end of a membership run that now continues.
+    let start = out.appended.start;
+    if !out.appended.is_empty() && start > 0 && foldable(start - 1) && foldable(start) {
+        out.changed.push(start - 1);
     }
-    if prev.last != shown.last {
-        // Find the last line the view has and send what follows it.
-        let pos = b.lines.iter().rev().take(2000).position(|l| {
-            prev.last
-                .as_ref()
-                .is_some_and(|(t, s)| *t == l.time && *s == l.text)
-        });
-        match pos {
-            Some(n) if b.lines.len() >= prev.len => {
-                let start = b.lines.len() - n;
-                out.appended = start..b.lines.len();
-                // The line before may have been the end of a membership run that now continues.
-                let foldable =
-                    |i: usize| b.lines.get(i).is_some_and(murk_client::fold::is_foldable);
-                if start > 0 && foldable(start - 1) && foldable(start) {
-                    out.changed.push(start - 1);
-                }
+    let end_of_run = |mut i: usize| {
+        while foldable(i) && foldable(i + 1) {
+            i += 1;
+        }
+        i
+    };
+    for r in &out.inserted {
+        // The neighbours may be grouped, folded or dated differently now.
+        out.changed.extend(r.start.checked_sub(1));
+        out.changed.push(r.end);
+        // A run is summed up in its last line, and may be longer or shorter now.
+        out.changed.push(end_of_run(r.end));
+        // Answers can quote the message they answer once it is here.
+        for i in 0..b.lines.len() {
+            let id = b.lines[i].reply_to.as_deref();
+            if id.is_some()
+                && b.lines
+                    .range(r.clone())
+                    .any(|l| l.msgid.is_some() && l.msgid.as_deref() == id)
+            {
+                out.changed.push(i);
             }
-            _ => out.reset = true,
-        }
-    } else if prev.len != shown.len {
-        out.reset = true;
-    }
-    if !out.reset {
-        for id in dirty {
-            out.changed
-                .extend(b.lines.iter().rposition(|l| l.msgid.as_deref() == Some(id)));
         }
     }
+    if out.dropped > 0 {
+        out.changed.extend([0, end_of_run(0)]);
+    }
+    if out.dropped > 0 || !out.inserted.is_empty() {
+        // The divider may have moved, and says how much there is to read.
+        for id in prev.divided.iter().chain(&shown.divided) {
+            out.changed.extend(shown.rows.iter().position(|r| r == id));
+        }
+    }
+    for id in dirty {
+        out.changed
+            .extend(b.lines.iter().rposition(|l| l.msgid.as_deref() == Some(id)));
+    }
+    let new = |i: &usize| out.appended.contains(i) || out.inserted.iter().any(|r| r.contains(i));
+    let mut changed: Vec<usize> = Vec::new();
+    for i in std::mem::take(&mut out.changed) {
+        if i < shown.rows.len() && !new(&i) && !changed.contains(&i) {
+            changed.push(i);
+        }
+    }
+    out.changed = changed;
     (shown, out)
+}
+
+/// Find where the rows `now` differ from `prev`. False when nothing is left of them,
+/// or when they changed in another way than by lines dropped at the top and new ones.
+fn place(prev: &[u64], now: &[u64], out: &mut Updates) -> bool {
+    // Usually lines were only added at the end.
+    if !now.starts_with(prev) {
+        let have: HashSet<u64> = now.iter().copied().collect();
+        out.dropped = prev.iter().take_while(|s| !have.contains(s)).count();
+    }
+    let mut left = prev[out.dropped..].iter().peekable();
+    if left.peek().is_none() {
+        return false;
+    }
+    let mut end = 0;
+    for (i, s) in now.iter().enumerate() {
+        if left.peek() == Some(&s) {
+            left.next();
+            end = i + 1;
+        } else if left.peek().is_some() {
+            match out.inserted.last_mut() {
+                Some(r) if r.end == i => r.end = i + 1,
+                _ => out.inserted.push(i..i + 1),
+            }
+        }
+    }
+    out.appended = end..now.len();
+    left.next().is_none()
 }

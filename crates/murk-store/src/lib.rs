@@ -89,6 +89,24 @@ pub struct Stored {
     pub reply_to: Option<String>,
 }
 
+/// Where a line stands in its conversation: by time, then in the order logged.
+/// Lines fetched from the server later are logged after newer ones, so neither
+/// part is enough alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Position {
+    pub time_ms: i64,
+    pub id: i64,
+}
+
+impl Position {
+    pub fn new(time: SystemTime, id: i64) -> Position {
+        Position {
+            time_ms: to_ms(time),
+            id,
+        }
+    }
+}
+
 pub struct Store {
     conn: Connection,
 }
@@ -189,10 +207,31 @@ impl Store {
     }
 
     /// Store a line. Returns `None` when a line with the same msgid is already logged,
-    /// which is how bouncer and chathistory replays stay deduplicated.
+    /// which is how bouncer and chathistory replays stay deduplicated. A replayed
+    /// line without a msgid is compared by time, sender and text instead.
     pub fn insert(&self, network: &str, line: &Line) -> Result<Option<i64>> {
         let buffer = line.buffer.as_deref().unwrap_or(SERVER_BUFFER);
         let (kind, extra) = encode_kind(&line.kind);
+        if line.history && line.msgid.is_none() {
+            let known = self
+                .conn
+                .prepare_cached(
+                    "SELECT 1 FROM messages WHERE network = ?1 AND buffer = ?2 AND time_ms = ?3
+                       AND kind = ?4 AND extra IS ?5 AND sender IS ?6 AND text = ?7",
+                )?
+                .exists(params![
+                    network,
+                    buffer.to_lowercase(),
+                    to_ms(line.time),
+                    kind,
+                    extra,
+                    line.sender,
+                    line.text
+                ])?;
+            if known {
+                return Ok(None);
+            }
+        }
         let n = self.conn.execute(
             "INSERT OR IGNORE INTO messages (network, buffer, kind, extra, sender, text, time_ms, msgid, own, highlight, reply_to)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
@@ -213,7 +252,8 @@ impl Store {
         Ok((n == 1).then(|| self.conn.last_insert_rowid()))
     }
 
-    /// Up to `limit` lines older than `before_id` (or the newest), returned oldest first.
+    /// Up to `limit` lines that sort before the line `before_id` (or the newest),
+    /// returned oldest first. An id that is not in the log counts as none.
     pub fn page(
         &self,
         network: &str,
@@ -221,17 +261,46 @@ impl Store {
         before_id: Option<i64>,
         limit: u32,
     ) -> Result<Vec<Stored>> {
+        let before = match before_id {
+            Some(id) => self
+                .conn
+                .prepare_cached("SELECT time_ms FROM messages WHERE id = ?1")?
+                .query_row([id], |r| r.get(0))
+                .optional()?
+                .map(|time_ms| Position { time_ms, id }),
+            None => None,
+        };
+        self.page_before(network, buffer, before, limit)
+    }
+
+    /// Up to `limit` lines that sort before `before` (or the newest), returned
+    /// oldest first. Passing the position of the first line of each page on reaches
+    /// every line exactly once, whatever order they were logged in.
+    pub fn page_before(
+        &self,
+        network: &str,
+        buffer: &str,
+        before: Option<Position>,
+        limit: u32,
+    ) -> Result<Vec<Stored>> {
+        // The index messages_buffer has these columns in this order.
         let sql = format!(
-            "SELECT {COLUMNS} FROM messages WHERE network = ?1 AND buffer = ?2 AND id < ?3
-             ORDER BY time_ms DESC, id DESC LIMIT ?4"
+            "SELECT {COLUMNS} FROM messages
+             WHERE network = ?1 AND buffer = ?2 AND (time_ms, id) < (?3, ?4)
+             ORDER BY time_ms DESC, id DESC LIMIT ?5"
         );
+        let before = before.unwrap_or(Position {
+            time_ms: i64::MAX,
+            id: i64::MAX,
+        });
         let mut stmt = self.conn.prepare_cached(&sql)?;
         let mut v: Vec<Stored> = stmt
             .query_map(
                 params![
                     network,
                     buffer.to_lowercase(),
-                    before_id.unwrap_or(i64::MAX),
+                    before.time_ms,
+                    before.id,
                     limit
                 ],
                 row,
@@ -245,7 +314,7 @@ impl Store {
     pub fn mentions(&self, limit: u32) -> Result<Vec<Stored>> {
         let sql = format!(
             "SELECT {COLUMNS} FROM messages WHERE highlight = 1 AND own = 0
-             ORDER BY time_ms DESC LIMIT ?1"
+             ORDER BY time_ms DESC, id DESC LIMIT ?1"
         );
         let mut stmt = self.conn.prepare_cached(&sql)?;
         stmt.query_map(params![limit], row)?.collect()
@@ -269,7 +338,7 @@ impl Store {
              WHERE messages_fts MATCH ?1
                AND (?2 IS NULL OR m.network = ?2)
                AND (?3 IS NULL OR m.buffer = ?3)
-             ORDER BY m.time_ms DESC LIMIT ?4"
+             ORDER BY m.time_ms DESC, m.id DESC LIMIT ?4"
         );
         let mut stmt = self.conn.prepare_cached(&sql)?;
         stmt.query_map(
@@ -448,6 +517,75 @@ mod tests {
             older.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(),
             ["m4", "m5", "m6"]
         );
+    }
+
+    #[test]
+    fn pages_follow_time_and_not_the_order_logged() {
+        let s = Store::in_memory().unwrap();
+        // Several lines share a time, and the times come in no order.
+        for i in 0..300u64 {
+            let t = (i * 7919) % 40;
+            s.insert("net", &line("#a", &format!("m{i}"), t, None))
+                .unwrap();
+            s.insert("net", &line("#b", "other", t, None)).unwrap();
+        }
+        let mut all: Vec<Stored> = Vec::new();
+        loop {
+            let before = all.first().map(|l| l.id);
+            let page = s.page("net", "#a", before, 7).unwrap();
+            if page.is_empty() {
+                break;
+            }
+            all.splice(0..0, page);
+        }
+        let at: Vec<_> = all.iter().map(|l| Position::new(l.time, l.id)).collect();
+        assert_eq!(at.len(), 300);
+        assert!(at.is_sorted_by(|a, b| a < b));
+        // An id that is not there is no reason to show nothing.
+        assert_eq!(s.page("net", "#a", Some(9999), 7).unwrap().len(), 7);
+    }
+
+    #[test]
+    fn replays_without_a_msgid_are_logged_once() {
+        let s = Store::in_memory().unwrap();
+        let mut l = line("#a", "hi", 1000, None);
+        assert!(s.insert("net", &l).unwrap().is_some());
+        // Saying the same twice is not a replay.
+        assert!(s.insert("net", &l).unwrap().is_some());
+        l.history = true;
+        assert!(s.insert("net", &l).unwrap().is_none());
+        l.sender = None;
+        assert!(s.insert("net", &l).unwrap().is_some());
+        assert!(s.insert("net", &l).unwrap().is_none());
+    }
+
+    /// Prints how long a page takes in a large log:
+    /// `cargo test --release -p murk-store -- --ignored --nocapture large_log`
+    #[test]
+    #[ignore = "a measurement"]
+    fn large_log() {
+        let s = Store::in_memory().unwrap();
+        s.conn.execute_batch("BEGIN").unwrap();
+        // The newer half was logged first.
+        for i in (250_000..500_000u64).chain(0..250_000) {
+            s.insert(
+                "net",
+                &line("#a", "a line of ordinary length", i * 1000, None),
+            )
+            .unwrap();
+        }
+        s.conn.execute_batch("COMMIT").unwrap();
+        let time = |what: &str, before: Option<i64>| {
+            let _ = s.page("net", "#a", before, 200).unwrap();
+            let start = std::time::Instant::now();
+            for _ in 0..5 {
+                let _ = s.page("net", "#a", before, 200).unwrap();
+            }
+            println!("{what}: {:?}", start.elapsed() / 5);
+        };
+        time("newest", None);
+        time("middle", Some(1));
+        time("near the start", Some(250_500));
     }
 
     #[test]
