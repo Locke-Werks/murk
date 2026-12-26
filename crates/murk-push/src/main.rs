@@ -3,7 +3,8 @@
 //!   PUSH_DIR                where registrations are kept (default $STATE_DIRECTORY)
 //!   PUSH_PUBLIC_URL         https://push.example.com, without a path
 //!   PUSH_SENDERS            VAPID public keys of the IRC servers that may push,
-//!                           comma-separated, or `any`
+//!                           comma-separated. `any` takes every server, for a
+//!                           relay behind an app of your own
 //!   PUSH_TOPIC              the app's bundle ID
 //!   PUSH_TEAM_ID            the Apple team
 //!   PUSH_KEY_FILE           Apple's .p8 key for production, with PUSH_KEY_ID

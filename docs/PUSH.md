@@ -6,7 +6,15 @@
 IRC server --web push--> murk-push --APNs--> iPhone: the app's extension opens it
 ```
 
-The IRC server needs always-on accounts and `draft/webpush` or `soju.im/webpush`: Ergo since 2.15, or soju. The settings of the relay are listed at the top of `crates/murk-push/src/main.rs`.
+The relay takes pushes only from the servers it is set up for, see below. Such a server needs always-on accounts and `draft/webpush` or `soju.im/webpush`: Ergo since 2.15, or soju. The settings of the relay are listed at the top of `crates/murk-push/src/main.rs`.
+
+## Which servers get push
+
+The relay behind the published iPhone app serves one IRC server, the one Locke Werks runs. `PUSH_SENDERS` holds that server's key and nothing else. This is on purpose.
+
+On every other server Murk works as usual, but there is no push. Where the server keeps history, a background refresh may still tell of a message, late or not at all. When the app is opened it fetches what the server has kept; a server without history has nothing to fetch. The app says so on that network's page and does not offer push there.
+
+Running a relay of your own does not change that for the published app: Apple takes a push only with a key of the app's developer. If you build Murk under your own Apple team and bundle ID, you can run a relay with your own key. `PUSH_SENDERS=any` is there for such setups. Ours does not use it.
 
 ## The relay's interface
 
@@ -32,7 +40,7 @@ Bodies are JSON. An error has the form `{"error": "words for a log"}`. Every req
 | Status | Meaning | What the app does |
 |---|---|---|
 | 400 | The token, key or environment is not usable here | Nothing to retry. Log it |
-| 403 | The relay does not serve that IRC server | Say that this server is not covered |
+| 403 | The relay does not serve that IRC server | Not a fault. Remember it for this network and its `VAPID` value, offer no push there, and say that there is no push on this network |
 | 429, 5xx | Busy, full or broken | Try again at the next launch |
 
 ### Renew: `PUT /v1/registrations`
