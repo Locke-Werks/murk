@@ -659,3 +659,28 @@ async fn a_password_for_a_service_is_not_in_the_log() {
         assert!(!bytes.windows(7).any(|w| w == b"hunter2"));
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn what_was_not_begun_before_a_drop_goes_out_by_itself() {
+    let mut r = Rig::new();
+    quiet(&mut r);
+    let (_, a, s) = in_channel(&mut r).await;
+    // The connection is gone before the engine gets to any of them.
+    for text in ["one", "two", "three"] {
+        r.app.submit_to(a, text);
+    }
+    cut(&mut r, s).await;
+    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    r.drain();
+    let waiting: Vec<_> = r.app.outbox.iter().collect();
+    assert_eq!(waiting.len(), 3);
+    assert!(waiting.iter().all(|q| !q.expired && !q.in_doubt));
+
+    r.app.reconnect_now(None);
+    let mut s = r.accept_with(CAPS).await;
+    s.say(":murk!u@h JOIN #a").await;
+    for text in ["one", "two", "three"] {
+        let line = r.until(&mut s, "@").await;
+        assert!(line.ends_with(&format!("PRIVMSG #a {text}")), "{line}");
+    }
+}
