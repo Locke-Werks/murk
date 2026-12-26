@@ -10,6 +10,7 @@ mod lifecycle;
 mod options;
 mod outbox;
 mod reading;
+mod scripting;
 use backlog::hides;
 pub use backlog::is_wrong_clock;
 pub use catchup::{CatchUp, Progress};
@@ -40,10 +41,13 @@ const EXAMPLE_SCRIPT: &str = r#"-- Murk scripts are Lua 5.4. Every *.lua file in
 -- murk.print(text)          shows text locally, sends nothing
 -- murk.react(msgid, emoji)  murk.run("/join #x")
 -- murk.timer(seconds, fn[, repeat]) returns an id; murk.cancel(id)
+-- murk.run("/dcc send nick file.txt") offers a file from the folder "files" next to
+-- this one, and only from there.
 --
 -- A message hook gets m.network, m.buffer, m.nick, m.text, m.kind, m.own,
 -- m.highlight and m.msgid. Return false to hide the line.
 -- An input hook gets the text you typed: return new text, or false to cancel.
+-- Neither gets what you send to services such as NickServ to sign in.
 
 murk.command("slap", function(who)
   murk.me("slaps " .. who .. " around a bit with a large trout")
@@ -352,6 +356,8 @@ pub struct App {
     next_queued: u64,
     /// A script is running a line as if typed.
     running_script: bool,
+    /// What scripts asked for is being carried out.
+    acting: bool,
     /// Store id of the line being added. A conversation opened meanwhile loads only
     /// what was logged before it, or the line would show twice.
     adding: Option<i64>,
@@ -453,6 +459,7 @@ impl App {
             outbox: Vec::new(),
             next_queued: 0,
             running_script: false,
+            acting: false,
             adding: None,
             editing: None,
             last_typing_sent: None,
@@ -897,7 +904,10 @@ impl App {
                 let key = (network, channel.to_ascii_lowercase());
                 if let Some(pos) = self.closing.iter().position(|k| *k == key) {
                     self.closing.remove(pos);
-                    self.remove_buffer(i);
+                    // The script may have opened and closed others, or this one.
+                    if let Some(i) = self.find(network, Some(&channel)) {
+                        self.remove_buffer(i);
+                    }
                 }
             }
             Event::History { network, page } => self.history_page(network, page),
@@ -1036,7 +1046,8 @@ impl App {
                     return;
                 }
                 let size = offer.size.map(crate::dcc::human_size);
-                match self.transfers.offered(network, &from, offer) {
+                let host = from_host.as_deref();
+                match self.transfers.offered_from(network, &from, host, offer) {
                     Ok(id) => {
                         let t = self.transfers.list.iter().find(|t| t.id == id).unwrap();
                         let text = format!(
@@ -1249,8 +1260,10 @@ impl App {
             return;
         }
         let logged = self.adding.map(|id| Position::new(line.time, id));
-        // Script hooks see live chat only: replayed history must not wake up bots.
+        // Script hooks see live chat only: replayed history must not wake up bots. And
+        // no passwords: a script can send on what it hears.
         if !line.history
+            && !secret
             && self.scripts.is_some()
             && matches!(
                 line.kind,
@@ -1404,7 +1417,7 @@ impl App {
             return;
         };
         if !dir.exists() {
-            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::fs::create_dir_all(dir.join(scripting::FILES));
             let _ = std::fs::write(dir.join("example.lua.txt"), EXAMPLE_SCRIPT);
         }
         let mut host = match murk_script::ScriptHost::new() {
@@ -1737,7 +1750,13 @@ impl App {
                 if nick.is_empty() || path.is_empty() {
                     return self.info("Usage: /dcc send <nick> <path>");
                 }
-                self.dcc_send(&nick, &path);
+                if !self.running_script {
+                    return self.dcc_send(&nick, &path);
+                }
+                match self.script_file(&path) {
+                    Ok(file) => self.dcc_send(&nick, &file.to_string_lossy()),
+                    Err(e) => self.info(&e),
+                }
             }
             "list" => {
                 if self.transfers.list.is_empty() {
@@ -1809,73 +1828,6 @@ impl App {
             other => self.info(&format!(
                 "Unknown /script action '{other}': use list or reload"
             )),
-        }
-    }
-
-    /// Carry out what scripts asked for. Runs a few rounds so scripts reacting to
-    /// their own output settle, without letting a loop run away.
-    fn run_script_actions(&mut self) {
-        for _ in 0..4 {
-            let Some(actions) = self.scripts.as_ref().map(|s| s.take_actions()) else {
-                return;
-            };
-            if actions.is_empty() {
-                return;
-            }
-            for (ctx, a) in actions {
-                let net = ctx.network;
-                use murk_script::Action as A;
-                match a {
-                    A::Say { target, text } => {
-                        self.engine.send(
-                            net,
-                            Command::Say {
-                                target,
-                                text,
-                                action: false,
-                            },
-                        );
-                    }
-                    A::Action { target, text } => {
-                        self.engine.send(
-                            net,
-                            Command::Say {
-                                target,
-                                text,
-                                action: true,
-                            },
-                        );
-                    }
-                    A::Raw(line) => {
-                        self.engine.send(net, Command::Raw(line));
-                    }
-                    A::Print(text) => {
-                        if self.networks.contains_key(&net) {
-                            self.local_line(net, ctx.buffer, LineKind::Server, &text);
-                        } else {
-                            self.info(&text);
-                        }
-                    }
-                    A::React { msgid, emoji } => {
-                        if let Some(target) = ctx.buffer {
-                            self.engine.send(
-                                net,
-                                Command::React {
-                                    target,
-                                    msgid,
-                                    emoji,
-                                    remove: false,
-                                },
-                            );
-                        }
-                    }
-                    A::Run(line) => {
-                        let outer = std::mem::replace(&mut self.running_script, true);
-                        self.run_line(&line);
-                        self.running_script = outer;
-                    }
-                }
-            }
         }
     }
 
@@ -2360,7 +2312,9 @@ impl App {
                 self.run_script_actions();
                 return;
             }
-        } else if let Some(s) = &self.scripts {
+        } else if let Some(s) = &self.scripts
+            && !self.is_private(ctx.network, ctx.buffer.as_deref().unwrap_or(""), text)
+        {
             match s.on_input(&ctx, text) {
                 Ok(Some(t)) => {
                     filtered = t;
