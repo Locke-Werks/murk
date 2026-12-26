@@ -368,6 +368,9 @@ pub struct App {
     /// The hidden words that what is loaded was chosen by.
     hidden: Vec<String>,
     more_refusals: Vec<outbox::MoreRefusals>,
+    /// Whose log was deleted when, also of conversations that are not open. Without a
+    /// name it was everything of the network.
+    deletions: Vec<(NetworkId, Option<String>, SystemTime)>,
     /// Channels the user asked to join, focused when the join lands.
     pending_focus: Vec<(NetworkId, String)>,
     /// Lua scripts from the config directory's `scripts` folder.
@@ -405,6 +408,7 @@ impl App {
         App {
             hidden,
             more_refusals: Vec::new(),
+            deletions: Vec::new(),
             host: Host::default(),
             options: Options::default(),
             sent: Vec::new(),
@@ -1203,12 +1207,7 @@ impl App {
             ..line.clone()
         });
         // From an answer that was on its way when the conversation was deleted.
-        if line.history
-            && self
-                .find(line.network, line.buffer.as_deref())
-                .and_then(|i| self.buffers[i].deleted())
-                .is_some_and(|t| line.time <= t)
-        {
+        if line.history && self.was_deleted(&line) {
             return;
         }
         let to_log = masked.as_ref().unwrap_or(&line);
@@ -2422,6 +2421,8 @@ impl App {
                                 .is_some_and(|x| x.state == ConnState::Disconnected);
                             if off && !matches!(cmd, Command::Disconnect { .. }) {
                                 self.info("Not connected, so this was not sent. Type it again once connected.");
+                                self.engine.retry(n);
+                                return;
                             }
                             self.engine.send(n, cmd);
                         }

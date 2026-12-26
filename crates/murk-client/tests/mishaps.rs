@@ -267,3 +267,98 @@ async fn typing_does_not_disturb_a_slow_welcome() {
     let l = r.until(&mut s, "P").await;
     assert_eq!(l, "PRIVMSG bob hello");
 }
+
+const NO: &str = ":srv 404 murk #a :Cannot send to channel";
+
+#[tokio::test(start_paused = true)]
+async fn refusals_while_a_message_is_being_written() {
+    let mut r = Rig::new();
+    r.app.options.quiet_outbox = true;
+    let (_, a, mut s) = joined(&mut r).await;
+    r.app.submit_to(a, "delivered");
+    r.until(&mut s, "PRIVMSG").await;
+    let long = (0..12)
+        .map(|i| format!("line {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    r.app.send_tracked(a, &long);
+    r.until(&mut s, "PRIVMSG").await;
+    s.say(NO).await;
+    r.until(&mut s, "PRIVMSG").await;
+    s.say(NO).await;
+    r.pump(|a| !a.outbox.is_empty()).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    r.drain();
+    assert!(!r.app.outbox.iter().any(|q| q.text == "delivered"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_message_typed_between_two_refusals() {
+    let mut r = Rig::new();
+    r.app.options.quiet_outbox = true;
+    let (_, a, mut s) = joined(&mut r).await;
+    r.app.submit_to(a, "delivered");
+    r.until(&mut s, "PRIVMSG").await;
+    r.app.submit_to(a, "word ".repeat(150).trim());
+    r.until(&mut s, "PRIVMSG").await;
+    r.until(&mut s, "PRIVMSG").await;
+    r.sync(&mut s).await;
+    s.say(NO).await;
+    r.pump(|a| !a.outbox.is_empty()).await;
+    r.app.submit_to(a, "new");
+    r.until(&mut s, "PRIVMSG").await;
+    s.say(NO).await;
+    s.say(NO).await;
+    r.sync(&mut s).await;
+    assert!(r.app.outbox.iter().any(|q| q.text == "new"));
+    assert!(!r.app.outbox.iter().any(|q| q.text == "delivered"));
+}
+
+#[tokio::test]
+async fn nothing_deleted_comes_back_to_a_closed_conversation() {
+    let mut r = Rig::new();
+    let (id, mut s) = r.connect().await;
+    s.say(":srv CAP murk NEW :batch chathistory message-tags server-time")
+        .await;
+    s.until("CAP REQ").await.unwrap();
+    s.say(":srv CAP murk ACK :batch chathistory message-tags server-time")
+        .await;
+    s.say("@time=2026-03-01T12:19:00.000Z :murk!u@h JOIN #a")
+        .await;
+    s.until("CHATHISTORY").await;
+    let line =
+        |b: &str| format!("@{b}time=2026-03-01T12:10:00.000Z;msgid=m1 :bob!b@h PRIVMSG #a :secret");
+    s.say(&line("")).await;
+    r.pump(|a| {
+        a.find(id, Some("#a"))
+            .is_some_and(|i| a.buffers[i].find_msgid("m1").is_some())
+    })
+    .await;
+    let a = r.app.find(id, Some("#a")).unwrap();
+    r.app.submit_to(a, "/close");
+    r.app.delete_log("Test", "#a").unwrap();
+    s.say(":srv BATCH +h chathistory #a").await;
+    s.say(&line("batch=h;")).await;
+    s.say(":srv BATCH -h").await;
+    r.sync(&mut s).await;
+    let st = r.app.store.as_ref().unwrap();
+    let n = st.page_before("Test", "#a", None, 100).unwrap();
+    assert!(!n.iter().any(|l| l.text == "secret"));
+}
+
+#[tokio::test]
+async fn a_command_that_is_not_sent_is_told_once() {
+    let mut r = Rig::new();
+    let (_, s) = r.connect().await;
+    r.refuse(true);
+    cut(&mut r, s).await;
+    for c in ["/join #b", "/join #c", "/join #d"] {
+        r.app.submit_to(0, c);
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    r.drain();
+    let told = r.texts(0);
+    let count = |start: &str| told.iter().filter(|t| t.starts_with(start)).count();
+    assert_eq!(count("Not connected, so"), 3);
+    assert_eq!(count("The connection ended before"), 0);
+}

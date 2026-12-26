@@ -12,6 +12,9 @@ use std::time::{Duration, SystemTime};
 const REMEMBERED: usize = 200;
 /// A refusal that does not say which message it means is about one sent just now.
 const JUST_NOW: Duration = Duration::from_secs(30);
+/// The refusals for the lines of one message come this close together. After that, one
+/// is about something else.
+const TOGETHER: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Queued {
@@ -81,8 +84,19 @@ pub(super) struct Sent {
 pub(super) struct MoreRefusals {
     network: NetworkId,
     target: String,
-    lines: u32,
-    since: SystemTime,
+    id: u64,
+    /// How many came.
+    had: u32,
+    /// Once all of it is written: how many lines it was, and when that was known.
+    /// Until then no later message can have been refused.
+    lines: Option<(u32, SystemTime)>,
+}
+
+impl MoreRefusals {
+    fn open(&self) -> bool {
+        self.lines
+            .is_none_or(|(n, at)| self.had < n && at.elapsed().is_ok_and(|d| d < TOGETHER))
+    }
 }
 
 impl Sent {
@@ -402,6 +416,10 @@ impl App {
     }
 
     pub(super) fn written(&mut self, network: NetworkId, id: u64, lines: u32) {
+        let refused = |m: &&mut MoreRefusals| m.network == network && m.id == id;
+        if let Some(m) = self.more_refusals.iter_mut().find(refused) {
+            m.lines = Some((lines, SystemTime::now()));
+        }
         let mine = |s: &&mut Sent| s.is_for(network) && s.message.id == id;
         if let Some(s) = self.sent.iter_mut().find(mine) {
             s.written = true;
@@ -584,9 +602,6 @@ impl App {
             self.engine.send(network, cmd);
             return;
         }
-        // A refusal from now on may be about this one.
-        self.more_refusals
-            .retain(|m| m.network != network || !m.target.eq_ignore_ascii_case(&q.target));
         // Until it is written, a program that is killed leaves it in the log as a
         // message that may have arrived.
         if self.options.keep_unsent || q.stored.is_some() {
@@ -644,19 +659,22 @@ impl App {
         refusal: Refusal,
     ) {
         if name.is_none() {
-            self.more_refusals
-                .retain(|m| m.lines > 0 && m.since.elapsed().is_ok_and(|d| d < JUST_NOW));
+            self.more_refusals.retain(MoreRefusals::open);
             let more = self
                 .more_refusals
                 .iter_mut()
                 .find(|m| m.network == network && m.target.eq_ignore_ascii_case(target));
             if let Some(m) = more {
-                m.lines -= 1;
+                m.had += 1;
                 return;
             }
         }
+        // Behind the one being written, nothing has reached the server.
+        let writing = |s: &Sent| s.message.network == network && !s.written;
+        let writing = self.sent.iter().find(|s| writing(s)).map(|s| s.message.id);
         let at = self.sent.iter().rposition(|s| {
             s.tracked
+                && (s.written || name.is_some() || writing == Some(s.message.id))
                 && s.message.network == network
                 && s.delivery == Delivery::Sent
                 && match name {
@@ -671,12 +689,13 @@ impl App {
         if let Some(i) = at {
             let sent = self.sent.remove(i);
             let mut q = sent.message;
-            if name.is_none() && sent.lines > 1 {
+            if name.is_none() && (sent.lines > 1 || !sent.written) {
                 self.more_refusals.push(MoreRefusals {
                     network,
                     target: q.target.clone(),
-                    lines: sent.lines - 1,
-                    since: SystemTime::now(),
+                    id: q.id,
+                    had: 1,
+                    lines: sent.written.then(|| (sent.lines, SystemTime::now())),
                 });
             }
             q.expired = true;
@@ -689,6 +708,7 @@ impl App {
     /// or not. Whoever wrote them decides. The engine still reports the ones it has
     /// not written.
     pub(super) fn unconfirmed(&mut self, network: NetworkId) {
+        self.more_refusals.retain(|m| m.network != network);
         let open = |s: &Sent| {
             let unanswered = s.written && s.confirms && s.delivery == Delivery::Sent;
             unanswered && s.message.network == network

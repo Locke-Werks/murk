@@ -71,6 +71,9 @@ enum Control {
     ReconnectNow {
         asked: bool,
     },
+    /// Somebody wrote a message. It hurries as `ReconnectNow` does, but leaves alone a
+    /// server that has not welcomed us yet: that may take a while.
+    Retry,
     Reconfigure(Box<NetworkConfig>),
 }
 
@@ -292,11 +295,11 @@ impl Engine {
         }
     }
 
-    /// Like `reconnect_now` for one network, but one that was stopped stays stopped.
+    /// Like `reconnect_now` for one network, but one that was stopped stays stopped,
+    /// and one that is signing in is not disturbed.
     pub fn retry(&self, network: NetworkId) {
         if let Some(h) = self.networks.read().unwrap().get(&network) {
-            let _ =
-                h.tx.send(Msg::Control(Control::ReconnectNow { asked: false }));
+            let _ = h.tx.send(Msg::Control(Control::Retry));
         }
     }
 
@@ -648,8 +651,8 @@ impl Runner {
                         return Next::Asked;
                     }
                 }
-                Msg::Control(Control::ReconnectNow { asked }) => {
-                    if asked {
+                Msg::Control(ctl @ (Control::ReconnectNow { .. } | Control::Retry)) => {
+                    if matches!(ctl, Control::ReconnectNow { asked: true }) {
                         session.visit = false;
                         self.backoff = self.pacing.first;
                         return Next::Asked;
@@ -938,14 +941,8 @@ impl Runner {
                             ask_at = Some(Instant::now() + self.pacing.settle);
                             continue;
                         }
-                        // A server may take its time before it welcomes us, and signing in
-                        // has a limit of its own.
-                        Msg::Control(Control::ReconnectNow { asked: false })
-                            if !session.state.registered =>
-                        {
-                            continue;
-                        }
-                        Msg::Control(Control::ReconnectNow { .. }) => {
+                        Msg::Control(Control::Retry) if !session.state.registered => continue,
+                        Msg::Control(Control::ReconnectNow { .. } | Control::Retry) => {
                             ask_at = Some(Instant::now());
                             continue;
                         }
