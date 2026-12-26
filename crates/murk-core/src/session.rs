@@ -96,6 +96,8 @@ pub struct Session {
     nick_attempt: usize,
     /// Until we are let in.
     pub(crate) refused: Option<Refused>,
+    /// One of the nicks we wanted belongs to somebody, who may leave.
+    nick_taken: bool,
     /// The server confirmed our SASL login on this connection.
     authenticated: bool,
     /// What the server said against it.
@@ -138,6 +140,7 @@ impl Session {
             offered: HashMap::new(),
             nick_attempt: 0,
             refused: None,
+            nick_taken: false,
             authenticated: false,
             sign_in_error: None,
             without_account: false,
@@ -172,6 +175,7 @@ impl Session {
         self.fallback_nick = false;
         self.nick_attempt = 0;
         self.refused = None;
+        self.nick_taken = false;
         self.authenticated = false;
         self.sign_in_error = None;
 
@@ -274,8 +278,7 @@ impl Session {
             what,
             words: murk_proto::format::strip(words).trim().to_string(),
             hopeless,
-            // Whoever has the nick may leave.
-            passes: m.command == "433",
+            passes: self.nick_taken,
         });
     }
 
@@ -387,8 +390,11 @@ impl Session {
             "433" | "432" if !self.state.registered => {
                 self.nick_attempt += 1;
                 let hopeless = self.nick_attempt > self.config.alt_nicks.len() + MORE_NICKS;
-                self.refuse("nickname", m, hopeless);
+                self.nick_taken |= m.command == "433";
+                // Until then a nick of our own making is tried, and a connection that
+                // is lost meanwhile was lost for another reason.
                 if hopeless {
+                    self.refuse("nickname", m, true);
                     return out;
                 }
                 self.fallback_nick = true;

@@ -126,6 +126,34 @@ async fn a_nick_is_not_varied_for_ever() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_nick_that_was_replaced_does_not_end_the_attempts() {
+    let mut r = Rig::new(quick());
+    let mut s = r.open().await;
+    s.say(":srv 432 * murk :Held by services").await;
+    soon(s.until("NICK")).await.unwrap();
+    s.say("ERROR :Server is full").await;
+    drop(s);
+    let why = r.state(ConnState::Disconnected).await.unwrap();
+    assert!(!why.contains("nickname"), "{why}");
+    let next = tokio::time::timeout(Duration::from_millis(HOUR), r.incoming.recv());
+    assert!(next.await.is_ok());
+}
+
+/// The longer ones are refused for their length, but the first may be free again.
+#[tokio::test(start_paused = true)]
+async fn a_nick_in_use_is_tried_again_whatever_came_after() {
+    let mut r = Rig::new(quick());
+    let mut s = r.open().await;
+    s.say(":srv 433 * murk :In use").await;
+    while soon(s.until("NICK")).await.is_some() {
+        s.say(":srv 432 * murk :Too long").await;
+    }
+    r.state(ConnState::Disconnected).await;
+    let next = tokio::time::timeout(Duration::from_millis(HOUR), r.incoming.recv());
+    assert!(next.await.is_ok());
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_refusal_after_the_welcome_ends_nothing() {
     let mut r = Rig::new(quick());
     let mut s = r.accept().await;

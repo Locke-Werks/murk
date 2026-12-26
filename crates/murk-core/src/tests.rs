@@ -493,9 +493,9 @@ fn a_marked_who_fills_in_the_member_list() {
     assert_eq!(lines(&out).len(), 1);
 }
 
-fn texts(out: &crate::session::Output) -> Vec<&str> {
-    let text = |e| match e {
-        &Event::Line(ref l) if l.kind == LineKind::Server => Some(l.text.as_str()),
+fn texts(out: &crate::session::Output) -> Vec<String> {
+    let text = |e: &Event| match e {
+        Event::Line(l) if l.kind == LineKind::Server => Some(l.text.clone()),
         _ => None,
     };
     out.events.iter().filter_map(text).collect()
