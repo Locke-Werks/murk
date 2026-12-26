@@ -8,5 +8,6 @@ pub mod format;
 pub mod isupport;
 pub mod markdown;
 pub mod message;
+pub mod runs;
 
 pub use message::{Message, ParseError, Prefix, Tag};

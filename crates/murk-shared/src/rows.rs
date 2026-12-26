@@ -146,9 +146,10 @@ pub(crate) fn describe(kind: &LineKind, sender: Option<&str>, text: &str) -> Str
     }
 }
 
-/// The start of a message, without formatting, to show where it is answered.
+/// The start of a message, without formatting and spoilers, to show where it is
+/// answered.
 pub fn snippet(text: &str) -> String {
-    text::truncate(&murk_proto::format::strip(text), 140)
+    text::truncate(&text::conceal(text), 140)
 }
 
 /// The index of the line with this msgid, if it is loaded.

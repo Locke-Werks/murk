@@ -1,8 +1,10 @@
 //! Nick colours, initials, links and formatted message text.
 
 use crate::themes::{Color, Theme, contrast};
-use murk_proto::format::{self, Style};
+use murk_proto::runs::{TRAILING, next_link};
 use std::ops::Range;
+
+pub use murk_proto::runs::{Piece, Run, conceal, plain, runs, spoilers};
 
 /// The colour of our own nick.
 pub const OWN: &str = "#89b4fa";
@@ -92,114 +94,6 @@ pub fn initial(nick: &str) -> String {
         .unwrap_or_else(|| "?".into())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Piece {
-    Text(String),
-    /// A web address, to be opened when activated.
-    Link(String),
-    /// Inline code, without its backticks.
-    Code(String),
-}
-
-/// A stretch of message text in one style.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Run {
-    pub style: Style,
-    /// To be hidden until the reader asks for it. Only `spoilers` sets it.
-    pub spoiler: bool,
-    pub pieces: Vec<Piece>,
-}
-
-/// Unformatted text, in which nothing is a link or code.
-pub fn plain(text: impl Into<String>) -> Vec<Run> {
-    vec![Run {
-        style: Style::default(),
-        spoiler: false,
-        pieces: vec![Piece::Text(text.into())],
-    }]
-}
-
-/// Message text with mIRC formatting and the markdown Murk understands.
-pub fn runs(text: &str) -> Vec<Run> {
-    format::parse(&murk_proto::markdown::to_irc(text))
-        .into_iter()
-        .map(|s| Run {
-            style: s.style,
-            spoiler: false,
-            pieces: pieces(&s.text.replace('\t', "    ")),
-        })
-        .collect()
-}
-
-const SPOILER: &str = "||";
-
-/// Mark what stands between `||` and `||` as spoilers and take these signs away, for
-/// front ends that can hide it. Signs without a partner stay, and so do those in code.
-pub fn spoilers(runs: Vec<Run>) -> Vec<Run> {
-    // What a sign splits. A web address ends at one that closes a spoiler, as in
-    // `||https://example.org||`, although it could be a part of the address.
-    let mut parts: Vec<(usize, Option<Piece>)> = Vec::new();
-    let mut open = false;
-    for (i, r) in runs.iter().enumerate() {
-        for p in &r.pieces {
-            let (text, link) = match p {
-                Piece::Text(t) => (t.as_str(), false),
-                Piece::Link(t) if open && t.contains(SPOILER) => (t.as_str(), true),
-                _ => {
-                    parts.push((i, Some(p.clone())));
-                    continue;
-                }
-            };
-            for (n, t) in text.split(SPOILER).enumerate() {
-                if n > 0 {
-                    parts.push((i, None));
-                    open = !open;
-                }
-                let t = t.to_string();
-                match link && n == 0 {
-                    _ if t.is_empty() => {}
-                    true => parts.push((i, Some(Piece::Link(t)))),
-                    false => parts.push((i, Some(Piece::Text(t)))),
-                }
-            }
-        }
-    }
-    let mut out: Vec<(usize, Run)> = Vec::new();
-    let mut push = |i: usize, spoiler: bool, piece: Piece| match out.last_mut() {
-        Some((n, r)) if *n == i && r.spoiler == spoiler => match (r.pieces.last_mut(), piece) {
-            (Some(Piece::Text(a)), Piece::Text(b)) => a.push_str(&b),
-            (_, p) => r.pieces.push(p),
-        },
-        _ => out.push((
-            i,
-            Run {
-                style: runs[i].style,
-                spoiler,
-                pieces: vec![piece],
-            },
-        )),
-    };
-    let mut at = 0;
-    while at < parts.len() {
-        let (i, piece) = &parts[at];
-        at += 1;
-        if let Some(p) = piece {
-            push(*i, false, p.clone());
-            continue;
-        }
-        match parts[at..].iter().position(|(_, p)| p.is_none()) {
-            Some(n) if n > 0 => {
-                for (i, p) in &parts[at..at + n] {
-                    push(*i, true, p.clone().unwrap());
-                }
-                at += n + 1;
-            }
-            _ => push(*i, false, Piece::Text(SPOILER.into())),
-        }
-    }
-    out.into_iter().map(|(_, r)| r).collect()
-}
-
 /// Whether `runs` would make more of a message being typed than plain text.
 pub fn has_formatting(text: &str) -> bool {
     let mirc = text.chars().any(|c| {
@@ -208,58 +102,7 @@ pub fn has_formatting(text: &str) -> bool {
             '\x02' | '\x03' | '\x04' | '\x11' | '\x16' | '\x1d' | '\x1e' | '\x1f'
         )
     });
-    mirc || murk_proto::markdown::has_markup(text)
-}
-
-/// `backtick spans` become code. An unpaired backtick stays literal.
-fn pieces(text: &str) -> Vec<Piece> {
-    let mut out = Vec::new();
-    let mut rest = text;
-    while let Some(open) = rest.find('`') {
-        let after = &rest[open + 1..];
-        let Some(close) = after.find('`') else { break };
-        if close == 0 {
-            // `` is not a code span.
-            split_links(&rest[..open + 2], &mut out);
-            rest = &after[1..];
-            continue;
-        }
-        split_links(&rest[..open], &mut out);
-        out.push(Piece::Code(after[..close].to_string()));
-        rest = &after[close + 1..];
-    }
-    split_links(rest, &mut out);
-    out
-}
-
-// Trailing punctuation usually belongs to the sentence, not the URL.
-const TRAILING: [char; 8] = ['.', ',', ')', ';', ':', '!', '?', '\''];
-
-/// Where the next web address starts and ends.
-fn next_link(text: &str, space: fn(char) -> bool) -> Option<(usize, usize)> {
-    let start = ["https://", "http://"]
-        .iter()
-        .filter_map(|p| text.find(p))
-        .min()?;
-    let end = text[start..]
-        .find(|c: char| space(c) || matches!(c, '<' | '>' | '"'))
-        .map_or(text.len(), |n| start + n);
-    Some((start, end))
-}
-
-fn split_links(text: &str, out: &mut Vec<Piece>) {
-    let mut rest = text;
-    while let Some((start, end)) = next_link(rest, char::is_whitespace) {
-        let url = rest[start..end].trim_end_matches(TRAILING);
-        if start > 0 {
-            out.push(Piece::Text(rest[..start].to_string()));
-        }
-        out.push(Piece::Link(url.to_string()));
-        rest = &rest[start + url.len()..];
-    }
-    if !rest.is_empty() {
-        out.push(Piece::Text(rest.to_string()));
-    }
+    mirc || murk_proto::markdown::has_markup(text) || spoilers(runs(text)).iter().any(|r| r.spoiler)
 }
 
 /// The whitespace of the regular expressions some rules were first written with.
@@ -438,7 +281,8 @@ mod tests {
             text("."),
         ];
         assert_eq!(all[2], (false, &rest[..]));
-        assert!(has_formatting("*a*") && !has_formatting("a"));
+        assert!(has_formatting("*a*") && has_formatting("||a||"));
+        assert!(!has_formatting("a") && !has_formatting("a || b"));
     }
 
     #[test]

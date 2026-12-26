@@ -1198,7 +1198,7 @@ impl App {
                     Some(b) if !query => format!("{sender} in {b}"),
                     _ => sender,
                 },
-                text: murk_proto::format::strip(&l.text),
+                text: murk_proto::runs::conceal(&l.text),
                 time: l.time,
                 msgid: l.msgid.clone(),
                 missed,
