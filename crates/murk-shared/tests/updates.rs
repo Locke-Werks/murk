@@ -19,6 +19,15 @@ impl Dice {
     }
 }
 
+fn network() -> Network {
+    Network {
+        name: "Test".into(),
+        state: ConnState::Connected,
+        nick: "murk".into(),
+        detail: None,
+    }
+}
+
 fn row(app: &App, i: usize, n: usize) -> String {
     let mut r = rows::row(&app.buffers[i], n, "murk");
     // How much there is to read is told when the divider is placed, not kept current.
@@ -49,6 +58,32 @@ fn line(d: &mut Dice, n: u64, at: u64, history: bool) -> Line {
     }
 }
 
+/// Which of the lines at these times have the divider, with everything up to BASE read.
+fn dividers(times: &[u64]) -> Vec<usize> {
+    let mut app = App::bare(Engine::new(), None, Default::default());
+    app.networks.insert(1, network());
+    let i = app.buffer_index(1, Some("#a"));
+    for (n, t) in times.iter().enumerate() {
+        let l = Line {
+            kind: LineKind::Privmsg,
+            ..line(&mut Dice(7), n as u64, *t, false)
+        };
+        app.handle_event(Event::Line(l));
+    }
+    app.buffers[i].read_marker = Some(UNIX_EPOCH + Duration::from_secs(BASE));
+    (0..times.len())
+        .filter(|&n| rows::row(&app.buffers[i], n, "murk").unread)
+        .collect()
+}
+
+#[test]
+fn a_wrong_clock_neither_repeats_the_divider_nor_keeps_it() {
+    assert_eq!(dividers(&[BASE, BASE + 10, BASE - 10, BASE + 20]), [1]);
+    let ahead = BASE + 90_000 * 3600;
+    assert_eq!(dividers(&[BASE, ahead, BASE]), [0; 0]);
+    assert_eq!(dividers(&[BASE, ahead, BASE + 10]), [2]);
+}
+
 #[test]
 fn updates_lead_to_the_same_rows_as_a_reset() {
     let (mut inserts, mut resets) = (0, 0);
@@ -61,15 +96,7 @@ fn updates_lead_to_the_same_rows_as_a_reset() {
         }
         let mut app = App::bare(Engine::new(), Some(store), Default::default());
         app.config.ui.scrollback_page = 5;
-        app.networks.insert(
-            1,
-            Network {
-                name: "Test".into(),
-                state: ConnState::Connected,
-                nick: "murk".into(),
-                detail: None,
-            },
-        );
+        app.networks.insert(1, network());
         let i = app.buffer_index(1, Some("#a"));
         app.buffers[i].read_marker = Some(UNIX_EPOCH + Duration::from_secs(BASE + 28 * 60));
 

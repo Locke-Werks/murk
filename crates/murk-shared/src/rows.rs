@@ -145,15 +145,11 @@ fn event_text(l: &Line) -> String {
 /// else after the read marker. Local notes and joins after the marker do not count.
 fn is_first_missed(b: &Buffer, i: usize) -> bool {
     let Some(m) = b.read_marker else { return false };
-    let missed = |x: &Line| x.time > m && !x.own && is_chat(&x.kind);
-    i > 0
-        && missed(&b.lines[i])
-        && !b
-            .lines
-            .range(..i)
-            .rev()
-            .take_while(|x| x.time > m)
-            .any(missed)
+    let missed = |x: &Line| {
+        x.time > m && !x.own && is_chat(&x.kind) && !murk_client::app::is_wrong_clock(x.time)
+    };
+    // All the way up: a slow clock among the missed ones does not start them anew.
+    i > 0 && missed(&b.lines[i]) && !b.lines.range(..i).rev().any(missed)
 }
 
 /// What there is to read from `b.lines[i]` on, in one sentence.

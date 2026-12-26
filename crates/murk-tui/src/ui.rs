@@ -536,13 +536,25 @@ fn draw_chat(
     };
 
     // Build rows bottom-up, only as many as needed to fill the view plus the scroll offset.
-    let need = height + buf.scroll;
+    // While reading back, the line that was at the bottom of the view stays there.
+    let ids: Vec<u64> = buf.serials().map(Iterator::collect).unwrap_or_default();
+    let mut held = buf
+        .place
+        .take()
+        .filter(|(id, ..)| buf.scroll > 0 && ids.contains(id));
+    // For each row, the number of its line and which row of that line it is.
+    let mut owners: Vec<(u64, usize)> = Vec::new();
     let mut rows: Vec<Line<'static>> = Vec::new();
     // For each row, the picture whose top edge sits on it: (url, indent).
     let mut marks: Vec<Option<(String, u16)>> = Vec::new();
     // For each row, the links of the message it belongs to, for clicks.
     let mut row_links: Vec<Vec<String>> = Vec::new();
     for (i, l) in buf.lines.iter().enumerate().rev() {
+        // Before anything is skipped: the line may be hidden or folded by now.
+        if let Some((_, row, was)) = held.take_if(|h| ids.get(i) == Some(&h.0)) {
+            // Scrolling since then counts from where the line is now.
+            buf.scroll = (rows.len() + row + buf.scroll).saturating_sub(was);
+        }
         if !show_jp
             && matches!(
                 l.kind,
@@ -674,7 +686,10 @@ fn draw_chat(
         while row_links.len() < rows.len() {
             row_links.push(line_links.clone());
         }
-        if rows.len() >= need {
+        let id = ids.get(i).copied().unwrap_or_default();
+        let from = owners.len();
+        owners.extend((from..rows.len()).map(|r| (id, r - from)));
+        if held.is_none() && rows.len() >= height + buf.scroll {
             break;
         }
     }
@@ -684,6 +699,7 @@ fn draw_chat(
         want_older = true;
     }
     let scroll = buf.scroll;
+    buf.place = owners.get(scroll).map(|(id, row)| (*id, *row, scroll));
     let visible: Vec<Line> = rows.into_iter().skip(scroll).take(height).rev().collect();
     let shown = visible.len();
     let pad = height.saturating_sub(shown);

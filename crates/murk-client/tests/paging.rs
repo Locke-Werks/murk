@@ -231,6 +231,40 @@ fn clearing_the_view_leaves_the_log_to_page_through() {
     assert_eq!(shown(&app, i), logged(&app));
 }
 
+/// The answer to a question from before the view was cleared.
+#[test]
+fn a_replay_after_clearing_waits_for_its_page() {
+    let store = Store::in_memory().unwrap();
+    for n in 0..5 {
+        store
+            .insert("Test", &line(n, BASE + n, true, false))
+            .unwrap();
+    }
+    let mut app = app(store, 10);
+    let i = app.buffer_index(1, Some("#a"));
+    app.switch(i);
+    app.submit_to(i, "/clear");
+    app.handle_event(Event::Line(line(100, BASE - HOUR, true, true)));
+    page_to_the_start(&mut app, i);
+    assert_eq!(shown(&app, i), ["m100", "m0", "m1", "m2", "m3", "m4"]);
+}
+
+/// The line that fell out at the top was dated years ahead. What was missed while
+/// offline is still shown, below what came before it.
+#[test]
+fn a_dropped_line_with_a_wrong_clock_hides_nothing() {
+    let mut app = app(Store::in_memory().unwrap(), 100);
+    let i = app.buffer_index(1, Some("#a"));
+    app.handle_event(Event::Line(line(0, BASE + 90_000 * HOUR, true, false)));
+    for n in 1..=5000 {
+        app.handle_event(Event::Line(line(n, BASE + n, true, false)));
+    }
+    app.handle_event(Event::Line(line(5001, BASE + 5001, true, true)));
+    assert_eq!(shown(&app, i).last().unwrap(), "m5001");
+    page_to_the_start(&mut app, i);
+    assert_each_once(&app, i, "after a wrong clock");
+}
+
 #[test]
 fn replays_are_shown_once_without_a_log() {
     let mut app = app(Store::in_memory().unwrap(), 10);
@@ -265,20 +299,19 @@ fn the_read_mark_is_the_newest_message() {
     assert_eq!(app.buffers[i].read_marker, Some(at(BASE + 10)));
 }
 
-/// Reading back in the terminal: `scroll` counts from the bottom.
 #[test]
-fn the_reading_place_only_moves_for_lines_below_it() {
+fn the_read_mark_stays_sane_with_nothing_to_go_by() {
     let mut app = app(Store::in_memory().unwrap(), 10);
+    app.active = app.buffer_index(1, None);
     let i = app.buffer_index(1, Some("#a"));
-    app.active = i;
-    for n in 0..20 {
-        app.handle_event(Event::Line(line(n, BASE + n * 1000, true, false)));
-    }
-    app.buffers[i].scroll = 5;
-    app.handle_event(Event::Line(line(50, BASE - 1, true, true)));
-    assert_eq!(app.buffers[i].scroll, 5);
-    app.handle_event(Event::Line(line(51, BASE + 18_500, true, true)));
-    assert_eq!(app.buffers[i].scroll, 6);
-    app.handle_event(Event::Line(line(52, BASE + 21_000, true, false)));
-    assert_eq!(app.buffers[i].scroll, 7);
+    // Only a line from the future: read up to now, not up to then.
+    app.handle_event(Event::Line(line(1, BASE + 90_000 * HOUR, true, false)));
+    app.mark_read_at(i);
+    let mark = app.buffers[i].read_marker;
+    assert!(mark.is_some() && mark <= Some(SystemTime::now()));
+    // Nothing shown is no reason to forget it.
+    app.switch(i);
+    app.submit_to(i, "/clear");
+    app.mark_read_at(i);
+    assert_eq!(app.buffers[i].read_marker, mark);
 }

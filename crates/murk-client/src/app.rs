@@ -4,6 +4,7 @@ use crate::editor::Editor;
 use murk_config::{Config, NoSecrets, Secrets};
 mod backlog;
 mod outbox;
+pub use backlog::is_wrong_clock;
 pub use outbox::Queued;
 
 use murk_core::input::{self, Action, CommandEq};
@@ -77,8 +78,12 @@ pub struct Buffer {
     pub lines: VecDeque<Line>,
     pub unread: u32,
     pub highlighted: bool,
-    /// Rows scrolled up from the bottom.
+    /// Rows scrolled up from the bottom. Only the view knows how many rows a line
+    /// takes, so it adjusts this itself when lines come or go below, from `place`.
     pub scroll: usize,
+    /// What was at the bottom of the view when it was last drawn: the number of the
+    /// line (see `serials`), the row within it, and `scroll` at the time.
+    pub place: Option<(u64, usize, usize)>,
     /// Store id of the oldest loaded line, for paging further back.
     pub oldest_id: Option<i64>,
     pub history_exhausted: bool,
@@ -109,6 +114,7 @@ impl Buffer {
             unread: 0,
             highlighted: false,
             scroll: 0,
+            place: None,
             oldest_id: None,
             history_exhausted: false,
             typing: HashMap::new(),
@@ -656,7 +662,8 @@ impl App {
         let Some(b) = self.buffers.get_mut(idx) else {
             return;
         };
-        b.read_marker = b.newest_time();
+        // Never back: the view may have been cleared.
+        b.read_marker = b.read_marker.max(b.newest_time());
         let b = &self.buffers[idx];
         let (Some(store), Some(time)) = (&self.store, b.read_marker) else {
             return;
@@ -1046,12 +1053,7 @@ impl App {
         self.adding = None;
         if line.history {
             // Not news: it goes where it was said, and nothing announces it.
-            let buf = &mut self.buffers[idx];
-            if let Some(below) = buf.insert(line, logged)
-                && below < buf.scroll
-            {
-                buf.scroll += 1;
-            }
+            self.buffers[idx].insert(line, logged);
             return;
         }
         let on_screen = self.viewed().contains(&idx);
@@ -1082,10 +1084,6 @@ impl App {
                 buf.highlighted = true;
                 self.bell = true;
             }
-        }
-        if on_screen && buf.scroll > 0 {
-            // Keep the viewport steady while reading back.
-            buf.scroll += 1;
         }
         buf.push(line, logged);
         buf.trim();

@@ -16,6 +16,12 @@ const ASK_AGAIN: Duration = Duration::from_secs(60);
 /// A line dated further ahead than this has a wrong clock.
 const CLOCK_SLACK: Duration = Duration::from_secs(24 * 3600);
 
+/// Whether a time is too far ahead to be true. Such a line never moves the read mark,
+/// so it must not count as unread by its time either.
+pub fn is_wrong_clock(t: SystemTime) -> bool {
+    t > SystemTime::now() + CLOCK_SLACK
+}
+
 /// What is known about the line at the same index of `Buffer::lines`.
 #[derive(Debug, Clone, Copy)]
 struct Key {
@@ -70,10 +76,11 @@ impl Buffer {
         self.backlog.keys.push_back(key(logged));
     }
 
-    /// Drop the oldest line when there are too many. It can be paged in again.
+    /// Drop the oldest line when there are too many, unless somebody is reading back
+    /// and may be looking at it. It can be paged in again.
     pub(super) fn trim(&mut self) {
         self.sync_keys();
-        if self.lines.len() <= BUFFER_CAP {
+        if self.lines.len() <= BUFFER_CAP || self.scroll > 0 {
             return;
         }
         self.lines.pop_front();
@@ -88,17 +95,10 @@ impl Buffer {
         }
     }
 
-    /// Show a line the server replayed, where its time puts it. Returns how many
-    /// lines are below it, or `None` when it belongs further up than what is loaded:
-    /// it comes with its page of the log.
-    pub(super) fn insert(&mut self, line: Line, logged: Option<Position>) -> Option<usize> {
+    /// Show a line the server replayed, where its time puts it. One that belongs
+    /// further up than what is loaded is left out: it comes with its page of the log.
+    pub(super) fn insert(&mut self, line: Line, logged: Option<Position>) {
         self.sync_keys();
-        if !self.history_exhausted
-            && let (Some(p), Some(bound)) = (logged, self.backlog.bound)
-            && p < bound
-        {
-            return None;
-        }
         // The place that fits most of the lines, so that one with a wrong clock does
         // not draw everything to it. At the end, that is every line not newer.
         let mut misfits = self.lines.iter().filter(|l| l.time > line.time).count();
@@ -113,10 +113,17 @@ impl Buffer {
                 (at, fewest) = (i, misfits);
             }
         }
+        // Above everything, there may be lines in between that are not loaded.
+        if at == 0
+            && !self.history_exhausted
+            && let Some(p) = logged
+            && self.backlog.bound.is_none_or(|bound| p < bound)
+        {
+            return;
+        }
         self.rev += 1;
         self.lines.insert(at, line);
         self.backlog.keys.insert(at, key(logged));
-        Some(self.lines.len() - 1 - at)
     }
 
     /// Whether a replayed line is shown already, for when there is no log to tell.
@@ -152,14 +159,14 @@ impl Buffer {
     /// from someone else, as only those can be missed. Not simply the last line,
     /// whose clock may be wrong, or our own and ahead of the server's.
     pub(super) fn newest_time(&self) -> Option<SystemTime> {
-        let limit = SystemTime::now() + CLOCK_SLACK;
+        let now = SystemTime::now();
         self.lines
             .iter()
             .filter(|l| !l.own && is_chat(l))
             .map(|l| l.time)
-            .filter(|t| *t <= limit)
+            .filter(|t| !is_wrong_clock(*t))
             .max()
-            .or(self.lines.back().map(|l| l.time))
+            .or(self.lines.back().map(|l| l.time.min(now)))
     }
 
     /// What to ask the server for older messages than: a msgid or a timestamp.
