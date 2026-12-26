@@ -45,6 +45,9 @@ pub(super) struct Backlog {
     bound: Option<Position>,
     /// The last question to the server, by what it was anchored to.
     asked: Option<(Option<String>, Instant)>,
+    /// When the log of the conversation was deleted. What the server still has from
+    /// before is not fetched again.
+    deleted: Option<SystemTime>,
 }
 
 impl Buffer {
@@ -136,11 +139,30 @@ impl Buffer {
     /// Forget what was shown, so that paging starts at the newest line again.
     pub(super) fn clear(&mut self) {
         self.lines.clear();
-        self.backlog = Backlog::default();
+        self.backlog = Backlog {
+            deleted: self.backlog.deleted,
+            ..Backlog::default()
+        };
         self.oldest_id = None;
         self.history_exhausted = false;
         self.scroll = 0;
         self.rev += 1;
+    }
+
+    pub(super) fn log_deleted(&mut self) {
+        self.clear();
+        self.reactions.clear();
+        self.draft.clear();
+        self.reply = None;
+        self.seen();
+        let now = SystemTime::now();
+        self.read_marker = Some(now);
+        self.marker_guessed = false;
+        self.backlog.deleted = Some(now);
+    }
+
+    pub(super) fn deleted(&self) -> Option<SystemTime> {
+        self.backlog.deleted
     }
 
     /// The connection is gone, and with it the answers it owed us.
@@ -259,6 +281,9 @@ impl App {
         let Some(target) = buf.name.clone() else {
             return;
         };
+        if buf.backlog.deleted.is_some() {
+            return;
+        }
         let before = buf.anchor();
         // Scrolling against the top asks again and again.
         if let Some((anchor, when)) = &buf.backlog.asked

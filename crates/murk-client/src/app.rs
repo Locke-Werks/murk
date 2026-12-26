@@ -4,6 +4,7 @@ use crate::editor::Editor;
 use murk_config::{Config, NoSecrets, Secrets};
 mod backlog;
 mod catchup;
+mod deleting;
 mod lifecycle;
 mod options;
 mod outbox;
@@ -2332,7 +2333,7 @@ impl App {
                     self.say(n, nick, t, false, None);
                 }
             }
-            Action::Close => self.close_current(),
+            Action::Close => self.close(self.active),
             Action::Connect(None) => match net {
                 Some(n)
                     if self
@@ -2432,31 +2433,46 @@ impl App {
         self.sync_draft();
     }
 
-    fn close_current(&mut self) {
-        let Some(b) = self.current() else { return };
-        let (net, name, joined, channel) =
-            (b.network, b.name.clone(), b.joined, b.is_channel_like());
-        match name {
-            Some(n) => {
-                self.drop_queued_where(|q| q.network == net && q.target.eq_ignore_ascii_case(&n));
-                self.keep_open(net, Some(&n), false);
-                if joined && channel {
-                    self.engine.send(
-                        net,
-                        Command::Part {
-                            channel: n,
-                            reason: None,
-                        },
-                    );
-                }
-                self.buffers.remove(self.active);
-            }
-            None => {
-                // Closing a server buffer closes the network and all its buffers.
-                self.drop_network(net, None);
-            }
+    /// Leave and close conversation `idx`, whichever is shown. The server's own
+    /// closes the network with everything in it. Messages that wait there are
+    /// dropped; ask before when `outbox` has any.
+    pub fn close(&mut self, idx: usize) {
+        let Some(b) = self.buffers.get(idx) else {
+            return;
+        };
+        let net = b.network;
+        let part = b.joined && b.is_channel_like();
+        let Some(n) = b.name.clone() else {
+            return self.drop_network(net, None);
+        };
+        self.drop_queued_where(|q| q.network == net && q.target.eq_ignore_ascii_case(&n));
+        if part {
+            self.engine.send(
+                net,
+                Command::Part {
+                    channel: n,
+                    reason: None,
+                },
+            );
         }
-        self.active = self.active.min(self.buffers.len().saturating_sub(1));
+        self.remove_buffer(idx);
+    }
+
+    /// Disconnect a network until it is connected by hand. Its conversations stay,
+    /// and so does what waits to be sent.
+    pub fn disconnect(&mut self, network: NetworkId) {
+        let reason = Some(self.config.identity.quit_message.clone());
+        self.engine.send(network, Command::Disconnect { reason });
+    }
+
+    /// `disconnect` for every network, without ending the program. What waits to be
+    /// sent is also put in the log, as when the program ends.
+    pub fn disconnect_all(&mut self) {
+        let all: Vec<NetworkId> = self.networks.keys().copied().collect();
+        for id in all {
+            self.disconnect(id);
+        }
+        self.keep_waiting();
     }
 
     fn search(&mut self, q: &str) {

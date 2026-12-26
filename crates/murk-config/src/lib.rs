@@ -323,6 +323,16 @@ pub struct LogSettings {
     pub network: std::collections::BTreeMap<String, LogLimit>,
 }
 
+impl LogSettings {
+    pub fn limit_for(&self, network: &str) -> LogLimit {
+        let own = |(n, _): &(&String, &LogLimit)| n.eq_ignore_ascii_case(network);
+        self.network
+            .iter()
+            .find(own)
+            .map_or(self.limit, |(_, l)| *l)
+    }
+}
+
 fn is_default<T: Default + PartialEq>(v: &T) -> bool {
     *v == T::default()
 }

@@ -8,7 +8,7 @@ mod upkeep;
 pub use conversations::{Gap, GapReason, Unsent};
 pub use export::Format;
 pub use schema::SCHEMA_VERSION;
-pub use upkeep::{Limit, Size};
+pub use upkeep::{Deleted, Limit, Size};
 
 use murk_core::{Line, LineKind};
 use rusqlite::{Connection, OptionalExtension, params};

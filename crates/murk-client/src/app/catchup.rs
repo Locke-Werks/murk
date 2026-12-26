@@ -366,7 +366,11 @@ impl App {
         if self.options.catch_up.is_none() {
             return;
         }
-        let anchor = self.newest(network, name);
+        let deleted = || {
+            let i = self.find(network, Some(name))?;
+            self.buffers[i].deleted().map(Anchor::at)
+        };
+        let anchor = self.newest(network, name).or_else(deleted);
         if !self.keeps_history(network) {
             self.note_lost(network, name, anchor.map(|a| a.time));
             return;
@@ -636,6 +640,13 @@ impl App {
         {
             let _ = store.set_gap(id, g.from, g.to, GapReason::Refused);
         }
+    }
+
+    /// Stop fetching a conversation, or with `None` all of a network.
+    pub(super) fn forget_jobs(&mut self, network: NetworkId, name: Option<&str>) {
+        self.catching.jobs.retain(|j| {
+            j.network != network || name.is_some_and(|n| !j.name.eq_ignore_ascii_case(n))
+        });
     }
 
     /// The connection is gone, and with it the answers it owed us.

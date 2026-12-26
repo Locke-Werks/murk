@@ -727,6 +727,15 @@ impl App {
         self.drop_queued_where(|q| q.id == id);
     }
 
+    /// Their rows in the log were deleted. What is on its way already still goes out.
+    pub(super) fn forget_unsent(&mut self, gone: impl Fn(&Queued) -> bool) {
+        self.outbox.retain(|q| !gone(q));
+        for s in self.sent.iter_mut().filter(|s| gone(&s.message)) {
+            // The number of a deleted row may be given to another message.
+            s.message.stored = None;
+        }
+    }
+
     pub(super) fn drop_queued_where(&mut self, gone: impl Fn(&Queued) -> bool) {
         let (dropped, kept): (Vec<_>, Vec<_>) =
             std::mem::take(&mut self.outbox).into_iter().partition(gone);

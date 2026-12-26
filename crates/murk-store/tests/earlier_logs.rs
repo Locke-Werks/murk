@@ -434,7 +434,7 @@ fn an_earlier_version_goes_on_using_an_extended_log() {
         new.set_open("net", "#rust", true).unwrap();
         new.set_draft("net", "#rust", "a draft").unwrap();
         // Rebuilds the search index and rewrites the file.
-        assert_eq!(new.delete_buffer("net", "#gone").unwrap(), 1);
+        assert_eq!(new.delete_buffer("net", "#gone").unwrap().messages, 1);
         new.add_gap("net", "#rust", at(1), at(2), GapReason::Refused)
             .unwrap()
     };

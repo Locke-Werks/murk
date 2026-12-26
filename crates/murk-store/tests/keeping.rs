@@ -1,7 +1,7 @@
 //! What is kept besides the lines, and deleting, renaming, limiting and exporting.
 
 use murk_core::{Line, LineKind};
-use murk_store::{Format, GapReason, Limit, SCHEMA_VERSION, Store, Unsent};
+use murk_store::{Deleted, Format, GapReason, Limit, SCHEMA_VERSION, Store, Unsent};
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -41,6 +41,13 @@ impl Drop for Dir {
         if !std::thread::panicking() {
             removed.unwrap();
         }
+    }
+}
+
+fn gone(messages: u64) -> Deleted {
+    Deleted {
+        messages,
+        erased: true,
     }
 }
 
@@ -293,24 +300,55 @@ fn deleted_conversations_are_gone_from_the_files() {
     }
     assert!(dir.holds("xylophone") && dir.holds("glockenspiel"));
 
-    assert_eq!(s.delete_buffer("net", "#SECRET").unwrap(), 3002);
+    assert_eq!(s.delete_buffer("net", "#SECRET").unwrap(), gone(3002));
     assert_eq!(kept(&s, "net", "#secret"), 0);
     assert_eq!(kept(&s, "net", "#kept"), 7);
     assert!(!dir.holds("xylophone"));
     assert!(!dir.holds("secret"));
     assert!(s.search("xylophone", None, None, 9).unwrap().is_empty());
 
-    assert_eq!(s.delete_network("gone").unwrap(), 2);
+    assert_eq!(s.delete_network("gone").unwrap(), gone(2));
     assert_eq!(s.networks().unwrap(), ["net"]);
     assert!(!dir.holds("glockenspiel"));
 
     // An index emptied before keeps no marks of what is deleted next.
-    assert_eq!(s.delete_network("net").unwrap(), 3002);
+    assert_eq!(s.delete_network("net").unwrap(), gone(3002));
     for word in ["bassoon", "piccolo"] {
         fill(&s, "net", "#a", word);
-        assert_eq!(s.delete_network("net").unwrap(), 2);
+        assert_eq!(s.delete_network("net").unwrap(), gone(2));
         assert!(!dir.holds(word));
     }
+    check(&dir.log());
+}
+
+#[test]
+fn a_deletion_that_fails_half_way_deletes_nothing() {
+    let dir = Dir::new();
+    let s = Store::open(dir.log()).unwrap();
+    fill(&s, "net", "#a", "xylophone");
+    // The last table looked at refuses.
+    let other = Connection::open(dir.log()).unwrap();
+    let refuse = "CREATE TRIGGER no BEFORE DELETE ON drafts BEGIN SELECT RAISE(ABORT, 'no'); END";
+    other.execute_batch(refuse).unwrap();
+    assert!(s.delete_buffer("net", "#a").is_err());
+    assert!(s.delete_network("net").is_err());
+    assert_eq!(kept(&s, "net", "#a"), 7);
+    assert_eq!(s.search("xylophone", None, None, 9).unwrap().len(), 2);
+
+    // Somebody still reads the log as it was: deleted, but not out of the file yet.
+    other.execute_batch("DROP TRIGGER no; BEGIN").unwrap();
+    let n: i64 = other
+        .query_row("SELECT count(*) FROM messages", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 2);
+    let done = s.delete_buffer("net", "#a").unwrap();
+    assert_eq!((done.messages, done.erased), (2, false));
+    assert_eq!(kept(&s, "net", "#a"), 0);
+    assert!(s.search("xylophone", None, None, 9).unwrap().is_empty());
+    other.execute_batch("COMMIT").unwrap();
+    s.compact().unwrap();
+    assert!(!dir.holds("xylophone"));
+    drop(other);
     check(&dir.log());
 }
 

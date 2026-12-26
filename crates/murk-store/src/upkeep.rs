@@ -2,7 +2,7 @@
 
 use crate::schema::TABLES;
 use crate::{Position, Result, Store, from_ms, to_ms};
-use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, ffi, params};
+use rusqlite::{OptionalExtension, ToSql, Transaction, TransactionBehavior, ffi, params};
 use std::time::{Duration, SystemTime};
 
 /// Counted for each line on top of its text: names, ids, and its share of the
@@ -27,6 +27,17 @@ pub struct Size {
     pub newest: Option<SystemTime>,
 }
 
+/// What `delete_buffer` and `delete_network` did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Deleted {
+    /// How many lines are gone.
+    pub messages: u64,
+    /// The text is out of the file too. If not, another program is using the log,
+    /// or the disk is full. Nothing shows the text any more, but bytes of it stay
+    /// in the file until `compact` succeeds or the last program closes the log.
+    pub erased: bool,
+}
+
 fn failure(code: i32, message: String) -> rusqlite::Error {
     rusqlite::Error::SqliteFailure(ffi::Error::new(code), Some(message))
 }
@@ -36,43 +47,45 @@ impl Store {
         Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)
     }
 
-    /// Delete everything kept about a conversation, and return how many lines
-    /// that were. Ends with `compact`, so it takes a while in a large log. When
-    /// only that part fails the conversation is gone but its text may still be
-    /// in the file: call `compact` again later.
-    pub fn delete_buffer(&self, network: &str, buffer: &str) -> Result<u64> {
-        let tx = self.write()?;
-        let mut messages = 0;
-        for table in TABLES {
-            let n = tx.execute(
-                &format!("DELETE FROM {table} WHERE network = ?1 AND buffer = ?2"),
-                params![network, buffer.to_lowercase()],
-            )?;
-            if table == "messages" {
-                messages = n as u64;
-            }
-        }
-        tx.commit()?;
-        self.compact()?;
-        Ok(messages)
+    /// Delete everything kept about a conversation, also from the search index: all
+    /// of it, or on an error nothing. Takes a while in a large log.
+    pub fn delete_buffer(&self, network: &str, buffer: &str) -> Result<Deleted> {
+        let buffer = buffer.to_lowercase();
+        self.delete("network = ?1 AND buffer = ?2", &[&network, &buffer])
     }
 
     /// `delete_buffer` for every conversation of a network.
-    pub fn delete_network(&self, network: &str) -> Result<u64> {
+    pub fn delete_network(&self, network: &str) -> Result<Deleted> {
+        self.delete("network = ?1", &[&network])
+    }
+
+    fn delete(&self, which: &str, params: &[&dyn ToSql]) -> Result<Deleted> {
         let tx = self.write()?;
         let mut messages = 0;
         for table in TABLES {
-            let n = tx.execute(
-                &format!("DELETE FROM {table} WHERE network = ?1"),
-                [network],
-            )?;
+            let n = tx.execute(&format!("DELETE FROM {table} WHERE {which}"), params)?;
             if table == "messages" {
                 messages = n as u64;
             }
         }
+        self.rebuild_index()?;
         tx.commit()?;
-        self.compact()?;
-        Ok(messages)
+        Ok(Deleted {
+            messages,
+            erased: self.shrink().is_ok(),
+        })
+    }
+
+    /// Deleting a line only marks its words as deleted in the search index.
+    /// FTS5's own 'secure-delete' would remove them, but it changes the format
+    /// of the index, and 'optimize' does not always reach every mark.
+    fn rebuild_index(&self) -> Result<()> {
+        self.conn
+            .execute(
+                "INSERT INTO messages_fts(messages_fts) VALUES ('rebuild')",
+                [],
+            )
+            .map(|_| ())
     }
 
     /// Move everything kept under one network name to another. Fails when
@@ -102,7 +115,8 @@ impl Store {
     }
 
     /// Delete the oldest lines of a network that are over `limit`, with the
-    /// reactions to them, and return how many. The size compared is the estimate
+    /// reactions to them, and return how many. Gaps before what is left are
+    /// forgotten or shortened. The size compared is the estimate
     /// in `Size::bytes`. The file shrinks, and the text is out of it for good,
     /// only with the next `compact`.
     pub fn prune(&self, network: &str, limit: &Limit) -> Result<u64> {
@@ -150,6 +164,15 @@ impl Store {
             "DELETE FROM messages WHERE network = ?1 AND (time_ms, id) <= (?2, ?3)",
             params![network, last.time_ms, last.id],
         )?;
+        // Or it would be fetched, only to be deleted again.
+        tx.execute(
+            "DELETE FROM gaps WHERE network = ?1 AND to_ms <= ?2",
+            params![network, last.time_ms],
+        )?;
+        tx.execute(
+            "UPDATE gaps SET from_ms = ?2 WHERE network = ?1 AND from_ms < ?2",
+            params![network, last.time_ms],
+        )?;
         tx.commit()?;
         Ok(n as u64)
     }
@@ -159,13 +182,11 @@ impl Store {
     /// Fails when another program keeps using the log meanwhile; nothing is lost
     /// then, and it can be called again.
     pub fn compact(&self) -> Result<()> {
-        // Deleting a line only marks its words as deleted in the search index.
-        // FTS5's own 'secure-delete' would remove them, but it changes the format
-        // of the index, and 'optimize' does not always reach every mark.
-        self.conn.execute(
-            "INSERT INTO messages_fts(messages_fts) VALUES ('rebuild')",
-            [],
-        )?;
+        self.rebuild_index()?;
+        self.shrink()
+    }
+
+    fn shrink(&self) -> Result<()> {
         self.conn.execute_batch("VACUUM")?;
         let busy: bool = self
             .conn
