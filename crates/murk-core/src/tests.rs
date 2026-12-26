@@ -276,6 +276,7 @@ fn history_batch_marks_lines() {
     assert!(!lines(&out)[0].history);
 }
 
+#[cfg(feature = "sockets")]
 #[tokio::test]
 async fn engine_talks_to_a_server() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};

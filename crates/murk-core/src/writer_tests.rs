@@ -1,7 +1,7 @@
 //! In what order and how fast lines are written, on a clock that only moves when
 //! everybody waits.
 
-use crate::conn::{self, BoxStream, Priority, WriteQueue};
+use crate::conn::{self, BoxStream, Item, Priority, WriteQueue};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader, DuplexStream, Lines};
 use tokio::time::Instant;
@@ -17,7 +17,7 @@ impl Wire {
     fn new() -> Wire {
         let (ours, theirs) = tokio::io::duplex(64 * 1024);
         let (reader, writer) = conn::split(Box::new(ours) as BoxStream);
-        let (queue, _) = conn::spawn_writer(writer);
+        let (queue, _, _) = conn::spawn_writer(writer);
         Wire {
             queue: Some(queue),
             lines: BufReader::new(theirs).lines(),
@@ -27,11 +27,13 @@ impl Wire {
     }
 
     fn put(&self, prio: Priority, line: impl Into<String>) {
-        self.queue
-            .as_ref()
-            .unwrap()
-            .send((prio, line.into()))
-            .unwrap();
+        let item = Item {
+            prio,
+            line: line.into(),
+            key: None,
+        };
+        let queue = self.queue.as_ref().unwrap();
+        assert!(queue.send(item).is_ok());
     }
 
     /// The next line and when it was written, in milliseconds.
@@ -169,7 +171,8 @@ async fn leaving_does_not_wait_for_history() {
         w.put(Priority::Background, format!("b{i}"));
     }
     w.put(Priority::Normal, "last words");
-    w.put(Priority::Normal, "QUIT");
+    let by = w.start + Duration::from_secs(8);
+    w.put(Priority::Last(by), "QUIT");
     w.queue = None;
     let mut sent = w.all(8).await;
     let (quit, t) = sent.pop().unwrap();
@@ -177,4 +180,36 @@ async fn leaving_does_not_wait_for_history() {
     assert!(t <= 4100, "{t} ms");
     // Nothing follows.
     assert!(w.next().await.is_none_or(|(l, _)| l.is_empty()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_quit_goes_out_in_time_whatever_waits() {
+    let mut w = Wire::new();
+    w.register();
+    for i in 0..30 {
+        w.put(Priority::Own, format!("JOIN {i}"));
+        w.put(Priority::Normal, format!("typed {i}"));
+    }
+    w.put(Priority::Low, "typing");
+    w.put(
+        Priority::Last(w.start + Duration::from_millis(4500)),
+        "QUIT",
+    );
+    w.queue = None;
+    let mut sent = Vec::new();
+    while let Some((l, t)) = w.next().await {
+        sent.push((l, t));
+    }
+    let lines: Vec<&str> = sent.iter().map(|(l, _)| l.as_str()).collect();
+    // The burst and what the pace allows after it, but nothing nobody typed.
+    let (quit, typed) = lines.split_last().unwrap();
+    let typed: Vec<_> = typed.iter().filter(|l| l.starts_with("typed")).collect();
+    assert_eq!(*quit, "QUIT", "{lines:?}");
+    assert!(!lines.iter().any(|l| l.starts_with("JOIN ")), "{lines:?}");
+    assert!(!lines.contains(&"typing"));
+    for (i, l) in typed.iter().enumerate() {
+        assert_eq!(**l, format!("typed {i}"));
+    }
+    assert!(typed.len() >= 2, "{lines:?}");
+    assert_eq!(sent.last().unwrap().1, 4500);
 }

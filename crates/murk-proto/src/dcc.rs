@@ -65,11 +65,14 @@ fn split_filename(rest: &str) -> Option<(String, &str)> {
     }
 }
 
+/// Some systems allow line breaks in file names; one would end the IRC line and
+/// start another, and `\x01` would end the CTCP.
 fn quote_filename(filename: &str) -> String {
+    let filename = filename.replace(['\r', '\n', '\0', '\x01'], "_");
     if filename.contains(' ') {
         format!("\"{}\"", filename.replace('"', "'"))
     } else {
-        filename.to_string()
+        filename
     }
 }
 
@@ -258,6 +261,8 @@ mod tests {
         let s = encode_send("a b.txt", ip, 4000, 10, None);
         assert_eq!(s, "SEND \"a b.txt\" 3232235777 4000 10");
         assert_eq!(parse(&s).unwrap().filename, "a b.txt");
+        let s = encode_send("a\r\nQUIT\x01.txt", ip, 4000, 10, None);
+        assert_eq!(s, "SEND a__QUIT_.txt 3232235777 4000 10");
     }
 
     #[test]

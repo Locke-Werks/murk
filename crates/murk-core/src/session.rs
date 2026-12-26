@@ -2,11 +2,15 @@
 
 use crate::config::{NetworkConfig, Sasl};
 use crate::event::{Command, ConnState, Event, Line, LineKind, NetworkId};
+use crate::history::{self, HistoryQuery};
 use crate::state::{Channel, Member, NetworkState};
 use base64::Engine as _;
 use murk_proto::{Message, Prefix, ctcp};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::SystemTime;
+
+mod answers;
+use answers::{Asked, Batch};
 
 /// Capabilities we request when the server offers them.
 pub const WANTED_CAPS: &[&str] = &[
@@ -68,8 +72,21 @@ pub struct Session {
     nick_attempt: usize,
     /// The server confirmed our SASL login on this connection.
     authenticated: bool,
-    /// Open batches by reference tag: (type, params).
-    batches: HashMap<String, (String, Vec<String>)>,
+    /// Open batches by reference tag.
+    batches: HashMap<String, Batch>,
+    /// Questions about history the server has not answered yet, oldest first.
+    asked: VecDeque<Asked>,
+    /// Labels on the wire and the caller's labels they stand for.
+    labels: HashMap<String, String>,
+    next_label: u64,
+    /// Channels asked for and not entered yet, folded.
+    joining: HashSet<String>,
+    /// Who was last written to, folded, to tell what a refusal is about.
+    addressed: VecDeque<String>,
+    /// The configured nick was taken, so another one is in use.
+    fallback_nick: bool,
+    /// Set to only look: the channels and commands of the settings are left alone.
+    pub visit: bool,
     pub highlights: Vec<String>,
     /// WHOIS replies being collected, by lowercased nick.
     whois: HashMap<String, crate::event::Whois>,
@@ -92,6 +109,13 @@ impl Session {
             nick_attempt: 0,
             authenticated: false,
             batches: HashMap::new(),
+            asked: VecDeque::new(),
+            labels: HashMap::new(),
+            next_label: 0,
+            joining: HashSet::new(),
+            addressed: VecDeque::new(),
+            fallback_nick: false,
+            visit: false,
             whois: HashMap::new(),
             listing: Vec::new(),
             highlights: Vec::new(),
@@ -108,6 +132,11 @@ impl Session {
         self.cap_phase = CapPhase::Listing;
         self.offered.clear();
         self.batches.clear();
+        self.asked.clear();
+        self.labels.clear();
+        self.joining.clear();
+        self.addressed.clear();
+        self.fallback_nick = false;
         self.nick_attempt = 0;
         self.authenticated = false;
 
@@ -150,7 +179,7 @@ impl Session {
         let history = m
             .tag("batch")
             .and_then(|b| self.batches.get(b))
-            .is_some_and(|(t, _)| t.ends_with("chathistory"));
+            .is_some_and(|b| b.kind.ends_with("chathistory"));
         Line {
             network: self.id,
             buffer,
@@ -193,6 +222,10 @@ impl Session {
         });
         let p = |i: usize| m.param(i).unwrap_or("");
         let src = m.source_nick().unwrap_or("").to_string();
+        self.count_in_batch(m);
+        self.note_account(m, &src);
+        self.settle_label(m, &mut out);
+        self.note_refusal(m, &mut out);
 
         match m.command.as_str() {
             "PING" => out.send.push(Message::new("PONG", m.params.clone())),
@@ -229,12 +262,18 @@ impl Session {
                     state: ConnState::Connected,
                     detail: None,
                 });
-                for line in &self.config.perform {
-                    if let Ok(pm) = Message::parse(line) {
-                        out.send.push(pm);
+                if !self.visit {
+                    for line in &self.config.perform {
+                        if let Ok(pm) = Message::parse(line) {
+                            out.send.push(pm);
+                        }
                     }
                 }
-                if !self.config.autojoin.is_empty() {
+                if !self.visit && !self.config.autojoin.is_empty() {
+                    for c in &self.config.autojoin {
+                        let name = c.split(' ').next().unwrap_or(c);
+                        self.joining.insert(self.state.fold(name));
+                    }
                     out.send
                         .push(msg("JOIN", &[&self.config.autojoin.join(",")]));
                 }
@@ -250,6 +289,7 @@ impl Session {
             }
             "433" | "432" if !self.state.registered => {
                 self.nick_attempt += 1;
+                self.fallback_nick = true;
                 let next = self
                     .config
                     .alt_nicks
@@ -260,6 +300,28 @@ impl Session {
                     });
                 self.state.nick = next.clone();
                 out.send.push(msg("NICK", &[&next]));
+            }
+            // Our own attempt to get the nick back, which nobody typed.
+            "433" | "437" if self.wants_nick() && self.is_configured_nick(p(1)) => {}
+            "INVITE" => out.events.push(Event::Invited {
+                network: self.id,
+                channel: p(1).to_string(),
+                by: src,
+                nick: p(0).to_string(),
+            }),
+            "MARKREAD" => {
+                let at = p(1).strip_prefix("timestamp=");
+                if at.is_some() || p(1) == "*" {
+                    out.events.push(Event::ReadMarker {
+                        network: self.id,
+                        target: p(0).to_string(),
+                        time: at.and_then(crate::time::parse),
+                    });
+                }
+            }
+            "SETNAME" => {
+                let name = Some(p(0).to_string());
+                self.update_member(&src, |mem| mem.realname = name.clone(), &mut out)
             }
             "NICK" => {
                 let new = p(0).to_string();
@@ -280,6 +342,8 @@ impl Session {
                         network: self.id,
                         nick: new.clone(),
                     });
+                } else if self.is_configured_nick(&src) {
+                    out.send.extend(self.regain().send);
                 }
                 for ch in affected {
                     let l = self.line(
@@ -301,6 +365,7 @@ impl Session {
                 let (user, host) = user_host(m);
                 if self.state.is_me(&src) {
                     let key = self.state.fold(&chan);
+                    self.joining.remove(&key);
                     self.state.channels.insert(
                         key,
                         Channel {
@@ -312,10 +377,14 @@ impl Session {
                         network: self.id,
                         channel: chan.clone(),
                     });
-                    if self.state.has_cap("chathistory") || self.state.has_cap("draft/chathistory")
-                    {
+                    if self.config.history_on_join && history::supported(&self.state) {
                         out.send
                             .push(msg("CHATHISTORY", &["LATEST", &chan, "*", "50"]));
+                        self.expect(HistoryQuery::Latest {
+                            target: chan.clone(),
+                            after: None,
+                            limit: 50,
+                        });
                     }
                 }
                 let account = if self.state.has_cap("extended-join") {
@@ -323,6 +392,7 @@ impl Session {
                 } else {
                     m.tag("account").map(str::to_string)
                 };
+                let realname = m.param(2).map(str::to_string);
                 let key = self.state.fold(&src);
                 if let Some(ch) = self.state.channel_mut(&chan) {
                     ch.members.insert(
@@ -332,6 +402,7 @@ impl Session {
                             user,
                             host,
                             account,
+                            realname,
                             ..Default::default()
                         },
                     );
@@ -397,6 +468,9 @@ impl Session {
                         network: self.id,
                         channel: ch,
                     });
+                }
+                if self.is_configured_nick(&src) {
+                    out.send.extend(self.regain().send);
                 }
             }
             "PRIVMSG" | "NOTICE" => self.on_message(m, &src, &mut out),
@@ -522,18 +596,16 @@ impl Session {
             "BATCH" => {
                 let r = p(0);
                 if let Some(id) = r.strip_prefix('+') {
-                    self.batches.insert(
-                        id.to_string(),
-                        (p(1).to_string(), m.params[2.min(m.params.len())..].to_vec()),
-                    );
-                } else if let Some(id) = r.strip_prefix('-') {
-                    self.batches.remove(id);
+                    self.batches.insert(id.to_string(), Batch::open(m));
+                } else if let Some(b) = r.strip_prefix('-').and_then(|id| self.batches.remove(id)) {
+                    self.batch_ended(b, &mut out);
                 }
             }
             "ERROR" => {
                 let l = self.line(None, LineKind::Error, None, p(0), m);
                 out.events.push(Event::Line(l));
             }
+            "FAIL" if self.history_failed(m, &mut out) => {}
             "FAIL" | "WARN" | "NOTE" => {
                 let text = format!(
                     "{} {}: {}",
@@ -950,11 +1022,24 @@ impl Session {
     pub fn command(&mut self, cmd: Command) -> Output {
         let mut out = Output::default();
         match cmd {
+            Command::Chathistory(query) => self.ask_history(query, &mut out),
+            Command::MarkRead { target, time } => {
+                if self.state.has_cap("draft/read-marker") {
+                    let at = format!("timestamp={}", crate::time::format(time));
+                    out.send.push(msg("MARKREAD", &[&target, &at]));
+                }
+            }
+            Command::Typed { command, .. } => return self.command(*command),
+            Command::Labeled { label, command } => {
+                out = self.command(*command);
+                self.put_label(label, &mut out);
+            }
             Command::Say {
                 target,
                 text,
                 action,
             } => {
+                self.note_addressed(&target);
                 for chunk in split_message(&text, self.max_text_len(&target)) {
                     let body = if action {
                         ctcp::encode("ACTION", &chunk)
@@ -985,15 +1070,24 @@ impl Session {
                     }
                 }
             }
-            Command::Join { channel, key } => match key {
-                Some(k) => out.send.push(msg("JOIN", &[&channel, &k])),
-                None => out.send.push(msg("JOIN", &[&channel])),
-            },
+            Command::Join { channel, key } => {
+                for c in channel.split(',') {
+                    self.joining.insert(self.state.fold(c));
+                }
+                match key {
+                    Some(k) => out.send.push(msg("JOIN", &[&channel, &k])),
+                    None => out.send.push(msg("JOIN", &[&channel])),
+                }
+            }
             Command::Part { channel, reason } => match reason {
                 Some(r) => out.send.push(msg("PART", &[&channel, &r])),
                 None => out.send.push(msg("PART", &[&channel])),
             },
-            Command::Nick(n) => out.send.push(msg("NICK", &[&n])),
+            Command::Nick(n) => {
+                // Chosen by hand now, so it is no longer a stand-in.
+                self.fallback_nick = false;
+                out.send.push(msg("NICK", &[&n]));
+            }
             Command::Raw(line) => {
                 if let Ok(m) = Message::parse(&line) {
                     out.send.push(m);
@@ -1018,6 +1112,12 @@ impl Session {
                         vec![verb, &target, &anchor, &limit]
                     };
                     out.send.push(msg("CHATHISTORY", &args));
+                    let limit = limit.parse().unwrap_or(0);
+                    self.expect(HistoryQuery::Latest {
+                        target,
+                        after: None,
+                        limit,
+                    });
                 }
             }
             Command::Typing { target, active } => {

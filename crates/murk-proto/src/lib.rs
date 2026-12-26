@@ -3,6 +3,7 @@
 pub mod casemap;
 pub mod ctcp;
 pub mod dcc;
+pub mod filehost;
 pub mod format;
 pub mod isupport;
 pub mod markdown;

@@ -1,5 +1,6 @@
 //! The API between the engine and frontends.
 
+use crate::history::{HistoryPage, HistoryQuery, Refusal};
 use murk_proto::Message;
 use std::time::SystemTime;
 
@@ -54,6 +55,16 @@ pub struct Line {
     pub reply_to: Option<String>,
 }
 
+impl Line {
+    /// Something said, as opposed to something that happened.
+    pub fn is_chat(&self) -> bool {
+        matches!(
+            self.kind,
+            LineKind::Privmsg | LineKind::Action | LineKind::Notice
+        )
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ListedChannel {
     pub name: String,
@@ -91,6 +102,25 @@ pub enum ConnState {
 
 #[derive(Debug, Clone)]
 pub enum Event {
+    /// All of a message sent with `Command::Typed` has been written.
+    Written {
+        network: NetworkId,
+        id: u64,
+    },
+    /// The connection ended first. Comes before the event that says so, in the order
+    /// the messages were sent.
+    Unwritten {
+        network: NetworkId,
+        /// `None` for a command that was not sent with an id.
+        id: Option<u64>,
+        /// Some of it has been written.
+        started: bool,
+        /// The part that was being written. It may have arrived or not.
+        torn: Option<String>,
+        /// The text that was not written at all, or the name of the command. Empty
+        /// when there is none.
+        rest: String,
+    },
     State {
         network: NetworkId,
         state: ConnState,
@@ -166,6 +196,58 @@ pub enum Event {
         /// `+draft/unreact`: the nick took this reaction back.
         remove: bool,
     },
+    /// An answer to `Command::Chathistory` is complete. Its lines came before.
+    History {
+        network: NetworkId,
+        page: HistoryPage,
+    },
+    /// The server did not answer `query`.
+    HistoryFailed {
+        network: NetworkId,
+        query: HistoryQuery,
+        refusal: Refusal,
+    },
+    /// How far we have read in a conversation, on whatever device that was.
+    /// `None` when the server knows no place yet.
+    ReadMarker {
+        network: NetworkId,
+        target: String,
+        time: Option<SystemTime>,
+    },
+    /// Somebody invited `nick` to a channel. Others are seen being invited only
+    /// with `invite-notify`.
+    Invited {
+        network: NetworkId,
+        channel: String,
+        by: String,
+        nick: String,
+    },
+    /// The server did not let us into a channel.
+    JoinRefused {
+        network: NetworkId,
+        channel: String,
+        refusal: Refusal,
+    },
+    /// The server did not pass on a message. `label` is that of the
+    /// `Command::Labeled` it belongs to, when the server says.
+    SendRefused {
+        network: NetworkId,
+        target: String,
+        label: Option<String>,
+        refusal: Refusal,
+    },
+    /// The server took the message sent with this label.
+    Delivered {
+        network: NetworkId,
+        label: String,
+        msgid: Option<String>,
+    },
+    /// The connection was not made because of the server's certificate. There is no
+    /// further attempt until `Engine::reconfigure` or `Engine::reconnect_now`.
+    Certificate {
+        network: NetworkId,
+        problem: crate::conn::CertificateError,
+    },
     /// Every message as received, for raw view and scripts.
     Raw {
         network: NetworkId,
@@ -192,6 +274,16 @@ impl Event {
             | Event::DccOffer { network, .. }
             | Event::DccControl { network, .. }
             | Event::React { network, .. }
+            | Event::History { network, .. }
+            | Event::HistoryFailed { network, .. }
+            | Event::ReadMarker { network, .. }
+            | Event::Invited { network, .. }
+            | Event::JoinRefused { network, .. }
+            | Event::SendRefused { network, .. }
+            | Event::Delivered { network, .. }
+            | Event::Certificate { network, .. }
+            | Event::Written { network, .. }
+            | Event::Unwritten { network, .. }
             | Event::Raw { network, .. } => *network,
         }
     }
@@ -199,6 +291,12 @@ impl Event {
 
 #[derive(Debug, Clone)]
 pub enum Command {
+    /// A message to be told about, see `Event::Written` and `Event::Unwritten`. Our own
+    /// copy of it comes when it is written, not before.
+    Typed {
+        id: u64,
+        command: Box<Command>,
+    },
     Connect,
     Disconnect {
         reason: Option<String>,
@@ -247,5 +345,20 @@ pub enum Command {
         target: String,
         msgid: String,
         text: String,
+    },
+    /// Ask for messages the server kept. Answered by `Event::History` or
+    /// `Event::HistoryFailed`; without support for it on the server, by the latter.
+    Chathistory(HistoryQuery),
+    /// Tell the server how far we have read.
+    MarkRead {
+        target: String,
+        time: SystemTime,
+    },
+    /// Send something under a name of the caller's, to hear by `Event::Delivered` or
+    /// `Event::SendRefused` what became of it. Servers without `labeled-response`
+    /// and `echo-message` give no answer.
+    Labeled {
+        label: String,
+        command: Box<Command>,
     },
 }

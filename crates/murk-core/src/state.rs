@@ -11,6 +11,8 @@ pub struct Member {
     pub user: Option<String>,
     pub host: Option<String>,
     pub account: Option<String>,
+    /// Known for people who came in or changed it while we were there.
+    pub realname: Option<String>,
     pub away: bool,
     /// Known only after a `WHO` with `WHO_TOKEN`.
     pub bot: bool,

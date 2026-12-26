@@ -36,6 +36,18 @@ pub struct NetworkConfig {
     /// Answer CTCP VERSION, PING, TIME and CLIENTINFO queries.
     pub ctcp_replies: bool,
     pub pacing: Pacing,
+    /// Name of the client certificate the transport is to present, for SASL EXTERNAL.
+    pub client_cert: Option<String>,
+    /// SHA-256 of the only server certificate to accept, see `Endpoint::pin`.
+    pub pin: Option<String>,
+    /// Wait for somebody to decide about a certificate that is not trusted, instead of
+    /// trying again. With `pin` set it is always so.
+    pub hold_untrusted: bool,
+    /// While another nick had to be used, take the configured one when it is free.
+    pub regain_nick: bool,
+    /// Ask for the last messages of each channel on joining it. Off for callers that
+    /// ask with `Command::Chathistory` for just what they miss.
+    pub history_on_join: bool,
 }
 
 /// How reconnecting is timed.
@@ -113,6 +125,11 @@ impl NetworkConfig {
             sasl_required: false,
             ctcp_replies: true,
             pacing: Pacing::default(),
+            client_cert: None,
+            pin: None,
+            hold_untrusted: false,
+            regain_nick: false,
+            history_on_join: true,
         }
     }
 }

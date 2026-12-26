@@ -1,16 +1,19 @@
 //! The async engine: one task per network, a command channel in and an event bus out.
 
 use crate::config::{NetworkConfig, Pacing};
-use crate::conn::{self, Endpoint, Priority, SocketTransport, Transport};
+#[cfg(feature = "sockets")]
+use crate::conn::SocketTransport;
+use crate::conn::{self, CertificateError, Endpoint, Item, Priority, Transport, Wrote};
 use crate::event::{Command, ConnState, Event, NetworkId};
 use crate::session::{Output, Session};
 use crate::state::NetworkState;
 use murk_proto::Message;
 use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasher, Hasher, RandomState};
+use std::io;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, SystemTime};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::time::Instant;
 
@@ -18,10 +21,14 @@ const EVENT_CAPACITY: usize = 4096;
 /// Silence after which we PING the server, and then give up.
 const PING_IDLE: Duration = Duration::from_secs(120);
 const PING_TIMEOUT: Duration = Duration::from_secs(60);
+/// How often to ask for the configured nick while another one is in use.
+const REGAIN: Duration = Duration::from_secs(60);
 /// Longest we wait for queued lines (and the QUIT behind them) to be written.
 pub const QUIT_DRAIN: Duration = Duration::from_secs(8);
 /// The same when suspending, where the system allows only a few seconds in all.
 pub const SUSPEND_DRAIN: Duration = Duration::from_secs(2);
+/// How long before the end of either the QUIT goes out at the latest.
+const LAST_MARGIN: Duration = Duration::from_secs(1);
 
 #[derive(Clone)]
 pub struct Engine {
@@ -36,6 +43,7 @@ struct Handle {
     tx: mpsc::UnboundedSender<Msg>,
     state: Arc<RwLock<NetworkState>>,
     config: NetworkConfig,
+    retry_at: Arc<Mutex<Option<Instant>>>,
 }
 
 enum Msg {
@@ -49,14 +57,21 @@ enum Control {
         /// Dropped once the network is down.
         done: oneshot::Sender<()>,
     },
-    Resume,
+    Resume {
+        /// The caller named this network, which also starts one never connected.
+        named: bool,
+        /// With the channels and commands of the settings, see `Session::visit`.
+        join: bool,
+    },
     NetworkChanged,
     /// `asked` when a person named this network, which also starts a stopped one.
     ReconnectNow {
         asked: bool,
     },
+    Reconfigure(Box<NetworkConfig>),
 }
 
+#[cfg(feature = "sockets")]
 impl Default for Engine {
     fn default() -> Self {
         Self::new()
@@ -65,6 +80,7 @@ impl Default for Engine {
 
 impl Engine {
     /// An engine that opens its own sockets.
+    #[cfg(feature = "sockets")]
     pub fn new() -> Self {
         Self::with_transport(Arc::new(SocketTransport))
     }
@@ -86,16 +102,29 @@ impl Engine {
 
     /// Register a network and start its task. Must be called within a tokio runtime.
     pub fn add_network(&self, config: NetworkConfig) -> NetworkId {
+        self.add(config, None)
+    }
+
+    /// Register a network without connecting it. `Command::Connect`, `reconnect_now`
+    /// and `resume_only` start it when they name it; nothing else does.
+    pub fn add_network_stopped(&self, config: NetworkConfig) -> NetworkId {
+        self.add(config, Some(Until::Started))
+    }
+
+    fn add(&self, config: NetworkConfig, wait: Option<Until>) -> NetworkId {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::unbounded_channel();
         let state = Arc::new(RwLock::new(NetworkState::default()));
+        let retry_at = Arc::new(Mutex::new(None));
         let handle = Handle {
+            retry_at: Arc::clone(&retry_at),
             tx,
             state: state.clone(),
             config: config.clone(),
         };
         self.networks.write().unwrap().insert(id, handle);
         let runner = Runner {
+            retry_at,
             id,
             rx,
             early: Vec::new(),
@@ -106,8 +135,20 @@ impl Engine {
             pacing: config.pacing.clone(),
             sessions: VecDeque::new(),
         };
-        tokio::spawn(runner.run(Session::new(id, config)));
+        tokio::spawn(runner.run(Session::new(id, config), wait));
         id
+    }
+
+    /// Use other settings for a network, which keeps its id. It reconnects at once
+    /// when it was up or trying and they change where or as whom it connects, and
+    /// also when its certificate or login had stopped it. A new nick is asked for
+    /// on the open connection. Channels and commands wait for the next one.
+    pub fn reconfigure(&self, id: NetworkId, config: NetworkConfig) {
+        if let Some(h) = self.networks.write().unwrap().get_mut(&id) {
+            h.config = config.clone();
+            let _ =
+                h.tx.send(Msg::Control(Control::Reconfigure(Box::new(config))));
+        }
     }
 
     pub fn send(&self, network: NetworkId, cmd: Command) -> bool {
@@ -122,6 +163,15 @@ impl Engine {
         for h in self.networks.read().unwrap().values() {
             let _ = h.tx.send(Msg::Control(make()));
         }
+    }
+
+    /// How long until a network without a connection tries again by itself. `None` when
+    /// it is connected or trying, and when it waits for something else than time.
+    /// `reconnect_now` with its id cuts any such wait short.
+    pub fn retry_in(&self, network: NetworkId) -> Option<Duration> {
+        let nets = self.networks.read().unwrap();
+        let at = *nets.get(&network)?.retry_at.lock().unwrap();
+        at.map(|t| t.saturating_duration_since(Instant::now()))
     }
 
     /// Leave every network with a QUIT and stay down until `resume`. The returned
@@ -147,9 +197,25 @@ impl Engine {
         }
     }
 
-    /// Reconnect at once whatever `suspend` took down.
+    /// Reconnect at once whatever `suspend` took down. A network that is up without
+    /// its channels, see `resume_only`, stays up and joins them.
     pub fn resume(&self) {
-        self.control_all(|| Control::Resume);
+        self.control_all(|| Control::Resume {
+            named: false,
+            join: true,
+        });
+    }
+
+    /// Reconnect only these; the others stay suspended until a later `resume`.
+    /// Without `join` the commands and channels of the settings wait for that too,
+    /// so that a short look does not show in every channel. One that was never
+    /// connected is started, one the user disconnected is not.
+    pub fn resume_only(&self, networks: &[NetworkId], join: bool) {
+        let nets = self.networks.read().unwrap();
+        for h in networks.iter().filter_map(|id| nets.get(id)) {
+            let _ =
+                h.tx.send(Msg::Control(Control::Resume { named: true, join }));
+        }
     }
 
     /// The device moved to another network, or got one back. After a moment to
@@ -221,8 +287,12 @@ enum Exit {
     Stop,
     /// The session refused to go on; reconnecting would only repeat it.
     Refused(String),
+    /// The same for the server's certificate.
+    Certificate(CertificateError),
     /// Connection dropped; reconnect if configured.
     Lost(String),
+    /// The settings changed; connect again with the new ones.
+    Reconfigured,
     /// The connection is no longer any good; replace it after this wait.
     Replace(Duration),
     Suspended(oneshot::Sender<()>),
@@ -233,6 +303,10 @@ enum Exit {
 enum Until {
     /// An explicit Connect.
     Asked,
+    /// The same, for a network that has not been connected yet.
+    Started,
+    /// Other settings, or an explicit Connect.
+    Settings,
     Resume,
     Time(Instant),
     /// A wait that only the user can cut short, see `SessionLimit`.
@@ -256,6 +330,8 @@ struct Runner {
     transport: Arc<dyn Transport>,
     pacing: Pacing,
     backoff: Duration,
+    /// When it goes on by itself, while it waits for that.
+    retry_at: Arc<Mutex<Option<Instant>>>,
     /// When recent connections were opened, for the session limit.
     sessions: VecDeque<Instant>,
 }
@@ -264,6 +340,41 @@ struct Runner {
 /// differently, which is plenty for spreading a wait.
 fn roll() -> f64 {
     RandomState::new().build_hasher().finish() as f64 / u64::MAX as f64
+}
+
+/// Whether a connection made with one of these would do for the other. The nick is
+/// left out, as it can change on an open connection.
+fn same_connection(a: &NetworkConfig, b: &NetworkConfig) -> bool {
+    (&a.host, a.port, a.tls, a.tls_insecure) == (&b.host, b.port, b.tls, b.tls_insecure)
+        && (&a.pin, &a.client_cert) == (&b.pin, &b.client_cert)
+        && (&a.password, &a.sasl) == (&b.password, &b.sasl)
+        && (&a.username, &a.realname) == (&b.username, &b.realname)
+}
+
+/// How a connection ended by this error is over. The certificate's problem may be
+/// wrapped by the transport.
+fn ended_by(error: &io::Error) -> Exit {
+    let mut next: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(e) = next {
+        if let Some(problem) = e.downcast_ref::<CertificateError>() {
+            return Exit::Certificate(problem.clone());
+        }
+        // `source` of an io::Error passes over the error it was made from.
+        next = match e.downcast_ref::<io::Error>().and_then(io::Error::get_ref) {
+            Some(inner) => Some(inner),
+            None => e.source(),
+        };
+    }
+    Exit::Lost(error.to_string())
+}
+
+/// Whether what this sends can wait for what the person writes.
+fn can_wait(cmd: &Command) -> bool {
+    match cmd {
+        Command::History { .. } | Command::Chathistory(_) | Command::MarkRead { .. } => true,
+        Command::Labeled { command, .. } => can_wait(command),
+        _ => false,
+    }
 }
 
 impl Runner {
@@ -275,13 +386,27 @@ impl Runner {
         });
     }
 
-    async fn run(mut self, mut session: Session) {
-        let mut next = Next::Go;
+    /// Take over new settings. True when they need a new connection.
+    fn adopt(&mut self, session: &mut Session, config: NetworkConfig) -> bool {
+        let same = same_connection(&session.config, &config);
+        self.pacing = config.pacing.clone();
+        if !same {
+            self.backoff = self.pacing.first;
+        }
+        session.config = config;
+        !same
+    }
+
+    async fn run(mut self, mut session: Session, wait: Option<Until>) {
+        let mut next = match wait {
+            Some(until) => self.idle(until, &mut session).await,
+            None => Next::Go,
+        };
         loop {
             while matches!(next, Next::Go)
                 && let Some(until) = self.over_limit()
             {
-                next = self.idle(Until::Penalty(until)).await;
+                next = self.idle(Until::Penalty(until), &mut session).await;
             }
             if matches!(next, Next::Gone) {
                 return;
@@ -291,22 +416,41 @@ impl Runner {
             let detail = match &exit {
                 Exit::Stop => None,
                 Exit::Lost(e) | Exit::Refused(e) => Some(e.clone()),
+                Exit::Certificate(problem) => Some(problem.to_string()),
+                Exit::Reconfigured => Some("the settings changed".into()),
                 Exit::Replace(_) => Some("the network changed".into()),
                 Exit::Suspended(_) => Some("suspended".into()),
             };
             // First, so that whoever hears about it does not find us registered.
             self.shared.write().unwrap().registered = false;
+            if let Exit::Certificate(problem) = &exit {
+                let _ = self.events.send(Event::Certificate {
+                    network: self.id,
+                    problem: problem.clone(),
+                });
+            }
             self.publish(ConnState::Disconnected, detail);
 
             let mut waited = false;
             let until = match exit {
-                Exit::Stop | Exit::Refused(_) => Until::Asked,
+                Exit::Stop => Until::Asked,
+                Exit::Refused(_) => Until::Settings,
+                Exit::Certificate(_)
+                    if session.config.hold_untrusted || session.config.pin.is_some() =>
+                {
+                    Until::Settings
+                }
+                Exit::Reconfigured => {
+                    next = Next::Asked;
+                    continue;
+                }
                 Exit::Suspended(done) => {
+                    session.visit = false;
                     drop(done);
                     Until::Resume
                 }
-                Exit::Lost(_) if !session.config.reconnect => Until::Asked,
-                Exit::Lost(_) => {
+                Exit::Lost(_) | Exit::Certificate(_) if !session.config.reconnect => Until::Asked,
+                Exit::Lost(_) | Exit::Certificate(_) => {
                     waited = true;
                     let extra = if self.pacing.spread {
                         roll() / 2.0
@@ -320,7 +464,7 @@ impl Runner {
             if waited {
                 self.backoff = (self.backoff * 2).min(self.pacing.max);
             }
-            next = self.idle(until).await;
+            next = self.idle(until, &mut session).await;
         }
     }
 
@@ -339,10 +483,22 @@ impl Runner {
     }
 
     /// Wait without a connection until it is time to make one.
-    async fn idle(&mut self, mut until: Until) -> Next {
+    async fn idle(&mut self, until: Until, session: &mut Session) -> Next {
+        let next = self.wait(until, session).await;
+        *self.retry_at.lock().unwrap() = None;
+        next
+    }
+
+    async fn wait(&mut self, mut until: Until, session: &mut Session) -> Next {
         loop {
+            *self.retry_at.lock().unwrap() = match until {
+                Until::Time(t) | Until::Penalty(t) => Some(t),
+                _ => None,
+            };
             let msg = match until {
-                Until::Asked | Until::Resume => self.rx.recv().await,
+                Until::Asked | Until::Started | Until::Settings | Until::Resume => {
+                    self.rx.recv().await
+                }
                 Until::Time(t) | Until::Penalty(t) => tokio::select! {
                     _ = tokio::time::sleep_until(t) => {
                         if matches!(until, Until::Penalty(_)) {
@@ -355,33 +511,57 @@ impl Runner {
             };
             let Some(msg) = msg else { return Next::Gone };
             match msg {
-                Msg::Command(Command::Connect) => return Next::Asked,
+                Msg::Command(Command::Connect) => {
+                    session.visit = false;
+                    return Next::Asked;
+                }
                 // Stay down until an explicit Connect.
                 Msg::Command(Command::Disconnect { .. }) => until = Until::Asked,
-                Msg::Command(_) => {
+                Msg::Command(cmd) => {
+                    self.give_back(cmd);
                     if matches!(until, Until::Time(_)) {
                         return Next::Go;
                     }
                 }
                 Msg::Control(Control::Suspend { .. }) => {
-                    if !matches!(until, Until::Asked) {
+                    session.visit = false;
+                    if matches!(until, Until::Resume | Until::Time(_) | Until::Penalty(_)) {
                         until = Until::Resume;
                     }
                 }
-                Msg::Control(Control::Resume) => {
-                    if matches!(until, Until::Resume | Until::Time(_)) {
+                Msg::Control(Control::Resume { named, join }) => {
+                    let go = matches!(until, Until::Resume | Until::Time(_))
+                        || named && matches!(until, Until::Started);
+                    if join {
+                        session.visit = false;
+                    } else if go {
+                        session.visit = true;
+                    }
+                    if go {
                         self.backoff = self.pacing.first;
                         return Next::Go;
                     }
                 }
                 Msg::Control(Control::NetworkChanged) => {
-                    if let Until::Time(t) = until {
+                    if let Until::Time(_) = until {
                         self.backoff = self.pacing.first;
-                        until = Until::Time(t.min(Instant::now() + self.pacing.settle));
+                        until = Until::Time(Instant::now() + self.pacing.settle);
+                    }
+                }
+                Msg::Control(Control::Reconfigure(config)) => {
+                    let moved = self.adopt(session, *config);
+                    let go = match until {
+                        Until::Settings => true,
+                        Until::Time(_) | Until::Penalty(_) => moved,
+                        Until::Asked | Until::Started | Until::Resume => false,
+                    };
+                    if go {
+                        return Next::Asked;
                     }
                 }
                 Msg::Control(Control::ReconnectNow { asked }) => {
                     if asked {
+                        session.visit = false;
                         self.backoff = self.pacing.first;
                         return Next::Asked;
                     }
@@ -403,6 +583,8 @@ impl Runner {
             port: cfg.port,
             tls: cfg.tls,
             tls_insecure: cfg.tls_insecure,
+            pin: cfg.pin.clone(),
+            client_cert: cfg.client_cert.clone(),
         });
         let stream = loop {
             tokio::select! {
@@ -410,12 +592,12 @@ impl Runner {
                     Ok(s) => break s,
                     Err(e) => {
                         self.early.clear();
-                        return Exit::Lost(e.to_string());
+                        return ended_by(&e);
                     }
                 },
                 msg = self.rx.recv() => match msg {
                     None | Some(Msg::Command(Command::Disconnect { .. })) => return Exit::Stop,
-                    Some(Msg::Command(cmd)) => self.early.push(cmd),
+                    Some(Msg::Command(cmd)) => self.early.extend(self.give_back(cmd)),
                     Some(Msg::Control(Control::Suspend { done, .. })) => return Exit::Suspended(done),
                     // The attempt went out over a path that is gone.
                     Some(Msg::Control(Control::NetworkChanged)) => {
@@ -424,11 +606,16 @@ impl Runner {
                     Some(Msg::Control(Control::ReconnectNow { asked: true })) => {
                         return Exit::Replace(Duration::ZERO);
                     }
+                    Some(Msg::Control(Control::Reconfigure(config))) => {
+                        if self.adopt(session, *config) {
+                            return Exit::Reconfigured;
+                        }
+                    }
+                    Some(Msg::Control(Control::Resume { join: true, .. })) => session.visit = false,
                     Some(Msg::Control(_)) => {}
                 },
             }
         };
-        self.backoff = self.pacing.first;
         self.sessions.push_back(Instant::now());
         if self.sessions.len() > 16 {
             self.sessions.pop_front();
@@ -436,10 +623,63 @@ impl Runner {
         self.connection(session, stream).await
     }
 
+    /// A message that came while nobody could send it goes back. Other commands are
+    /// returned.
+    fn give_back(&self, cmd: Command) -> Option<Command> {
+        let Command::Typed { id, command } = cmd else {
+            return Some(cmd);
+        };
+        let _ = self.events.send(Event::Unwritten {
+            network: self.id,
+            id: Some(id),
+            started: false,
+            torn: None,
+            rest: text_of(&command),
+        });
+        None
+    }
+
     async fn connection(&mut self, session: &mut Session, stream: conn::BoxStream) -> Exit {
-        let (mut reader, writer) = conn::split(stream);
-        let (queue, writer_task) = conn::spawn_writer(writer);
+        let (reader, writer) = conn::split(stream);
+        let (queue, mut wrote, writer_task) = conn::spawn_writer(writer);
         let mut writer_task = Writer(writer_task);
+        let mut ledger = Ledger {
+            network: self.id,
+            events: self.events.clone(),
+            next: 0,
+            lines: VecDeque::new(),
+        };
+        let exit = self
+            .converse(
+                session,
+                reader,
+                queue,
+                &mut wrote,
+                &mut writer_task,
+                &mut ledger,
+            )
+            .await;
+        // Only when the writer has ended is it certain what it has not written.
+        if !writer_task.0.is_finished() {
+            writer_task.0.abort();
+            let _ = (&mut writer_task.0).await;
+        }
+        while let Ok(w) = wrote.try_recv() {
+            ledger.note(w);
+        }
+        ledger.close();
+        exit
+    }
+
+    async fn converse(
+        &mut self,
+        session: &mut Session,
+        mut reader: conn::LineReader,
+        queue: conn::WriteQueue,
+        wrote: &mut mpsc::UnboundedReceiver<Wrote>,
+        writer_task: &mut Writer,
+        ledger: &mut Ledger,
+    ) -> Exit {
         let id = session.id;
         let (shared, events) = (self.shared.clone(), self.events.clone());
 
@@ -455,11 +695,15 @@ impl Runner {
                     msg: m.clone(),
                     outgoing: true,
                 });
-                let _ = queue.send((prio(&m), m.to_wire()));
+                let _ = queue.send(Item {
+                    prio: prio(&m),
+                    line: m.to_wire(),
+                    key: None,
+                });
             }
         };
 
-        flush(session.start(), session, &Priority::of);
+        flush(session.start(), session, &Priority::own);
 
         let mut early: VecDeque<Command> = std::mem::take(&mut self.early).into();
         let mut pinged = false;
@@ -468,9 +712,11 @@ impl Runner {
         // first when to ask, then when to give up.
         let mut ask_at: Option<Instant> = None;
         let mut answer_by: Option<Instant> = None;
+        let mut regain = Instant::now() + REGAIN;
         loop {
             let silence = if pinged { PING_TIMEOUT } else { PING_IDLE };
-            let due = [Some(heard + silence), ask_at, answer_by]
+            let regain_at = session.config.regain_nick.then_some(regain);
+            let due = [Some(heard + silence), ask_at, answer_by, regain_at]
                 .into_iter()
                 .flatten()
                 .min()
@@ -483,6 +729,7 @@ impl Runner {
                     };
                     return Exit::Lost(detail);
                 }
+                Some(w) = wrote.recv() => ledger.note(w),
                 _ = tokio::time::sleep_until(due) => {
                     if answer_by.is_some_and(|t| t <= due) {
                         return Exit::Replace(Duration::ZERO);
@@ -494,7 +741,12 @@ impl Runner {
                     if ask_at.is_some_and(|t| t <= due) {
                         ask_at = None;
                         answer_by = Some(Instant::now() + self.pacing.probe);
-                        flush(ping("murk"), session, &Priority::of);
+                        flush(ping("murk"), session, &Priority::own);
+                        continue;
+                    }
+                    if heard + silence > due {
+                        regain = Instant::now() + REGAIN;
+                        flush(session.regain(), session, &|_| Priority::Background);
                         continue;
                     }
                     if pinged {
@@ -502,13 +754,13 @@ impl Runner {
                     }
                     pinged = true;
                     heard = Instant::now();
-                    flush(ping("murk"), session, &Priority::of);
+                    flush(ping("murk"), session, &Priority::own);
                 }
                 line = reader.next_line() => {
                     let line = match line {
                         Ok(Some(l)) => l,
                         Ok(None) => return Exit::Lost("connection closed".into()),
-                        Err(e) => return Exit::Lost(e.to_string()),
+                        Err(e) => return ended_by(&e),
                     };
                     pinged = false;
                     heard = Instant::now();
@@ -520,12 +772,39 @@ impl Runner {
                     if let Some(why) = fatal {
                         return Exit::Refused(why);
                     }
+                    // Not before: a server that is full takes the connection and
+                    // then closes it, and must not be asked again at the first pace.
+                    if session.state.registered {
+                        self.backoff = self.pacing.first;
+                    }
                 }
                 msg = next_msg(&mut early, &mut self.rx) => {
                     let Some(msg) = msg else { return Exit::Stop };
-                    let (cmd, mut leaving) = match msg {
-                        Msg::Command(Command::Connect) | Msg::Control(Control::Resume) => continue,
+                    let (cmd, leaving) = match msg {
+                        Msg::Command(Command::Connect) => continue,
+                        Msg::Command(cmd) if !session.state.registered => {
+                            match self.give_back(cmd) {
+                                Some(cmd) => (cmd, None),
+                                None => continue,
+                            }
+                        }
                         Msg::Command(cmd) => (cmd, None),
+                        Msg::Control(Control::Resume { join, .. }) => {
+                            if join && std::mem::take(&mut session.visit) && session.state.registered {
+                                flush(held_back(session), session, &Priority::own);
+                            }
+                            continue;
+                        }
+                        Msg::Control(Control::Reconfigure(config)) => {
+                            let renamed = config.nick != session.config.nick;
+                            if self.adopt(session, *config) {
+                                (Command::Disconnect { reason: None }, Some(Exit::Reconfigured))
+                            } else if renamed && session.config.nick != session.state.nick {
+                                (Command::Nick(session.config.nick.clone()), None)
+                            } else {
+                                continue;
+                            }
+                        }
                         Msg::Control(Control::NetworkChanged) => {
                             ask_at = Some(Instant::now() + self.pacing.settle);
                             continue;
@@ -535,21 +814,57 @@ impl Runner {
                             continue;
                         }
                         Msg::Control(Control::Suspend { reason, done }) => {
-                            (Command::Disconnect { reason }, Some(done))
+                            (Command::Disconnect { reason }, Some(Exit::Suspended(done)))
                         }
                     };
                     let quitting = matches!(cmd, Command::Disconnect { .. });
-                    let history = matches!(cmd, Command::History { .. });
-                    let out = session.command(cmd);
-                    flush(out, session, &|m| {
-                        if history { Priority::Background } else { Priority::of(m) }
-                    });
+                    let drain = match leaving {
+                        Some(Exit::Suspended(_)) => SUSPEND_DRAIN,
+                        _ => QUIT_DRAIN,
+                    };
+                    let last = Priority::Last(Instant::now() + drain - LAST_MARGIN);
+                    let id = match &cmd {
+                        Command::Typed { id, .. } => Some(*id),
+                        _ => None,
+                    };
+                    // Joining again is not something the person typed just now.
+                    let own = matches!(cmd, Command::Join { .. });
+                    let can_wait = can_wait(&cmd);
+                    let mut out = session.command(cmd);
+                    let prio = |m: &Message| match () {
+                        _ if quitting => last,
+                        _ if can_wait => Priority::Background,
+                        _ if own => Priority::own(m),
+                        _ => Priority::of(m),
+                    };
+                    let watched = id.is_some() || prio_is_typed(&out, &prio);
+                    let sending = if watched {
+                        std::mem::take(&mut out.send)
+                    } else {
+                        Vec::new()
+                    };
+                    let copies = match id {
+                        Some(_) => take_copies(&mut out),
+                        None => Vec::new(),
+                    };
+                    flush(out, session, &prio);
+                    for (m, key) in ledger.open(id, sending, copies) {
+                        let _ = events.send(Event::Raw {
+                            network: ledger.network,
+                            msg: m.clone(),
+                            outgoing: true,
+                        });
+                        let _ = queue.send(Item {
+                            prio: prio(&m),
+                            line: m.to_wire(),
+                            key: Some(key),
+                        });
+                    }
                     if quitting {
                         // Close the queue so the writer exits once QUIT is on the wire, then
                         // give the server a moment to close. Both waits are bounded.
                         // Incoming lines are still handled so replies and echoes are not lost.
                         drop(queue);
-                        let drain = if leaving.is_some() { SUSPEND_DRAIN } else { QUIT_DRAIN };
                         let mut deadline = Instant::now() + drain;
                         let mut written = false;
                         loop {
@@ -558,6 +873,7 @@ impl Runner {
                                     written = true;
                                     deadline = deadline.min(Instant::now() + Duration::from_secs(2));
                                 }
+                                Some(w) = wrote.recv() => ledger.note(w),
                                 line = reader.next_line() => {
                                     let Ok(Some(line)) = line else { break };
                                     let Ok(msg) = Message::parse(&line) else { continue };
@@ -569,15 +885,166 @@ impl Runner {
                             }
                         }
                         *shared.write().unwrap() = session.state.clone();
-                        return match leaving.take() {
-                            Some(done) => Exit::Suspended(done),
-                            None => Exit::Stop,
-                        };
+                        return leaving.unwrap_or(Exit::Stop);
                     }
                 }
             }
         }
     }
+}
+
+fn prio_is_typed(out: &Output, prio: &dyn Fn(&Message) -> Priority) -> bool {
+    out.send.iter().any(|m| prio(m) == Priority::Normal)
+}
+
+/// Our own copies of what is being sent, on servers that do not repeat it.
+fn take_copies(out: &mut Output) -> Vec<Event> {
+    let (copies, rest) = std::mem::take(&mut out.events)
+        .into_iter()
+        .partition(|e| matches!(e, Event::Line(l) if l.own));
+    out.events = rest;
+    copies
+}
+
+fn text_of(cmd: &Command) -> String {
+    match cmd {
+        Command::Labeled { command, .. } | Command::Typed { command, .. } => text_of(command),
+        Command::Say { text, .. } | Command::Reply { text, .. } => text.clone(),
+        _ => String::new(),
+    }
+}
+
+/// A line on its way to the server.
+struct Pending {
+    key: u64,
+    /// The message it is a part of. Without one it is a command.
+    id: Option<u64>,
+    first: bool,
+    begun: bool,
+    text: String,
+    copy: Option<Event>,
+}
+
+/// What the person sent and the writer has not written yet, in its order.
+struct Ledger {
+    network: NetworkId,
+    events: broadcast::Sender<Event>,
+    next: u64,
+    lines: VecDeque<Pending>,
+}
+
+impl Ledger {
+    fn open(
+        &mut self,
+        id: Option<u64>,
+        sending: Vec<Message>,
+        copies: Vec<Event>,
+    ) -> Vec<(Message, u64)> {
+        let mut copies = copies.into_iter();
+        let mut keyed = Vec::new();
+        for (i, m) in sending.into_iter().enumerate() {
+            self.next += 1;
+            let text = match id {
+                Some(_) => {
+                    let body = m.params.last().cloned().unwrap_or_default();
+                    match body.strip_prefix("\u{1}ACTION ") {
+                        Some(b) => b.trim_end_matches('\u{1}').to_string(),
+                        None => body,
+                    }
+                }
+                None => m.command.clone(),
+            };
+            self.lines.push_back(Pending {
+                key: self.next,
+                id,
+                first: i == 0,
+                begun: false,
+                text,
+                copy: copies.next(),
+            });
+            keyed.push((m, self.next));
+        }
+        if keyed.is_empty()
+            && let Some(id) = id
+        {
+            let network = self.network;
+            let _ = self.events.send(Event::Written { network, id });
+        }
+        keyed
+    }
+
+    fn note(&mut self, w: Wrote) {
+        let (Wrote::Begun(key) | Wrote::Done(key)) = w;
+        let Some(i) = self.lines.iter().position(|l| l.key == key) else {
+            return;
+        };
+        if matches!(w, Wrote::Begun(_)) {
+            self.lines[i].begun = true;
+            return;
+        }
+        let Some(done) = self.lines.remove(i) else {
+            return;
+        };
+        if let Some(Event::Line(mut l)) = done.copy {
+            // It may have waited for its turn.
+            l.time = SystemTime::now();
+            let _ = self.events.send(Event::Line(l));
+        }
+        if let Some(id) = done.id
+            && !self.lines.iter().any(|l| l.id == done.id)
+        {
+            let network = self.network;
+            let _ = self.events.send(Event::Written { network, id });
+        }
+    }
+
+    /// The connection is over: say what was not written.
+    fn close(&mut self) {
+        while let Some(head) = self.lines.pop_front() {
+            let mut parts = vec![head];
+            while parts[0].id.is_some() && self.lines.front().is_some_and(|l| l.id == parts[0].id) {
+                parts.extend(self.lines.pop_front());
+            }
+            let started = !parts[0].first || parts[0].begun;
+            let mut torn = None;
+            if parts[0].begun {
+                torn = Some(parts.remove(0));
+            }
+            let id = torn.as_ref().or(parts.first()).and_then(|p| p.id);
+            let rest: Vec<String> = parts.into_iter().map(|p| p.text).collect();
+            let _ = self.events.send(Event::Unwritten {
+                network: self.network,
+                id,
+                started,
+                torn: torn.map(|p| p.text),
+                rest: rest.join("\n"),
+            });
+        }
+    }
+}
+
+/// What a visit did not send after registration.
+fn held_back(session: &mut Session) -> Output {
+    let mut cmds: Vec<Command> = session
+        .config
+        .perform
+        .iter()
+        .cloned()
+        .map(Command::Raw)
+        .collect();
+    if !session.config.autojoin.is_empty() {
+        cmds.push(Command::Join {
+            channel: session.config.autojoin.join(","),
+            key: None,
+        });
+    }
+    let mut all = Output::default();
+    for cmd in cmds {
+        let out = session.command(cmd);
+        all.send.extend(out.send);
+        all.events.extend(out.events);
+    }
+    all
 }
 
 /// Ends with its connection. Left alone, the task would hold the socket open and

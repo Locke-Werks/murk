@@ -5,15 +5,24 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 
+[features]
+default = ["sockets"]
+# TCP and TLS of our own. A front end that brings its own transport can do without.
+sockets = ["dep:rustls-native-certs", "dep:rustls-pki-types", "dep:tokio-rustls", "tokio/net"]
+
 [dependencies]
 base64 = "0.23.1"
 murk-proto = { path = "../murk-proto" }
-rustls-native-certs = "0.8.5"
-rustls-pki-types = "1.16.0"
+rustls-native-certs = { version = "0.8.5", optional = true }
+rustls-pki-types = { version = "1.16.0", optional = true }
 thiserror = "2.0.21"
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
-tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12", "logging"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "io-util", "sync", "time", "macros"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12", "logging"], optional = true }
 tracing = "0.1.44"
 
 [dev-dependencies]
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros", "test-util"] }
+
+[[test]]
+name = "tls"
+required-features = ["sockets"]
