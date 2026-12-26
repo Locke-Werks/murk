@@ -46,6 +46,14 @@ murk.on("message", function(m)
 end)
 "#;
 
+/// The message a draft answers, with enough of it to show above the draft.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reply {
+    pub msgid: String,
+    pub sender: String,
+    pub text: String,
+}
+
 pub struct Buffer {
     pub network: NetworkId,
     /// Channel or query name; `None` for the network's server buffer.
@@ -66,6 +74,11 @@ pub struct Buffer {
     pub reactions: HashMap<String, Vec<(String, Vec<String>)>>,
     /// Time of the newest line seen before the user last left this buffer.
     pub read_marker: Option<SystemTime>,
+    /// Text typed here and not sent. For the active buffer it is in `App::editor`,
+    /// unless the frontend uses `set_views` and edits this directly.
+    pub draft: String,
+    /// The message being answered.
+    pub reply: Option<Reply>,
     /// Bumped on every visible change, so views can skip identical redraws.
     pub rev: u64,
 }
@@ -86,6 +99,8 @@ impl Buffer {
             was_joined: false,
             reactions: HashMap::new(),
             read_marker: None,
+            draft: String::new(),
+            reply: None,
             rev: 0,
         }
     }
@@ -255,6 +270,8 @@ pub struct App {
     pub switcher: Option<crate::switcher::Switcher>,
     /// Conversations on screen; `None` means the active buffer.
     views: Option<Vec<(NetworkId, Option<String>)>>,
+    /// The conversation the text in `editor` belongs to.
+    editing: Option<(NetworkId, Option<String>)>,
     last_typing_sent: Option<Instant>,
     /// Protocol traffic log, enabled with MURK_RAW_LOG=<path>.
     raw_log: Option<std::fs::File>,
@@ -311,6 +328,7 @@ impl App {
             sidebar_hidden: false,
             switcher: None,
             views: None,
+            editing: None,
             last_typing_sent: None,
             pending_focus: Vec::new(),
             raw_log: std::env::var_os("MURK_RAW_LOG").and_then(|p| {
@@ -457,6 +475,7 @@ impl App {
         );
         let idx = self.buffer_index(id, None);
         self.active = idx;
+        self.sync_draft();
         Ok(id)
     }
 
@@ -558,6 +577,7 @@ impl App {
                 b.unread = 0;
                 b.highlighted = false;
             }
+            self.sync_draft();
         }
     }
 
@@ -578,6 +598,30 @@ impl App {
             .or_else(|| order.clone().find(|&i| self.buffers[i].unread > 0));
         if let Some(i) = target {
             self.switch(i);
+        }
+    }
+
+    /// Bring the editor in line with the active buffer: put its text away with the
+    /// conversation it was typed in, and take out what waits in this one.
+    fn sync_draft(&mut self) {
+        if self.views.is_some() {
+            return;
+        }
+        let now = self.current().map(|b| (b.network, b.name.clone()));
+        if now == self.editing {
+            return;
+        }
+        let Some(before) = std::mem::replace(&mut self.editing, now) else {
+            // Typed before there was any conversation: it goes to the first one.
+            return;
+        };
+        let next = match self.buffers.get_mut(self.active) {
+            Some(b) => std::mem::take(&mut b.draft),
+            None => String::new(),
+        };
+        let old = self.editor.swap(next);
+        if let Some(i) = self.find(before.0, before.1.as_deref()) {
+            self.buffers[i].draft = old;
         }
     }
 
@@ -1464,6 +1508,7 @@ impl App {
                 self.set_status(format!("Script timer failed: {e}"));
             }
             self.run_script_actions();
+            self.sync_draft();
         }
         for b in &mut self.buffers {
             b.typing
@@ -1784,6 +1829,11 @@ impl App {
 
     /// Run text one command or message per line, bypassing the editor and its history.
     pub fn submit_text(&mut self, text: &str) {
+        self.run_lines(text);
+        self.sync_draft();
+    }
+
+    fn run_lines(&mut self, text: &str) {
         for line in text.split('\n') {
             self.run_line(line);
         }
@@ -1796,11 +1846,12 @@ impl App {
         }
         let back = self.active;
         self.active = index;
-        self.submit_text(text);
+        self.run_lines(text);
         // A command may have closed or added buffers; only restore what still exists.
         if self.active == index && back < self.buffers.len() {
             self.active = back;
         }
+        self.sync_draft();
     }
 
     fn run_line(&mut self, text: &str) {
@@ -2102,6 +2153,7 @@ impl App {
             self.active -= 1;
         }
         self.active = self.active.min(self.buffers.len().saturating_sub(1));
+        self.sync_draft();
     }
 
     fn close_current(&mut self) {

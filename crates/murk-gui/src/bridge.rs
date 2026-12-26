@@ -48,6 +48,11 @@ pub mod qobject {
         #[qsignal]
         fn line_changed(self: Pin<&mut Controller>, index: i32, line: QString);
 
+        /// Another conversation is on screen, with the text typed there earlier and
+        /// the message it answers: JSON `{msgid, sender, text}` or `null`.
+        #[qsignal]
+        fn draft_changed(self: Pin<&mut Controller>, text: QString, reply: QString);
+
         /// Every network has finished disconnecting after a quit.
         #[qsignal]
         fn finished(self: Pin<&mut Controller>);
@@ -108,8 +113,13 @@ pub mod qobject {
         #[qinvokable]
         fn tick(self: Pin<&mut Controller>);
 
+        /// Called on every change of the message box, including to nothing.
         #[qinvokable]
         fn edited(self: Pin<&mut Controller>, text: &QString);
+
+        /// The message the draft here answers; an empty `msgid` means none.
+        #[qinvokable]
+        fn set_reply(self: Pin<&mut Controller>, msgid: &QString, sender: &QString, text: &QString);
 
         /// Tab completion at the end of `text`; returns the new text.
         #[qinvokable]
@@ -1051,6 +1061,13 @@ impl qobject::Controller {
             })
             .collect();
         let transfers = json_str(&transfers.into());
+        let draft = app.editor.text().to_string();
+        let reply = match app.current().and_then(|b| b.reply.as_ref()) {
+            Some(r) => {
+                serde_json::json!({ "msgid": r.msgid, "sender": r.sender, "text": r.text })
+            }
+            None => serde_json::Value::Null,
+        };
         // Commands like /theme change settings too; pick that up here.
         let settings = json_str(&settings_json(app));
 
@@ -1061,6 +1078,7 @@ impl qobject::Controller {
         if *this.transfers() != transfers {
             this.as_mut().set_transfers(transfers);
         }
+        let moved = prev.buffer != shown.buffer;
         this.as_mut().rust_mut().get_mut().shown = shown;
         if *this.buffers() != buffers {
             this.as_mut().set_buffers(buffers);
@@ -1078,6 +1096,9 @@ impl qobject::Controller {
         this.as_mut().set_typing(qs(&typing));
         this.as_mut().set_nick(qs(&own_nick));
         this.as_mut().set_kind(qs(kind));
+        if moved {
+            this.as_mut().draft_changed(qs(&draft), json_str(&reply));
+        }
         if let Some(r) = reset {
             this.as_mut().lines_reset(json_str(&r.into()));
         } else if let Some(a) = appended
@@ -1174,6 +1195,19 @@ impl qobject::Controller {
                 app.editor.set(text);
             }
             app.typing_changed();
+        }
+    }
+
+    pub fn set_reply(mut self: Pin<&mut Self>, msgid: &QString, sender: &QString, text: &QString) {
+        if let Some(app) = self.as_mut().app_mut()
+            && let Some(b) = app.buffers.get_mut(app.active)
+        {
+            let msgid = msgid.to_string();
+            b.reply = (!msgid.is_empty()).then(|| murk_client::Reply {
+                msgid,
+                sender: sender.to_string(),
+                text: text.to_string(),
+            });
         }
     }
 

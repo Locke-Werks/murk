@@ -43,8 +43,27 @@ Rectangle {
         }
         input.forceActiveFocus()
     }
+    // Putting a draft back is not typing, so nobody is told about it.
+    property bool restoring: false
+    Connections {
+        target: Core
+        function onReplyToChanged() {
+            const r = Core.replyTo
+            Core.ctl.setReply(r ? r.msgid : "", r ? r.sender : "", r ? r.text : "")
+        }
+    }
     Connections {
         target: Core.ctl
+        function onDraftChanged(text, reply) {
+            root.restoring = true
+            root.confirmMany = false
+            Core.replyTo = JSON.parse(reply)
+            if (input.text !== text) {
+                input.text = text
+                input.cursorPosition = input.length
+            }
+            root.restoring = false
+        }
         function onUploadProgress(id, fraction) {
             for (let i = 0; i < uploads.count; i++)
                 if (uploads.get(i).jobId === id) { uploads.setProperty(i, "progress", fraction); return }
@@ -102,12 +121,15 @@ Rectangle {
             return
         }
         confirmMany = false
-        if (Core.replyTo)
-            Core.ctl.reply(Core.replyTo.msgid, t)
-        else
-            Core.ctl.submit(t)
+        // Cleared first: a command may move to another conversation, whose draft
+        // must not be cleared in place of this one.
+        const reply = Core.replyTo
         Core.replyTo = null
         input.text = ""
+        if (reply)
+            Core.ctl.reply(reply.msgid, t)
+        else
+            Core.ctl.submit(t)
         root.sent()
     }
 
@@ -360,7 +382,7 @@ Rectangle {
                     leftPadding: 6
                     background: null
                     onTextChanged: {
-                        if (text.length && !text.startsWith("/"))
+                        if (!root.restoring)
                             Core.ctl.edited(text)
                         spellTimer.restart()
                     }

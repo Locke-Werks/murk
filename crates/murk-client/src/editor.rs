@@ -163,6 +163,14 @@ impl Editor {
         self.touched();
     }
 
+    /// Put another draft in the editor and return the one it held.
+    pub fn swap(&mut self, s: String) -> String {
+        let old = std::mem::take(&mut self.text);
+        self.hist_pos = None;
+        self.set(s);
+        old
+    }
+
     pub fn history_up(&mut self) {
         if self.history.is_empty() {
             return;
