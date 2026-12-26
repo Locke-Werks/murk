@@ -2,6 +2,9 @@
 
 use crate::editor::Editor;
 use murk_config::{Config, NoSecrets, Secrets};
+mod outbox;
+pub use outbox::Queued;
+
 use murk_core::input::{self, Action, CommandEq};
 use murk_core::session::contains_word;
 use murk_core::{Command, ConnState, Engine, Event, Line, LineKind, NetworkId, Pacing};
@@ -276,6 +279,11 @@ pub struct App {
     pub bell: bool,
     /// Messages to notify about. The frontend empties this after handling events.
     pub alerts: Vec<Alert>,
+    /// Messages waiting for a connection, oldest first.
+    pub outbox: Vec<Queued>,
+    next_queued: u64,
+    /// A script is running a line as if typed.
+    running_script: bool,
     /// When the last incoming message arrived, for the TUI's activity flash.
     pub flash: Option<Instant>,
     /// The user hid the buffer list by hand.
@@ -343,6 +351,9 @@ impl App {
             switcher: None,
             views: None,
             alerts: Vec::new(),
+            outbox: Vec::new(),
+            next_queued: 0,
+            running_script: false,
             editing: None,
             last_typing_sent: None,
             pending_focus: Vec::new(),
@@ -530,6 +541,7 @@ impl App {
         self.engine.remove_network(id);
         self.networks.remove(&id);
         self.online.remove(&id);
+        self.outbox.retain(|q| q.network != id);
         let active = self.current().map(|b| (b.network, b.name.clone()));
         self.buffers.retain(|b| b.network != id);
         self.active = active
@@ -745,6 +757,7 @@ impl App {
                 match state {
                     ConnState::Connected => {
                         self.rejoin_channels(network);
+                        self.flush_outbox(network, None);
                         self.watch_friends(network, true, &self.config.ui.friends.clone());
                         self.script_event(network, "connect", &[("network", &name)])
                     }
@@ -771,6 +784,7 @@ impl App {
                 let i = self.buffer_index(network, Some(&channel));
                 self.buffers[i].joined = true;
                 self.buffers[i].was_joined = false;
+                self.flush_outbox(network, Some(&channel));
                 self.remember_channel(network, &channel, true);
                 if requested || on_server_buffer {
                     self.switch(i);
@@ -1586,7 +1600,11 @@ impl App {
                             );
                         }
                     }
-                    A::Run(line) => self.run_line(&line),
+                    A::Run(line) => {
+                        let outer = std::mem::replace(&mut self.running_script, true);
+                        self.run_line(&line);
+                        self.running_script = outer;
+                    }
                 }
             }
         }
@@ -1610,6 +1628,7 @@ impl App {
 
     pub fn tick(&mut self) {
         let now = Instant::now();
+        self.expire_queued();
         for (_, msg) in self.transfers.poll() {
             self.info(&msg);
         }
@@ -1825,33 +1844,10 @@ impl App {
             return;
         };
         let Some(target) = b.name.clone() else { return };
-        let net = b.network;
-        // Without reply tags, fall back to the classic "nick: text" so it still reads as a reply.
-        if !self.relays_tag(net, "draft/reply") {
-            let who = b.find_msgid(msgid).and_then(|l| l.sender.clone());
-            let text = crate::emoji::expand(text);
-            let text = match who {
-                Some(n) if !text.starts_with(&format!("{n}:")) => format!("{n}: {text}"),
-                _ => text,
-            };
-            self.engine.send(
-                net,
-                Command::Say {
-                    target,
-                    text,
-                    action: false,
-                },
-            );
-            return;
-        }
-        self.engine.send(
-            net,
-            Command::Reply {
-                target,
-                msgid: msgid.to_string(),
-                text: crate::emoji::expand(text),
-            },
-        );
+        let (net, text) = (b.network, crate::emoji::expand(text));
+        let back = std::mem::replace(&mut self.active, idx);
+        self.say(net, target, text, false, Some(msgid.to_string()));
+        self.active = back;
     }
 
     /// Nick and command completion candidates for `prefix`.
@@ -2145,7 +2141,16 @@ impl App {
                             self.pending_focus.push((n, c.to_string()));
                         }
                     }
-                    self.engine.send(n, cmd);
+                    match cmd {
+                        Command::Say {
+                            target,
+                            text,
+                            action,
+                        } => self.say(n, target, text, action, None),
+                        cmd => {
+                            self.engine.send(n, cmd);
+                        }
+                    }
                 }
                 None => self.info("Not connected. Use /connect <network>"),
             },
@@ -2156,14 +2161,7 @@ impl App {
                 let i = self.buffer_index(n, Some(&nick));
                 self.switch(i);
                 if let Some(t) = text {
-                    self.engine.send(
-                        n,
-                        Command::Say {
-                            target: nick,
-                            text: t,
-                            action: false,
-                        },
-                    );
+                    self.say(n, nick, t, false, None);
                 }
             }
             Action::Close => self.close_current(),
@@ -2272,6 +2270,8 @@ impl App {
             (b.network, b.name.clone(), b.joined, b.is_channel_like());
         match name {
             Some(n) => {
+                self.outbox
+                    .retain(|q| !(q.network == net && q.target.eq_ignore_ascii_case(&n)));
                 if joined && channel {
                     self.engine.send(
                         net,

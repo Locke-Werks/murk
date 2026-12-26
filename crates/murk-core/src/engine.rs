@@ -173,6 +173,14 @@ impl Engine {
         }
     }
 
+    /// Like `reconnect_now` for one network, but one that was stopped stays stopped.
+    pub fn retry(&self, network: NetworkId) {
+        if let Some(h) = self.networks.read().unwrap().get(&network) {
+            let _ =
+                h.tx.send(Msg::Control(Control::ReconnectNow { asked: false }));
+        }
+    }
+
     /// A snapshot of a network's tracked state.
     pub fn state(&self, network: NetworkId) -> Option<NetworkState> {
         let nets = self.networks.read().unwrap();
@@ -286,8 +294,9 @@ impl Runner {
                 Exit::Replace(_) => Some("the network changed".into()),
                 Exit::Suspended(_) => Some("suspended".into()),
             };
-            self.publish(ConnState::Disconnected, detail);
+            // First, so that whoever hears about it does not find us registered.
             self.shared.write().unwrap().registered = false;
+            self.publish(ConnState::Disconnected, detail);
 
             let mut waited = false;
             let until = match exit {
