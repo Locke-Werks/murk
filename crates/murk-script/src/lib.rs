@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 
 mod info;
 mod limit;
+mod patterns;
 use info::Record;
 pub use info::{EVENTS, ScriptError, ScriptInfo};
 use limit::Limit;

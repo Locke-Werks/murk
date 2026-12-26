@@ -1,10 +1,11 @@
 -- Runs before any script. What is used later is kept in locals, as a script may replace
 -- any global.
-local check, made_up = ...
+local check, made_up, quick, search = ...
 local pcall0, load0, setmetatable0, getmetatable0 = pcall, load, setmetatable, getmetatable
 local rawget, type, error, tonumber, select = rawget, type, error, tonumber, select
 local create, resume, close = coroutine.create, coroutine.resume, coroutine.close
 local status = coroutine.status
+local rawlen0, tostring0, tointeger = rawlen, tostring, math.tointeger
 
 -- Lua would give our own line for this, the most common mistake there is.
 local function expect(t, name)
@@ -72,10 +73,53 @@ end
 
 -- These count in one go to whatever length they are told.
 local move, insert, remove, sort = table.move, table.insert, table.remove, table.sort
+local concat, rep = table.concat, string.rep
 local function real(t)
   if getmetatable0(t) ~= nil and made_up(t) then
     error("not for a table with __len", 3)
   end
+  -- With holes in it a small table can seem as long as this.
+  if rawlen0(t) > 5000000 then error("too many values", 3) end
+end
+function table.concat(t, sep, first, last)
+  expect(t, "concat")
+  if last == nil then last = #t end
+  local many = (tonumber(last) or 0) + 0.0 - (tonumber(first) or 1)
+  if not (many < 5000000) then error("too many values to join", 2) end
+  return concat(t, sep, first, last)
+end
+-- Nothing, however often, takes no memory, but time.
+function string.rep(s, n, sep)
+  if s == "" and (sep == nil or sep == "") and tonumber(n) then return "" end
+  return rep(s, n, sep)
+end
+
+-- One call can take years. Only those that might are looked at more closely, and what
+-- is not a text or a pattern is for Lua to complain about.
+local function tried(all, s, pattern, init)
+  if type(s) == "number" then s = tostring0(s) end
+  if type(pattern) == "number" then pattern = tostring0(pattern) end
+  if type(s) ~= "string" or type(pattern) ~= "string" or quick(#s, pattern) then return end
+  local at = tointeger(tonumber(init) or 1) or 1
+  if at < 0 then at = at < -#s and 1 or #s + at + 1 elseif at == 0 then at = 1 end
+  if at <= #s + 1 then search(s, pattern, at - 1, all) end
+end
+local find, match, gmatch, gsub = string.find, string.match, string.gmatch, string.gsub
+function string.find(s, pattern, init, plain)
+  if not plain then tried(false, s, pattern, init) end
+  return find(s, pattern, init, plain)
+end
+function string.match(s, pattern, init)
+  tried(false, s, pattern, init)
+  return match(s, pattern, init)
+end
+function string.gmatch(s, pattern, init)
+  tried(true, s, pattern, init)
+  return gmatch(s, pattern, init)
+end
+function string.gsub(s, pattern, ...)
+  tried(true, s, pattern)
+  return gsub(s, pattern, ...)
 end
 function table.move(from, first, last, ...)
   local many = (tonumber(last) or 0) + 0.0 - (tonumber(first) or 0)

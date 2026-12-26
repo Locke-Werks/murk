@@ -1,5 +1,6 @@
 //! How long a script may run, and what in Lua itself would let it go on for longer.
 
+use crate::patterns;
 use mlua::{Lua, Table, Value, ffi};
 use std::cell::{Cell, RefCell};
 use std::ffi::CStr;
@@ -159,7 +160,7 @@ unsafe extern "C-unwind" fn clock(state: *mut ffi::lua_State, ar: *mut ffi::lua_
     }
 }
 
-/// Puts the limit into `lua`.Functions of Lua's own are not interrupted, only the
+/// Puts the limit into `lua`. Functions of Lua's own are not interrupted, only the
 /// script between them.
 pub fn install(lua: &Lua, limit: &Rc<Limit>) -> mlua::Result<()> {
     // Coroutines take the hook over from the thread that makes them.
@@ -180,7 +181,23 @@ pub fn install(lua: &Lua, limit: &Rc<Limit>) -> mlua::Result<()> {
         let meta = t.as_table().and_then(Table::metatable);
         Ok(meta.is_some_and(|m| m.raw_get("__len").is_ok_and(|v: Value| !v.is_nil())))
     })?;
+    let l = limit.clone();
+    let search = lua.create_function(
+        move |_, (text, pattern, at, all): (mlua::LuaString, mlua::LuaString, usize, bool)| {
+            let (text, pattern) = (text.as_bytes(), pattern.as_bytes());
+            let mut go_on = || l.check().is_none();
+            match patterns::search(&text, &pattern, at, all, &mut go_on) {
+                Err(patterns::End::Stopped) => {
+                    Err(mlua::Error::runtime(message(l.check().unwrap_or_default())))
+                }
+                _ => Ok(()),
+            }
+        },
+    )?;
+    let quick = lua.create_function(|_, (length, pattern): (usize, mlua::LuaString)| {
+        Ok(patterns::is_quick(length, &pattern.as_bytes()))
+    })?;
     lua.load(include_str!("limit.lua"))
         .set_name("=murk")
-        .call((check, made_up))
+        .call((check, made_up, quick, search))
 }

@@ -210,6 +210,32 @@ fn coroutines_and_error_handlers_work_as_ever() {
 }
 
 #[test]
+fn texts_work_as_ever() {
+    let mut h = ScriptHost::new().unwrap();
+    h.load(
+        "s",
+        r#"
+        local long = ("key = value; "):rep(500)
+        assert(#long == 6500 and (""):rep(1 << 60) == "" and ("x"):rep(3, "-") == "x-x-x")
+        local _, n = long:gsub("(%w+)%s*=%s*(%w+)%s*;%s*", "%2")
+        assert(n == 500)
+        n = 0
+        for k, v in long:gmatch("(%w+)%s*=%s*(%w+)") do n = n + (k == "key" and v == "value" and 1 or 0) end
+        assert(n == 500)
+        assert(long:find("(%w+)%s*=%s*(%w+)", -13) == #long - 12)
+        assert(long:find("=%s*;*%s*$") == nil and long:find("; k", 1, true) == 12)
+        assert(string.match(12345, "^%d+$") == "12345")
+        assert(table.concat({1, 2, 3}, "-") == "1-2-3" and table.concat({1, 2, 3}, "", 2) == "23")
+        local ok, e = pcall(string.rep)
+        assert(not ok and e:find("string expected"), e)
+        ok, e = pcall(string.find, long, "[a+*-")
+        assert(not ok and e:find("malformed pattern"), e)
+        "#,
+    )
+    .unwrap();
+}
+
+#[test]
 fn moving_values_that_are_not_there_has_an_end() {
     within(Duration::from_secs(10), || {
         let mut h = ScriptHost::new().unwrap();
@@ -219,6 +245,12 @@ fn moving_values_that_are_not_there_has_an_end() {
             "table.insert(setmetatable({}, {__len = function() return 1 << 60 end}), 1, 1)",
             "table.remove(setmetatable({}, {__len = function() return 1 << 60 end}), 1)",
             "table.sort(setmetatable({}, {__len = function() return 1 << 30 end}), rawequal)",
+            "table.concat(setmetatable({}, {__index = table.concat}), '', 1, 1 << 60)",
+            "table.concat(setmetatable({}, {__index = string.rep, __len = function() return 1 << 60 end}))",
+            "('a'):rep(100000):find(('.-'):rep(8) .. 'b')",
+            "pcall(string.match, ('a'):rep(100000), ('.-'):rep(8) .. 'b')",
+            "string.gsub(('a'):rep(100000), ('a*'):rep(8) .. 'b', '')",
+            "for _ in ('a'):rep(100000):gmatch(('a*'):rep(8) .. 'b') do end",
         ] {
             assert!(h.load("s", src).is_err(), "{src}");
         }
