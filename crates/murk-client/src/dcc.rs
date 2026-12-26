@@ -735,12 +735,14 @@ impl Transfers {
                 }
                 // The task may have started in the meantime; agreeing then would
                 // have the peer append the start of the file to its partial.
-                let moved = t.sending.as_ref().unwrap().offset.fetch_update(
-                    Ordering::SeqCst,
-                    Ordering::SeqCst,
-                    |o| (o != STARTED).then_some(c.position),
-                );
-                if moved.is_err() {
+                // Nothing but that start changes the offset behind our back.
+                let offset = &t.sending.as_ref().unwrap().offset;
+                let before = offset.load(Ordering::SeqCst);
+                let moved = before != STARTED
+                    && offset
+                        .compare_exchange(before, c.position, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok();
+                if !moved {
                     return Some(format!(
                         "Ignored DCC RESUME from {from}: {} is already on its way",
                         t.filename
