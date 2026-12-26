@@ -45,9 +45,10 @@ QtObject {
         Qt.openUrlExternally(url)
     }
 
-    // Rich text from Rust carries a placeholder link color; give links the theme's accent.
+    // Rich text from Rust carries placeholder colors: links get the theme's accent, and
+    // covered spoilers one that hides them.
     function themed(html) {
-        return html ? html.replace(/#0a0b0c/g, Theme.accent) : ""
+        return html ? html.replace(/#0a0b0c/g, Theme.accent).replace(/#0a0b0d/g, Theme.faint) : ""
     }
 
     function set(key, value) {

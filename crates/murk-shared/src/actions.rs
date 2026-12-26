@@ -171,6 +171,33 @@ pub fn filter(query: &str, actions: &[Action]) -> Vec<usize> {
     out
 }
 
+/// An entry of a jump list, by its index in the list it is from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Found {
+    Conversation(usize),
+    Action(usize),
+}
+
+/// What to show for `query` in one list of conversations and actions, best first and
+/// no more than fit. Actions found only by a keyword come last, as in `filter`. See
+/// `typed_command` for when `query` is a command.
+pub fn find(query: &str, conversations: &[jump::Entry], actions: &[Action]) -> Vec<Found> {
+    let mut entries = conversations.to_vec();
+    entries.extend(actions.iter().map(Action::entry));
+    let found = |i: usize| match i.checked_sub(conversations.len()) {
+        Some(a) => Found::Action(a),
+        None => Found::Conversation(i),
+    };
+    let ranked = jump::rank(query.trim(), &entries);
+    let mut out: Vec<Found> = ranked.into_iter().map(found).collect();
+    for a in filter(query, actions).into_iter().map(Found::Action) {
+        if out.len() < jump::SHOWN && !out.contains(&a) {
+            out.push(a);
+        }
+    }
+    out
+}
+
 /// The command line to run when `query` is one: then it is the only thing to offer.
 pub fn typed_command(query: &str) -> Option<&str> {
     let query = query.trim();

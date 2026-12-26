@@ -1,9 +1,18 @@
-//! Rules of the message box: formatting a selection, asking before a long paste is
-//! sent, and what a spell checker should leave alone.
+//! Rules of the message box: formatting a selection, a preview of it, asking before a
+//! long paste is sent, and what a spell checker should leave alone.
 //!
 //! Offsets are in UTF-16 code units, which is what text fields commonly count.
 
-use crate::text::is_space;
+use crate::text::{self, Run, is_space};
+
+/// How `text` will look once it is sent, one entry for each line, as every line is a
+/// message of its own. `None` when that is no different from the text itself, and for
+/// commands. Spoilers are marked, but it is up to whoever writes one to see it.
+pub fn preview(text: &str) -> Option<Vec<Vec<Run>>> {
+    let lines = to_send(text).split('\n');
+    (!text.starts_with('/') && lines.clone().any(text::has_formatting))
+        .then(|| lines.map(|l| text::spoilers(text::runs(l))).collect())
+}
 
 /// A message of more lines than this is asked about before it floods a channel.
 pub const ASK_ABOVE: usize = 3;

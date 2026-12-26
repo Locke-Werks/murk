@@ -3,7 +3,8 @@
 use murk_client::{App, Network};
 use murk_core::{ConnState, Engine};
 use murk_shared::commands::{self, Argument, Command};
-use murk_shared::compose::{ASK_ABOVE, Style, ask_first, ignorable, to_send, wrap};
+use murk_shared::compose::{ASK_ABOVE, Style, ask_first, ignorable, preview, to_send, wrap};
+use murk_shared::text::{Piece, Run};
 use murk_shared::{actions, jump, themes};
 use murk_store::Store;
 
@@ -79,7 +80,24 @@ fn many_lines_are_asked_about() {
     assert_eq!(to_send(" a \n\u{feff}"), " a");
 }
 
-/// The cases of the desktop, which has the same rule.
+#[test]
+fn a_preview_is_what_will_be_seen() {
+    assert_eq!(preview("plain\ntext || more"), None);
+    assert_eq!(preview("/me *waves*"), None);
+    let lines = preview("a *b\nc* ||d||\n\x02e\nf\n ").unwrap();
+    let shown: Vec<String> = lines
+        .iter()
+        .map(|l| {
+            let text = |r: &Run| r.pieces.iter().map(Piece::text).collect::<String>();
+            l.iter().map(text).collect::<Vec<_>>().join("|")
+        })
+        .collect();
+    // Formatting ends with its line, as it does when the lines are sent.
+    assert_eq!(shown, ["a *b", "c* |d", "e", "f"]);
+    assert!(lines[1][1].spoiler && lines[2][0].style.bold && !lines[3][0].style.bold);
+}
+
+/// The desktop uses this one too.
 #[test]
 fn spelling_leaves_irc_things_alone() {
     let nicks = vec!["Alice".to_string()];
@@ -146,22 +164,16 @@ fn actions_are_those_of_the_desktop() {
     let n = themes::themes().len();
     assert_eq!(all[0].title, "Theme: Murk");
     assert_eq!(all[n - 1].id, "theme:paper");
-    let mut rest = QML;
-    for a in &all[n..all.len() - 1] {
-        // The label of the joins depends on the setting, and the version on the build.
-        let label = match a.id.as_str() {
-            "joins" => "\" joins and parts\"".to_string(),
-            _ => format!("label: \"{}\"", a.title),
-        };
-        let here = rest.find(&label).unwrap_or_else(|| panic!("{label}"));
-        rest = &rest[here..];
-        let entry = rest.lines().next().unwrap();
-        let hint = if a.id == "update" { "Murk " } else { &a.hint };
-        assert!(entry.contains(&format!("detail: \"{hint}\"")), "{entry}");
-        let all = &rest[..rest[1..].find("a.push(").map_or(rest.len(), |i| i + 1)];
-        assert!(all.contains(&format!("weight: {}", a.weight)), "{all}");
+    // The desktop shows this list, so it has to know what each of them does.
+    let places: Vec<&str> = all[n..all.len() - 1]
+        .iter()
+        .map(|a| a.id.as_str())
+        .filter(|id| !id.contains(':'))
+        .collect();
+    for id in &places {
+        assert!(QML.contains(&format!("case \"{id}\":")), "{id}");
     }
-    assert_eq!(QML.matches("a.push({").count(), all.len() - n - 1 + 3);
+    assert_eq!(QML.matches("case \"").count(), places.len());
     let last = all.last().unwrap();
     assert_eq!((last.id.as_str(), last.weight), ("/join", jump::COMMAND));
 
@@ -196,6 +208,20 @@ fn actions_are_found_like_on_the_desktop() {
         let want = jump::rank(q, &entries);
         assert_eq!(found[..want.len()], want, "{q}");
     }
+    // Among conversations, as one list.
+    use actions::Found::*;
+    let talks = ["#compact", "#murk"].map(|label| jump::Entry {
+        label: label.into(),
+        weight: jump::UNREAD,
+    });
+    let at = |id: &str| Action(all.iter().position(|a| a.id == id).unwrap());
+    let found = actions::find("compact", &talks, &all);
+    assert_eq!(found, [Conversation(0), at("layout:compact")]);
+    assert_eq!(actions::find(" upgrade", &talks, &all), [at("update")]);
+    let first = actions::find("", &talks, &all);
+    assert_eq!(first[..2], [Conversation(0), Conversation(1)]);
+    assert_eq!(first.len(), jump::SHOWN);
+
     let ids = |q: &str| -> Vec<&str> {
         let found = actions::filter(q, &all).into_iter();
         found.map(|i| all[i].id.as_str()).collect()

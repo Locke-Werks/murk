@@ -55,19 +55,23 @@ ApplicationWindow {
         target: Core.ctl
         function onActiveChanged() { chat.composer.focusInput() }
     }
-    onActiveFocusItemChanged: {
+    onActiveFocusItemChanged: checkFocus()
+    // A tooltip counts as a popup too, so ask again once the last one is gone.
+    readonly property Item popups: Overlay.overlay
+    readonly property bool popupOpen: !!popups && popups.visible
+    onPopupOpenChanged: if (!popupOpen) checkFocus()
+    function checkFocus() {
         const f = activeFocusItem
         // Anything but an editable field (or a message being selected) hands focus back.
         const editable = f && f.cursorPosition !== undefined && f.readOnly !== true
         const selecting = f && f.readOnly === true && f.selectedText && f.selectedText.length > 0
         // Never while any popup is open: pulling focus out from under a menu or
         // panel mid-click is what made their buttons ignore clicks.
-        const popupOpen = win.overlay.children.some(c => c.visible)
         if (!editable && !selecting && !popupOpen)
             Qt.callLater(win.returnFocus)
     }
     function returnFocus() {
-        if (!(win.overlay.children.some(c => c.visible)))
+        if (!popupOpen)
             chat.composer.focusInput()
     }
 

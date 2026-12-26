@@ -54,6 +54,19 @@ Item {
         if (!selRange) e.deselect()
         else e.select(selRange[0], selRange[1] < 0 ? e.length : Math.min(selRange[1], e.length))
     }
+    // Once new text is laid out. Qt.callLater would still call when the row is gone.
+    Timer { id: reselect; interval: 0; onTriggered: root.applySelection() }
+
+    // Spoilers stay covered until they are clicked, see html.rs.
+    readonly property bool covered: !!d.spoiler && !d.revealed
+    readonly property string shownBody: d.spoiler && d.revealed ? d.spoiler.body : d.body
+    // What is selected as it was written, also where a cover has signs of its own.
+    function selectedText() {
+        const e = edit()
+        if (!covered || !e.selectedText.length) return e.selectedText
+        let n = e.getText(0, e.selectionStart).split("\ue0ff").length - 1
+        return e.selectedText.replace(/\ue0ff/g, () => d.spoiler.masked.charAt(n++))
+    }
 
     Column {
         id: col
@@ -252,7 +265,7 @@ Item {
                     readOnly: true
                     // The view drives selection so it can run across lines.
                     selectByMouse: false
-                    onTextChanged: Qt.callLater(root.applySelection)
+                    onTextChanged: reselect.restart()
                     textFormat: TextEdit.RichText
                     wrapMode: TextEdit.Wrap
                     color: root.d.history ? Theme.sub : Theme.text
@@ -268,10 +281,10 @@ Item {
                             prefix = "<span style='color:" + Theme.faint + "'>" + d.time + "</span>&nbsp;&nbsp;"
                                 + (d.kind === "action" ? "" : "<b style='color:" + nc + "'>" + d.sender + "</b>&nbsp;&nbsp;")
                         if (d.kind === "action")
-                            return prefix + "<i><span style='color:" + nc + "'>• " + d.sender + "</span> " + Core.themed(d.body) + "</i>"
-                        return prefix + Core.themed(d.body)
+                            return prefix + "<i><span style='color:" + nc + "'>• " + d.sender + "</span> " + Core.themed(root.shownBody) + "</i>"
+                        return prefix + Core.themed(root.shownBody)
                     }
-                    onLinkActivated: function (link) { Core.openLink(link) }
+                    onLinkActivated: function (link) { root.view.follow(link, root.index) }
                     HoverHandler { cursorShape: text.hoveredLink ? Qt.PointingHandCursor : Qt.IBeamCursor }
                     // Typing while a message is selected goes to the composer, not into the void.
                     Keys.onPressed: function (e) {
@@ -288,7 +301,10 @@ Item {
                     spacing: 8
                     visible: Core.settings.inlineMedia !== false
                     Repeater {
-                        model: root.chat && Core.settings.inlineMedia !== false ? Core.links(root.d.plain) : []
+                        // A card would tell what a covered link leads to.
+                        readonly property string plain: !root.d.spoiler ? root.d.plain
+                            : root.covered ? root.d.spoiler.concealed : root.d.spoiler.plain
+                        model: root.chat && Core.settings.inlineMedia !== false ? Core.links(plain) : []
                         Item {
                             id: pv
                             required property string modelData
@@ -559,15 +575,15 @@ Item {
                 width: parent.width - 44
                 readOnly: true
                 selectByMouse: false
-                onTextChanged: Qt.callLater(root.applySelection)
+                onTextChanged: reselect.restart()
                 wrapMode: TextEdit.Wrap
                 textFormat: TextEdit.RichText
                 font.family: Theme.monoFont
                 font.pixelSize: Theme.size + 2
                 color: root.d.kind === "error" ? Theme.bad : Theme.sub
                 selectionColor: Theme.alpha(Theme.accent, 0.35)
-                text: "<span style='color:" + Theme.faint + "'>" + root.d.time + "</span>&nbsp;&nbsp;" + Core.themed(root.d.body)
-                onLinkActivated: function (link) { Core.openLink(link) }
+                text: "<span style='color:" + Theme.faint + "'>" + root.d.time + "</span>&nbsp;&nbsp;" + Core.themed(root.shownBody)
+                onLinkActivated: function (link) { root.view.follow(link, root.index) }
             }
         }
     }

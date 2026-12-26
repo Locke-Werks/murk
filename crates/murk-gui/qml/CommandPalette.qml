@@ -32,50 +32,49 @@ Popup {
 
     property int sel: 0
 
-    readonly property var actions: {
-        const a = []
-        for (const b of Core.buffers)
-            a.push({ label: b.name, detail: b.server ? "network" : b.network, icon: b.server ? "◉" : b.channel ? "#" : "@",
-                     run: () => Core.ctl.switchTo(b.index), weight: b.unread > 0 ? 3 : 0 })
-        for (const k of Theme.order)
-            a.push({ label: "Theme: " + Theme.palettes[k].label, detail: "appearance", icon: "◑", run: () => Core.set("theme", k), weight: 0 })
-        a.push({ label: "Layout: Cozy", detail: "appearance", icon: "☰", run: () => Core.set("layout", "cozy"), weight: 0 })
-        a.push({ label: "Layout: Compact", detail: "appearance", icon: "≡", run: () => Core.set("layout", "compact"), weight: 0 })
-        a.push({ label: (Core.settings.showJoinsParts === false ? "Show" : "Hide") + " joins and parts", detail: "appearance", icon: "⇆",
-                 run: () => Core.set("showJoinsParts", Core.settings.showJoinsParts === false), weight: 0 })
-        a.push({ label: "Mentions", detail: "everything that highlighted you", icon: "★", run: () => root.openMentions(), weight: 1 })
-        a.push({ label: "Explore channels", detail: "find somewhere to talk", icon: "◎", run: () => root.openBrowser(), weight: 1 })
-        a.push({ label: "Search messages", detail: "full-text, every network", icon: "⌕", run: () => root.openSearch(), weight: 1 })
-        a.push({ label: "Settings", detail: "preferences", icon: "⚙", run: () => root.openSettings(), weight: 0 })
-        a.push({ label: "Add a network", detail: "connect", icon: "+", run: () => root.addNetwork(), weight: 0 })
-        a.push({ label: "Check for updates", detail: "Murk " + (Core.settings.version || ""), icon: "↻", run: () => Core.ctl.checkUpdate(true), weight: 0 })
-        for (const c of Core.commands)
-            a.push({ label: "/" + c.name, detail: c.usage, icon: "/", command: c.name, weight: -1 })
-        return a
+    // What there is, how it is found and in which order is decided in murk-shared
+    // (actions.rs).
+    readonly property string found: {
+        void [Core.buffers, Core.settings, Core.commands]
+        return Core.ctl.palette(query.text)
     }
-
-    readonly property var results: {
-        const q = query.text.trim()
-        if (q.startsWith("/"))
-            return [{ label: "Run " + q, detail: "command", icon: "↵", run: () => Core.ctl.submit(q), weight: 0 }]
-        // Sorted here because QML's sort is not stable: it decides the order of equal scores.
-        const r = JSON.parse(Core.ctl.paletteHits(q, entries)).map(h => ({ a: actions[h[0]], s: h[1] }))
-        r.sort((x, y) => y.s - x.s)
-        return r.slice(0, 9).map(x => x.a)
-    }
-    readonly property string entries: JSON.stringify(actions.map(a => ({ label: a.label, weight: a.weight })))
+    readonly property var results: JSON.parse(found)
     onResultsChanged: sel = 0
 
+    readonly property var icons: ({
+        "server": "◉", "channel": "#", "query": "@", "run": "↵", "theme": "◑",
+        "layout:cozy": "☰", "layout:compact": "≡", "joins": "⇆", "mentions": "★", "explore": "◎",
+        "search": "⌕", "settings": "⚙", "add-network": "+", "update": "↻"
+    })
+    function icon(a) {
+        return icons[a.kind] || icons[a.id] || icons[a.id.split(":")[0]] || a.id[0]
+    }
+
     function activate(i) {
-        const a = results[i]
-        if (!a)
+        if (!results[i])
             return
+        const id = results[i].id
         close()
-        if (a.command) {
-            Core.ctl.submit("/" + a.command)
+        if (id.startsWith("/"))
+            return Core.ctl.submit(id)
+        const at = id.indexOf(":")
+        if (at > 0) {
+            const value = id.slice(at + 1)
+            if (id.startsWith("buffer:"))
+                Core.ctl.switchTo(Number(value))
+            else
+                Core.set(id.slice(0, at), value)
             return
         }
-        a.run()
+        switch (id) {
+        case "joins": return Core.set("showJoinsParts", Core.settings.showJoinsParts === false)
+        case "mentions": return root.openMentions()
+        case "explore": return root.openBrowser()
+        case "search": return root.openSearch()
+        case "settings": return root.openSettings()
+        case "add-network": return root.addNetwork()
+        case "update": return Core.ctl.checkUpdate(true)
+        }
     }
 
     background: Rectangle {
@@ -120,9 +119,9 @@ Popup {
                         anchors.leftMargin: 14
                         anchors.rightMargin: 14
                         spacing: 12
-                        Text { text: modelData.icon; color: index === root.sel ? Theme.accent : Theme.faint; font.family: Theme.monoFont; font.pixelSize: 15; Layout.preferredWidth: 18; horizontalAlignment: Text.AlignHCenter }
-                        Text { text: modelData.label; color: Theme.text; font.family: Theme.uiFont; font.pixelSize: 14; font.weight: Font.Medium }
-                        Text { Layout.fillWidth: true; text: modelData.detail; color: Theme.faint; font.family: Theme.uiFont; font.pixelSize: 12; elide: Text.ElideRight; horizontalAlignment: Text.AlignRight }
+                        Text { text: root.icon(modelData); color: index === root.sel ? Theme.accent : Theme.faint; font.family: Theme.monoFont; font.pixelSize: 15; Layout.preferredWidth: 18; horizontalAlignment: Text.AlignHCenter }
+                        Text { text: modelData.title; color: Theme.text; font.family: Theme.uiFont; font.pixelSize: 14; font.weight: Font.Medium }
+                        Text { Layout.fillWidth: true; text: modelData.hint; color: Theme.faint; font.family: Theme.uiFont; font.pixelSize: 12; elide: Text.ElideRight; horizontalAlignment: Text.AlignRight }
                     }
                     MouseArea { anchors.fill: parent; hoverEnabled: true; onEntered: root.sel = index; onClicked: root.activate(index) }
                 }

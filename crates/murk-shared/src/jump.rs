@@ -9,7 +9,7 @@ pub const PLACE: f64 = 1.0;
 pub const COMMAND: f64 = -1.0;
 
 /// Entries shown at once.
-const SHOWN: usize = 9;
+pub const SHOWN: usize = 9;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Entry {

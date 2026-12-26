@@ -143,7 +143,7 @@ Item {
             let party = false
             for (const l of JSON.parse(lines)) {
                 model.append({ j: JSON.stringify(l) })
-                if (!l.history && /🎉|🎊|\bparty\b|\bcongrat/i.test(l.plain))
+                if (l.celebrate)
                     party = true
             }
             if (atEnd)
@@ -179,6 +179,9 @@ Item {
         function onLineChanged(index, line) {
             if (index < 0 || index >= model.count)
                 return
+            // A spoiler that was clicked stays open when the line gets a reaction.
+            if (JSON.parse(model.get(index).j).revealed)
+                line = JSON.stringify(Object.assign(JSON.parse(line), { revealed: true }))
             model.set(index, { j: line })
             // The divider can move when older messages arrive.
             if (root.unreadIndex >= 0) {
@@ -350,8 +353,20 @@ Item {
                 }
                 function pickReaction(msgid, anchor) { root.pickReaction(msgid, anchor) }
                 function replyTo(d) {
-                    Core.replyTo = { msgid: d.msgid, sender: d.sender, text: d.plain }
+                    Core.replyTo = { msgid: d.msgid, sender: d.sender, text: d.spoiler ? d.spoiler.concealed : d.plain }
                     composer.focusInput()
+                }
+                // Show the spoilers of a line, until the conversation is left.
+                function reveal(i) {
+                    const d = JSON.parse(model.get(i).j)
+                    d.revealed = true
+                    model.setProperty(i, "j", JSON.stringify(d))
+                }
+                function follow(link, i) {
+                    if (link === "spoiler:")
+                        reveal(i)
+                    else
+                        Core.openLink(link)
                 }
 
                 // Selection that can span lines: anchor and end as {index, pos}.
@@ -388,7 +403,7 @@ Item {
                         const item = itemAtIndex(i)
                         const d = JSON.parse(model.get(i).j)
                         if (item && item.hidden) continue
-                        let t = item && item.selectable() ? item.selectable().selectedText : d.plain
+                        let t = item && item.selectable() ? item.selectedText() : d.plain
                         // Whole lines in a multi-line copy keep who said them.
                         const whole = o[0].index !== o[1].index && (i !== o[0].index || o[0].pos === 0)
                         if (whole && item && item.cozyChat)
@@ -456,7 +471,7 @@ Item {
                     list.clearSelection()
                     if (h) {
                         const link = h.edit.linkAt(h.local.x, h.local.y)
-                        if (link) Core.openLink(link)
+                        if (link) list.follow(link, h.item.index)
                     }
                 }
                 onDoubleClicked: function (mouse) {

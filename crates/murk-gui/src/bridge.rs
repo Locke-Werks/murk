@@ -226,10 +226,26 @@ pub mod qobject {
         #[qinvokable]
         fn command_hints(self: &Controller, text: &QString) -> QString;
 
-        /// Which of `entries`, JSON `[{label, weight}]`, match what was typed in the
-        /// palette: JSON array of `[index, score]`, in the order given.
+        /// What the palette offers for what was typed, best first: JSON
+        /// `[{id, title, hint, kind}]`. The id is `buffer:<index>` or one of
+        /// murk-shared's actions.
         #[qinvokable]
-        fn palette_hits(self: &Controller, query: &QString, entries: &QString) -> QString;
+        fn palette(self: &Controller, query: &QString) -> QString;
+
+        /// Write the settings without any secret to a file. JSON `{leftOut}` or
+        /// `{error}`.
+        #[qinvokable]
+        fn export_settings(self: &Controller, file: &QString) -> QString;
+
+        /// Read a settings file without doing anything it says. JSON
+        /// `{changes: [{id, title, from, to, notes}], leftOut}` or `{error}`.
+        #[qinvokable]
+        fn read_settings(self: Pin<&mut Controller>, file: &QString) -> QString;
+
+        /// Carry out those of the changes read last whose ids are in a JSON array.
+        /// Returns an error, or nothing.
+        #[qinvokable]
+        fn import_settings(self: Pin<&mut Controller>, ids: &QString) -> QString;
 
         /// The links in a message that get a preview card: JSON array.
         #[qinvokable]
@@ -290,13 +306,13 @@ pub mod qobject {
     impl cxx_qt::Threading for Controller {}
 }
 
-use crate::view;
+use crate::{transfer, view};
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::QString;
 use murk_client::App;
 use murk_core::{ConnState, Engine, Event};
 use murk_shared::rows::Shown;
-use murk_shared::{commands, jump, text};
+use murk_shared::{commands, compose, text};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::time::SystemTime;
@@ -330,6 +346,8 @@ pub struct ControllerRust {
     dirty: Vec<String>,
     previewer: Option<murk_media::Previewer>,
     next_upload: i32,
+    /// A settings file that was read and waits for a yes.
+    import: Option<murk_config::Import>,
 }
 
 impl ControllerRust {
@@ -1013,11 +1031,7 @@ impl qobject::Controller {
     }
 
     pub fn preview_html(&self, text: &QString) -> QString {
-        let text = text.to_string();
-        if text.starts_with('/') || !text::has_formatting(&text) {
-            return QString::default();
-        }
-        QString::from(crate::html::styled(&text).replace('\n', "<br>").as_str())
+        qs(&view::preview(&text.to_string()))
     }
 
     pub fn whois(mut self: Pin<&mut Self>, nick: &QString) {
@@ -1195,7 +1209,7 @@ impl qobject::Controller {
             .unwrap_or_default();
         let ranges: Vec<_> = crate::spell::check(&text)
             .into_iter()
-            .filter(|&(s, l)| !crate::spell::ignorable(&text, s, l, &nicks))
+            .filter(|&(s, l)| !compose::ignorable(&text, s, l, &nicks))
             .map(|(s, l)| serde_json::json!([s, l]))
             .collect();
         json_str(&ranges.into())
@@ -1297,10 +1311,50 @@ impl qobject::Controller {
         json_str(&serde_json::json!(hints))
     }
 
-    pub fn palette_hits(&self, query: &QString, entries: &QString) -> QString {
-        let entries: Vec<jump::Entry> =
-            serde_json::from_str(&entries.to_string()).unwrap_or_default();
-        json_str(&serde_json::json!(jump::hits(&query.to_string(), &entries)))
+    pub fn palette(&self, query: &QString) -> QString {
+        let Some(app) = &self.app else {
+            return qs("[]");
+        };
+        let commands = self.all_commands();
+        json_str(&view::palette(app, &commands, &query.to_string()))
+    }
+
+    pub fn export_settings(&self, file: &QString) -> QString {
+        let file = PathBuf::from(local_path(&file.to_string()));
+        let done = match &self.app {
+            Some(app) => transfer::export(app, &file),
+            None => Err("Not ready".into()),
+        };
+        json_str(&match done {
+            Ok(left_out) => serde_json::json!({ "leftOut": left_out }),
+            Err(e) => serde_json::json!({ "error": e }),
+        })
+    }
+
+    pub fn read_settings(mut self: Pin<&mut Self>, file: &QString) -> QString {
+        let file = PathBuf::from(local_path(&file.to_string()));
+        let import = match &self.app {
+            Some(app) => transfer::read(app, &file),
+            None => Err("Not ready".into()),
+        };
+        let shown = json_str(&transfer::shown(&import));
+        self.as_mut().rust_mut().get_mut().import = import.ok();
+        shown
+    }
+
+    pub fn import_settings(mut self: Pin<&mut Self>, ids: &QString) -> QString {
+        let ids: Vec<String> = serde_json::from_str(&ids.to_string()).unwrap_or_default();
+        let Some(import) = self.as_mut().rust_mut().get_mut().import.take() else {
+            return qs("No settings file was read");
+        };
+        let Some(app) = self.as_mut().app_mut() else {
+            return qs("Not ready");
+        };
+        let done = transfer::apply(app, &import, &ids);
+        let s = json_str(&settings_json(app));
+        self.as_mut().set_settings(s);
+        self.refresh();
+        qs(&done.err().unwrap_or_default())
     }
 
     pub fn links(&self, text: &QString) -> QString {

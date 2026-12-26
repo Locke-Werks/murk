@@ -119,6 +119,51 @@ async fn server_rows_read_as_a_log() {
 }
 
 #[tokio::test]
+async fn spoilers_and_parties() {
+    let (mut r, _, mut s) = full().await;
+    s.say("@time=2024-05-04T12:00:00Z :Zoe!u@h PRIVMSG #a :||\u{1f389} *x* http://x.org/|| ok")
+        .await;
+    s.say(":Zoe!u@h PRIVMSG #a :Party!").await;
+    r.sync(&mut s).await;
+    let a = r
+        .app
+        .buffers
+        .iter()
+        .position(|b| b.name.as_deref() == Some("#a"));
+    let b = &r.app.buffers[a.unwrap()];
+    let i = b.lines.iter().position(|l| l.text.contains("||")).unwrap();
+    let v = view::line(b, i, "murk");
+    let spoiler = &v["spoiler"];
+    assert_eq!(spoiler["concealed"], "[spoiler] ok");
+    assert_eq!(spoiler["plain"], "\u{1f389} x http://x.org/ ok");
+    assert_eq!(spoiler["masked"], "\u{1f389}");
+    let link = "href=\"http://x.org/\"";
+    assert!(spoiler["body"].as_str().unwrap().contains(link));
+    assert!(!v["body"].as_str().unwrap().contains(link));
+    assert_eq!(v["plain"], "||\u{1f389} *x* http://x.org/|| ok");
+    let party = view::line(b, b.lines.len() - 1, "murk");
+    assert_eq!(party["celebrate"], true);
+    assert!(party.get("spoiler").is_none());
+}
+
+#[tokio::test]
+async fn the_palette_runs_what_was_typed() {
+    let (r, a, _s) = full().await;
+    let app = &r.app;
+    let all = view::palette(app, &[], "/join #x ");
+    assert_eq!(
+        all.to_string(),
+        r##"[{"hint":"command","id":"/join #x","kind":"run","title":"Run /join #x"}]"##
+    );
+    let found = view::palette(app, &[], "#a");
+    assert_eq!(found[0]["id"], format!("buffer:{a}"));
+    assert_eq!(found[0]["kind"], "channel");
+    assert_eq!(view::palette(app, &[], "paper")[0]["id"], "theme:paper");
+    assert_eq!(view::preview("*a*\n<b>").matches("<br>").count(), 1);
+    assert_eq!(view::preview("a"), "");
+}
+
+#[tokio::test]
 async fn days() {
     let (mut r, a, _s) = full().await;
     let day = Duration::from_secs(86400);

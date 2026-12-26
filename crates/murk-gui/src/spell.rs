@@ -245,39 +245,6 @@ pub fn words(text: &str) -> Vec<(String, usize, usize)> {
     out
 }
 
-/// Spans the checker should not judge: commands, URLs, channels, nicks, and
-/// anything with digits or inner capitals (handles, code, acronyms).
-pub fn ignorable(text: &str, start: usize, len: usize, nicks: &[String]) -> bool {
-    let units: Vec<u16> = text.encode_utf16().collect();
-    let Some(word) = units.get(start..start + len).map(String::from_utf16_lossy) else {
-        return true;
-    };
-    // The whole whitespace-delimited token the word sits in.
-    let mut a = start;
-    while a > 0 && !char::from_u32(units[a - 1] as u32).is_some_and(char::is_whitespace) {
-        a -= 1;
-    }
-    let mut b = start + len;
-    while b < units.len() && !char::from_u32(units[b] as u32).is_some_and(char::is_whitespace) {
-        b += 1;
-    }
-    let token = String::from_utf16_lossy(&units[a..b]);
-    if a == 0 && token.starts_with('/') {
-        return true;
-    }
-    if token.contains("://")
-        || token.starts_with(['#', '@', ':'])
-        || token.contains('.') && token.len() > 4
-    {
-        return true;
-    }
-    if word.chars().skip(1).any(char::is_uppercase) || token.chars().any(|c| c.is_ascii_digit()) {
-        return true;
-    }
-    let lower = word.to_lowercase();
-    nicks.iter().any(|n| n.to_lowercase() == lower)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -296,18 +263,5 @@ mod tests {
         let r = check("this is teh best");
         assert_eq!(r, vec![(8, 3)]);
         assert!(suggest("teh").iter().any(|s| s == "the"));
-    }
-
-    #[test]
-    fn ignores_irc_things() {
-        let nicks = vec!["Alice".to_string()];
-        let t = "/join #rustlang see https://exmaple.com alice iPhone x86 typo";
-        let at = |w: &str| (t.find(w).unwrap(), w.len());
-        for w in ["join", "rustlang", "exmaple", "alice", "iPhone", "x"] {
-            let (s, l) = at(w);
-            assert!(ignorable(t, s, l, &nicks), "{w} should be ignored");
-        }
-        let (s, l) = at("typo");
-        assert!(!ignorable(t, s, l, &nicks));
     }
 }

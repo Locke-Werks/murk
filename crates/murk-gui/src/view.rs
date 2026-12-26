@@ -3,8 +3,11 @@
 
 use crate::html;
 use murk_client::{App, Buffer};
+use murk_shared::actions::{self, Found};
+use murk_shared::commands::Command;
 use murk_shared::rows::{self, Shown};
-use murk_shared::{list, log};
+use murk_shared::text::{self, Piece};
+use murk_shared::{compose, jump, list, log};
 use serde_json::{Value, json};
 
 #[derive(Default)]
@@ -21,13 +24,72 @@ pub struct Changes {
 /// The view object for `b.lines[i]`.
 pub fn line(b: &Buffer, i: usize, me: &str) -> Value {
     let row = rows::row(b, i, me);
-    let mut body = html::render(&row.body);
-    if row.log && !row.sender.is_empty() {
-        body = format!("<b>{}</b>&nbsp; {body}", html::escape(&row.sender));
-    }
+    let whole = |body: String| match row.log && !row.sender.is_empty() {
+        true => format!("<b>{}</b>&nbsp; {body}", html::escape(&row.sender)),
+        false => body,
+    };
     let mut v = json!(row);
-    v["body"] = body.into();
+    if rows::celebrates(&row) {
+        v["celebrate"] = true.into();
+    }
+    let runs = text::spoilers(row.body.clone());
+    if runs.iter().any(|r| r.spoiler) {
+        let (covered, masked) = html::cover(&runs);
+        v["body"] = whole(covered).into();
+        v["spoiler"] = json!({
+            // For when it was clicked.
+            "body": whole(html::render(&runs)),
+            "plain": runs.iter().flat_map(|r| &r.pieces).map(Piece::text).collect::<String>(),
+            // To quote it, and to look for links.
+            "concealed": text::conceal(&b.lines[i].text),
+            "masked": masked,
+        });
+    } else {
+        v["body"] = whole(html::render(&row.body)).into();
+    }
     v
+}
+
+/// The message being written as it will look, or nothing if that is no different.
+pub fn preview(text: &str) -> String {
+    let lines = compose::preview(text).unwrap_or_default();
+    let lines: Vec<String> = lines.iter().map(|l| html::render(l)).collect();
+    lines.join("<br>")
+}
+
+/// What the palette offers for what was typed: `[{id, title, hint, kind}]`.
+pub fn palette(app: &App, commands: &[Command], query: &str) -> Value {
+    if let Some(command) = actions::typed_command(query) {
+        let title = format!("Run {command}");
+        return json!([{ "id": command, "title": title, "hint": "command", "kind": "run" }]);
+    }
+    let talks = list::conversations(app);
+    let entries: Vec<jump::Entry> = talks
+        .iter()
+        .map(|c| jump::Entry {
+            label: c.name.clone(),
+            weight: jump::weight(&app.buffers[c.index]),
+        })
+        .collect();
+    let actions = actions::all(app, commands);
+    actions::find(query, &entries, &actions)
+        .into_iter()
+        .map(|f| match f {
+            Found::Action(i) => {
+                let a = &actions[i];
+                json!({ "id": a.id, "title": a.title, "hint": a.hint, "kind": "action" })
+            }
+            Found::Conversation(i) => {
+                let c = &talks[i];
+                let (kind, hint) = match (c.server, c.channel) {
+                    (true, _) => ("server", "network"),
+                    (_, true) => ("channel", c.network.as_str()),
+                    _ => ("query", c.network.as_str()),
+                };
+                json!({ "id": format!("buffer:{}", c.index), "title": c.name, "hint": hint, "kind": kind })
+            }
+        })
+        .collect()
 }
 
 pub fn changes(app: &App, prev: &Shown, dirty: &[String]) -> (Shown, Changes) {
