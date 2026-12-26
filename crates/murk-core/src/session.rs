@@ -1105,7 +1105,7 @@ impl Session {
                     }
                     return out;
                 }
-                for chunk in split_message(&text, self.max_text_len(&target)) {
+                for chunk in self.state.split_text(&target, &text, false) {
                     let body = if action {
                         ctcp::encode("ACTION", &chunk)
                     } else {
@@ -1124,7 +1124,7 @@ impl Session {
                 }
             }
             Command::Notice { target, text } => {
-                for chunk in split_message(&text, self.max_text_len(&target)) {
+                for chunk in self.state.split_text(&target, &text, false) {
                     out.send.push(msg("NOTICE", &[&target, &chunk]));
                     if !self.state.has_cap("echo-message") {
                         out.events.push(Event::Line(self.local_line(
@@ -1233,7 +1233,7 @@ impl Session {
                 msgid,
                 text,
             } => {
-                for chunk in split_message(&text, self.max_text_len(&target).saturating_sub(64)) {
+                for chunk in self.state.split_text(&target, &text, true) {
                     out.send.push(
                         msg("PRIVMSG", &[&target, &chunk])
                             .with_tag("+draft/reply", Some(msgid.clone())),
@@ -1264,16 +1264,6 @@ impl Session {
             history: false,
             reply_to: None,
         }
-    }
-
-    /// Room left for text once the server prepends `:nick!user@host PRIVMSG target :`.
-    fn max_text_len(&self, target: &str) -> usize {
-        // Hostmask length is unknown until WHO; assume a generous 63-byte host and 10-byte user.
-        let overhead =
-            1 + self.state.nick.len() + 1 + 10 + 1 + 63 + " PRIVMSG ".len() + target.len() + 2;
-        murk_proto::message::MAX_BODY_LEN
-            .saturating_sub(overhead)
-            .max(64)
     }
 }
 

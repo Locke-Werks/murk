@@ -13,7 +13,7 @@ pub use upkeep::{Deleted, Limit, Size};
 use murk_core::session::contains_any;
 use murk_core::{Line, LineKind};
 use rusqlite::functions::FunctionFlags;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::cell::Cell;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -262,6 +262,21 @@ impl Store {
             ],
         )?;
         Ok((n == 1).then(|| self.conn.last_insert_rowid()))
+    }
+
+    /// `insert`, and in the same step remove the unsent messages `done`, which this line
+    /// shows to have arrived. On an error neither is done.
+    pub fn insert_sent(&self, network: &str, line: &Line, done: &[i64]) -> Result<Option<i64>> {
+        if done.is_empty() {
+            return self.insert(network, line);
+        }
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let id = self.insert(network, line)?;
+        for row in done {
+            self.remove_unsent(*row)?;
+        }
+        tx.commit()?;
+        Ok(id)
     }
 
     /// Up to `limit` lines that sort before the line `before_id` (or the newest),

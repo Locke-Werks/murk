@@ -60,6 +60,23 @@ impl NetworkState {
         self.caps.contains(cap)
     }
 
+    /// The lines a message to `target` is sent as. One that answers another needs room
+    /// for the tag that says so.
+    pub fn split_text(&self, target: &str, text: &str, reply: bool) -> Vec<String> {
+        let tag = if reply { 64 } else { 0 };
+        let max = self.max_text_len(target).saturating_sub(tag);
+        crate::session::split_message(text, max)
+    }
+
+    /// Room left for text once the server prepends `:nick!user@host PRIVMSG target :`.
+    fn max_text_len(&self, target: &str) -> usize {
+        // Hostmask length is unknown until WHO; assume a generous 63-byte host and 10-byte user.
+        let overhead = 1 + self.nick.len() + 1 + 10 + 1 + 63 + " PRIVMSG ".len() + target.len() + 2;
+        murk_proto::message::MAX_BODY_LEN
+            .saturating_sub(overhead)
+            .max(64)
+    }
+
     pub fn channel(&self, name: &str) -> Option<&Channel> {
         self.channels.get(&self.fold(name))
     }

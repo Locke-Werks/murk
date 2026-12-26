@@ -660,3 +660,50 @@ fn two_programs_can_open_a_new_log_at_once() {
         }
     });
 }
+
+#[test]
+fn a_line_and_the_message_it_completes_change_places_at_once() {
+    let dir = Dir::new();
+    let s = Store::open(dir.log()).unwrap();
+    let add = |text: &str| {
+        let unsent = Unsent {
+            id: 0,
+            target: "#a".into(),
+            text: text.into(),
+            action: false,
+            reply_to: None,
+            time: at(1),
+            held: true,
+            in_doubt: true,
+        };
+        s.add_unsent("net", &unsent).unwrap()
+    };
+    let kept = || -> Vec<String> {
+        let rows = s.unsent("net").unwrap();
+        rows.into_iter().map(|u| u.text).collect()
+    };
+    let logged = || s.page("net", "#a", None, 10).unwrap().len();
+    let (one, two, three) = (add("one"), add("two"), add("three"));
+
+    let l = line("#a", "two", 5, Some("x"));
+    assert!(s.insert_sent("net", &l, &[one, two]).unwrap().is_some());
+    assert_eq!((kept(), logged()), (vec!["three".to_string()], 1));
+
+    // Neither happens when one of them cannot.
+    let db = Connection::open(dir.log()).unwrap();
+    for (what, table) in [("INSERT", "messages"), ("DELETE", "unsent")] {
+        db.execute_batch(&format!(
+            "CREATE TRIGGER no BEFORE {what} ON {table} BEGIN SELECT raise(ABORT, 'no'); END;"
+        ))
+        .unwrap();
+        let l = line("#a", "three", 6, Some("y"));
+        assert!(s.insert_sent("net", &l, &[three]).is_err());
+        assert_eq!((kept(), logged()), (vec!["three".to_string()], 1));
+        db.execute_batch("DROP TRIGGER no").unwrap();
+    }
+
+    // A line that is there already settles the message as well.
+    let l = line("#a", "two", 5, Some("x"));
+    assert!(s.insert_sent("net", &l, &[three]).unwrap().is_none());
+    assert_eq!((kept(), logged()), (Vec::new(), 1));
+}

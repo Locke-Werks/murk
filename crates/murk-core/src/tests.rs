@@ -265,6 +265,32 @@ fn split_respects_utf8_and_spaces() {
 }
 
 #[test]
+fn a_message_is_sent_as_the_lines_it_is_split_into() {
+    let mut s = session();
+    register(&mut s);
+    let text = format!("{}\nend", "some words ".repeat(100));
+    for reply in [false, true] {
+        let (target, text) = ("#a".to_string(), text.clone());
+        let lines = s.state.split_text(&target, &text, reply);
+        assert!(lines.len() > 3);
+        let out = s.command(match reply {
+            true => Command::Reply {
+                target,
+                msgid: "x".into(),
+                text,
+            },
+            false => Command::Say {
+                target,
+                text,
+                action: false,
+            },
+        });
+        let sent: Vec<&str> = out.send.iter().filter_map(|m| m.param(1)).collect();
+        assert_eq!(sent, lines);
+    }
+}
+
+#[test]
 fn history_batch_marks_lines() {
     let mut s = session();
     register(&mut s);

@@ -3,6 +3,7 @@
 
 use super::App;
 use super::catchup::is_channel;
+use super::echo::Awaited;
 use murk_core::{Command, LineKind, NetworkId, Refusal};
 use murk_store::Unsent;
 use std::borrow::Cow;
@@ -54,7 +55,7 @@ pub struct Queued {
 pub enum Delivery {
     /// In `App::outbox`, or waiting for its turn on the way out.
     Waiting,
-    /// On its way. It stays so on servers that do not confirm messages.
+    /// On its way. It stays so on servers that neither confirm nor repeat messages.
     Sent,
     /// The server passed it on.
     Confirmed { msgid: Option<String> },
@@ -66,15 +67,20 @@ pub enum Delivery {
 pub(super) struct Sent {
     message: Queued,
     /// The server will say whether it got it.
-    confirms: bool,
+    pub(super) confirms: bool,
     /// The engine has handed it to the system. Until then it waits for its turn.
-    written: bool,
+    pub(super) written: bool,
+    /// What the server has not repeated yet, if it repeats messages. Until then the
+    /// message is not in the log.
+    pub(super) echo: Option<Awaited>,
+    /// msgid of the last line that was recognised as one of this message.
+    pub(super) repeated: Option<String>,
     /// The label or `send_tracked` tells whose answer a refusal is.
     tracked: bool,
     /// Calls of `App::tick` it has waited through.
     ticks: u8,
     at: SystemTime,
-    delivery: Delivery,
+    pub(super) delivery: Delivery,
     /// How many lines it was sent as. Each of them may be refused.
     lines: u32,
 }
@@ -102,6 +108,21 @@ impl MoreRefusals {
 impl Sent {
     pub(super) fn is_for(&self, network: NetworkId) -> bool {
         self.message.network == network
+    }
+
+    /// Its lines are in the log, or never will be. Returns the row that kept it.
+    pub(super) fn settle(&mut self) -> Option<i64> {
+        self.echo = None;
+        if self.delivery == Delivery::Sent {
+            let msgid = self.repeated.clone();
+            self.delivery = Delivery::Confirmed { msgid };
+        }
+        self.message.stored.take()
+    }
+
+    /// Whether it may have arrived or not, should the connection end now.
+    fn is_open(&self) -> bool {
+        self.echo.is_some() && self.delivery == Delivery::Sent
     }
 }
 
@@ -321,7 +342,7 @@ impl App {
         }
         self.outbox = waiting;
         let mut leaving = std::mem::take(&mut self.sent);
-        for s in leaving.iter_mut().filter(|s| !s.written) {
+        for s in leaving.iter_mut().filter(|s| !s.written || s.is_open()) {
             self.keep(&mut s.message, true, true);
         }
         self.sent = leaving;
@@ -425,11 +446,13 @@ impl App {
             s.written = true;
             s.lines = lines;
             s.at = SystemTime::now();
-            if !s.confirms {
-                let mut done = s.message.clone();
-                s.message.stored = None;
-                self.forget_stored(&mut done);
-            }
+            let done = match &s.echo {
+                // Our own line of it is there already.
+                None => s.message.stored.take(),
+                Some(e) if e.is_done() && (!s.confirms || lines == 0) => s.settle(),
+                Some(_) => None,
+            };
+            self.remove_rows(done.into_iter().collect());
         }
     }
 
@@ -469,7 +492,21 @@ impl App {
         let Some(i) = self.sent.iter().position(mine) else {
             return;
         };
-        let mut q = self.sent.remove(i).message;
+        let sent = self.sent.remove(i);
+        let left = rest.split('\n').filter(|l| !l.is_empty()).count();
+        let unwritten = left + usize::from(torn.is_some());
+        // Lines of it that were written, and that nobody has seen since.
+        let begun = started || torn.is_some();
+        let echo = sent.echo.as_ref().filter(|_| begun);
+        let open = echo.and_then(|e| e.open_text(unwritten));
+        // Nobody looks into the outbox: the conversation tells it, once.
+        let only_told =
+            sent.echo.is_some() && !sent.tracked && !self.options.quiet_outbox && !self.quit;
+        let torn = match (open, torn) {
+            (Some(o), Some(t)) => Some(format!("{o}\n{t}")),
+            (o, t) => o.or(t),
+        };
+        let mut q = sent.message;
         let target = q.target.clone();
         if q.private {
             return self.park(q);
@@ -493,7 +530,9 @@ impl App {
             if !self.options.quiet_outbox && !self.quit {
                 self.forget_stored(&mut part);
             }
-            self.put_back(part);
+            if !only_told {
+                self.put_back(part);
+            }
         }
         if !rest.is_empty() {
             let note = format!("This will be sent after reconnecting: {}", readable(&rest));
@@ -602,8 +641,8 @@ impl App {
             self.engine.send(network, cmd);
             return;
         }
-        // Until it is written, a program that is killed leaves it in the log as a
-        // message that may have arrived.
+        // Until it is written, or repeated where the server does that, a program that is
+        // killed leaves it in the log as a message that may have arrived.
         if self.options.keep_unsent || q.stored.is_some() {
             self.keep(&mut q, true, true);
         }
@@ -611,6 +650,7 @@ impl App {
             && self.engine.with_state(network, |s| {
                 s.has_cap("labeled-response") && s.has_cap("echo-message")
             }) == Some(true);
+        let echo = self.engine.with_state(network, |s| Awaited::new(s, &cmd));
         let cmd = match track {
             true => Command::Labeled {
                 label: label(q.id),
@@ -624,7 +664,7 @@ impl App {
         };
         self.engine.send(network, cmd);
         if self.sent.len() >= REMEMBERED
-            && let Some(old) = self.sent.iter().position(|s| s.written)
+            && let Some(old) = self.sent.iter().position(|s| s.written && s.echo.is_none())
         {
             let mut old = self.sent.remove(old);
             self.forget_stored(&mut old.message);
@@ -633,6 +673,8 @@ impl App {
             message: q,
             confirms,
             written: false,
+            echo: echo.flatten(),
+            repeated: None,
             tracked: track,
             ticks: 0,
             at: SystemTime::now(),
@@ -645,9 +687,14 @@ impl App {
         let mine = |s: &&mut Sent| s.message.network == network && label(s.message.id) == name;
         if let Some(s) = self.sent.iter_mut().find(mine) {
             s.delivery = Delivery::Confirmed { msgid };
-            let mut done = s.message.clone();
-            s.message.stored = None;
-            self.forget_stored(&mut done);
+            let done = match &mut s.echo {
+                Some(e) if !e.is_done() => {
+                    e.wait_for_line();
+                    None
+                }
+                _ => s.settle(),
+            };
+            self.remove_rows(done.into_iter().collect());
         }
     }
 
@@ -672,8 +719,8 @@ impl App {
         // Behind the one being written, nothing has reached the server.
         let writing = |s: &Sent| s.message.network == network && !s.written;
         let writing = self.sent.iter().find(|s| writing(s)).map(|s| s.message.id);
-        let at = self.sent.iter().rposition(|s| {
-            s.tracked
+        let fits = |s: &Sent| {
+            (s.tracked || s.echo.is_some())
                 && (s.written || name.is_some() || writing == Some(s.message.id))
                 && s.message.network == network
                 && s.delivery == Delivery::Sent
@@ -685,16 +732,36 @@ impl App {
                             && s.at.elapsed().is_ok_and(|d| d < JUST_NOW)
                     }
                 }
-        });
+        };
+        // A server that repeats messages answers them in order, with one or the other.
+        let next = |s: &Sent| s.echo.as_ref().is_some_and(|e| !e.may_be_changed());
+        let mut sent = self.sent.iter();
+        let at = sent
+            .position(|s| fits(s) && next(s))
+            .or_else(|| self.sent.iter().rposition(fits));
         if let Some(i) = at {
+            if !self.sent[i].tracked {
+                // The conversation has the refusal, and nobody looks into the outbox.
+                // What is still to be written goes its way.
+                let s = &mut self.sent[i];
+                if let Some(e) = &mut s.echo {
+                    e.refuse_one();
+                    if e.is_done() && s.written {
+                        let mut gone = self.sent.remove(i);
+                        self.forget_stored(&mut gone.message);
+                    }
+                }
+                return;
+            }
             let sent = self.sent.remove(i);
             let mut q = sent.message;
-            if name.is_none() && (sent.lines > 1 || !sent.written) {
+            let repeated = sent.echo.map_or(0, |e| e.repeated() as u32);
+            if name.is_none() && (sent.lines > repeated + 1 || !sent.written) {
                 self.more_refusals.push(MoreRefusals {
                     network,
                     target: q.target.clone(),
                     id: q.id,
-                    had: 1,
+                    had: 1 + repeated,
                     lines: sent.written.then(|| (sent.lines, SystemTime::now())),
                 });
             }
@@ -704,22 +771,47 @@ impl App {
         }
     }
 
-    /// Messages the server never confirmed before the connection ended may be lost
-    /// or not. Whoever wrote them decides. The engine still reports the ones it has
-    /// not written.
+    /// Messages the server neither confirmed nor repeated before the connection ended
+    /// may be lost or not. Whoever wrote them decides. The engine still reports the ones
+    /// it has not written.
     pub(super) fn unconfirmed(&mut self, network: NetworkId) {
         self.more_refusals.retain(|m| m.network != network);
-        let open = |s: &Sent| {
-            let unanswered = s.written && s.confirms && s.delivery == Delivery::Sent;
-            unanswered && s.message.network == network
+        self.unrepeated(network);
+    }
+
+    pub(super) fn in_doubt(&mut self, sent: Sent) {
+        let open = sent.is_open();
+        let mut q = sent.message;
+        if !open {
+            return self.forget_stored(&mut q);
+        }
+        // Of a long message, only what did not come back.
+        if let Some(e) = sent.echo.filter(|e| e.repeated() > 0)
+            && let Some(text) = e.open_text(0)
+        {
+            q.text = text;
+            q.reply_to = None;
+        }
+        q.expired = true;
+        q.in_doubt = true;
+        let text = match q.private {
+            true => format!(
+                "The message to {} may not have arrived. It may hold a password, so it is not repeated here.",
+                q.target
+            ),
+            false => format!("This may not have arrived: {}", readable(&q.text)),
         };
-        let (lost, kept) = std::mem::take(&mut self.sent).into_iter().partition(open);
-        self.sent = kept;
-        for s in lost {
-            let mut q = s.message;
-            q.expired = true;
-            q.in_doubt = true;
-            self.enqueue(q);
+        self.note(q.network, &q.target.clone(), &text);
+        if self.options.quiet_outbox {
+            self.put_back(q);
+        } else if self.quit {
+            // Nobody reads the note any more; the next start says it again.
+            self.keep(&mut q, true, true);
+        } else {
+            self.forget_stored(&mut q);
+            if sent.tracked {
+                self.put_back(q);
+            }
         }
     }
 
@@ -853,6 +945,8 @@ impl App {
         for s in self.sent.iter_mut().filter(|s| gone(&s.message)) {
             // The number of a deleted row may be given to another message.
             s.message.stored = None;
+            // Nor does it come back as one in doubt.
+            s.echo = None;
         }
     }
 

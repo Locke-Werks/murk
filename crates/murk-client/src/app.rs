@@ -5,6 +5,7 @@ use murk_config::{Config, NoSecrets, Secrets};
 mod backlog;
 mod catchup;
 mod deleting;
+mod echo;
 mod lifecycle;
 mod options;
 mod outbox;
@@ -333,6 +334,8 @@ pub struct App {
     pub outbox: Vec<Queued>,
     /// Messages on their way or lately arrived.
     sent: Vec<outbox::Sent>,
+    /// Rows of kept messages that the line being added completes.
+    settling: Vec<i64>,
     catching: catchup::Catching,
     /// Channels we are invited to. The front end empties this.
     pub invites: Vec<Invite>,
@@ -412,6 +415,7 @@ impl App {
             host: Host::default(),
             options: Options::default(),
             sent: Vec::new(),
+            settling: Vec::new(),
             catching: Default::default(),
             invites: Vec::new(),
             certificates: HashMap::new(),
@@ -973,7 +977,13 @@ impl App {
                     self.buffers[i].typing.remove(&nick);
                 }
             }
-            Event::Line(line) => self.add_line(line),
+            Event::Line(line) => {
+                self.settling = self.echoed(&line);
+                self.add_line(line);
+                // Left over when the line does not go into the log.
+                let rows = std::mem::take(&mut self.settling);
+                self.remove_rows(rows);
+            }
             Event::Raw {
                 network,
                 msg,
@@ -1212,7 +1222,13 @@ impl App {
         }
         let to_log = masked.as_ref().unwrap_or(&line);
         // Already logged means a replay of something we have seen.
-        self.adding = match self.store.as_ref().map(|s| s.insert(&net, to_log)) {
+        let done = match &self.store {
+            // If this fails, the message stays kept.
+            Some(_) => std::mem::take(&mut self.settling),
+            None => Vec::new(),
+        };
+        let store = self.store.as_ref();
+        self.adding = match store.map(|s| s.insert_sent(&net, to_log, &done)) {
             Some(Ok(None)) => return,
             Some(Ok(id)) => id,
             _ => {
@@ -1881,6 +1897,7 @@ impl App {
         self.apply_hidden_words();
         self.expire_queued();
         self.show_waiting();
+        self.settle_arrived();
         self.tell_retry();
         self.catch_up_tick();
         for (_, msg) in self.transfers.poll() {
