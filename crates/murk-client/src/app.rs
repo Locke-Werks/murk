@@ -3,6 +3,7 @@
 use crate::editor::Editor;
 use murk_config::{Config, NoSecrets, Secrets};
 use murk_core::input::{self, Action, CommandEq};
+use murk_core::session::contains_word;
 use murk_core::{Command, ConnState, Engine, Event, Line, LineKind, NetworkId, Pacing};
 use murk_store::Store;
 use std::collections::{HashMap, VecDeque};
@@ -1020,13 +1021,13 @@ impl App {
                 LineKind::Privmsg | LineKind::Notice | LineKind::Action
             )
         {
-            let lower = line.text.to_lowercase();
+            let lower = murk_proto::format::strip(&line.text).to_lowercase();
             line.highlight = self
                 .config
                 .ui
                 .highlights
                 .iter()
-                .any(|w| !w.is_empty() && lower.contains(&w.to_lowercase()));
+                .any(|w| !w.is_empty() && contains_word(&lower, &w.to_lowercase()));
         }
         // Already logged means a replay of something we have seen.
         if let Some(store) = &self.store

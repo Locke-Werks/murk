@@ -1132,7 +1132,9 @@ fn user_host(m: &Message) -> (Option<String>, Option<String>) {
     }
 }
 
-fn contains_word(hay: &str, word: &str) -> bool {
+/// Whether `word` stands on its own in `hay`: not inside a longer word or nick.
+/// Both are expected in the same case and without formatting codes.
+pub fn contains_word(hay: &str, word: &str) -> bool {
     let is_word = |c: char| c.is_alphanumeric() || "_-[]\\`^{}|".contains(c);
     hay.match_indices(word).any(|(i, _)| {
         let before = hay[..i].chars().next_back();
