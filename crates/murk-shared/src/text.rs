@@ -1,6 +1,8 @@
 //! Nick colours, initials, links and formatted message text.
 
+use crate::themes::{Color, Theme, contrast};
 use murk_proto::format::{self, Style};
+use std::ops::Range;
 
 /// The colour of our own nick.
 pub const OWN: &str = "#89b4fa";
@@ -10,12 +12,76 @@ const NICK_PALETTE: [&str; 12] = [
     "#94e2d5", "#89dceb", "#74c7ec", "#b4befe",
 ];
 
-/// Stable per-nick color, FNV-1a so it survives restarts.
-pub fn nick_color(nick: &str) -> &'static str {
-    let h = nick.to_lowercase().bytes().fold(0x811c_9dc5u32, |h, b| {
+/// FNV-1a, so that what is picked by it survives restarts.
+fn nick_hash(nick: &str) -> usize {
+    nick.to_lowercase().bytes().fold(0x811c_9dc5u32, |h, b| {
         (h ^ b as u32).wrapping_mul(0x0100_0193)
-    });
-    NICK_PALETTE[h as usize % NICK_PALETTE.len()]
+    }) as usize
+}
+
+/// Stable per-nick color.
+pub fn nick_color(nick: &str) -> &'static str {
+    NICK_PALETTE[nick_hash(nick) % NICK_PALETTE.len()]
+}
+
+/// The least contrast between a nick and the background of its theme.
+pub const NICK_CONTRAST: f64 = 5.0;
+
+/// Like `nick_color`, with three tones of each colour, so that fewer people share
+/// one, and readable on the background of `theme`.
+pub fn nick_tone(nick: &str, theme: &Theme) -> Color {
+    let hash = nick_hash(nick);
+    let n = NICK_PALETTE.len();
+    let base = Color::parse(NICK_PALETTE[hash % n]).unwrap_or(theme.text);
+    let (h, s, l) = base.hsl();
+    let toned = match hash / n % 3 {
+        0 => base,
+        1 => Color::from_hsl(h, s * 0.7, l - 0.12),
+        _ => Color::from_hsl(h + 14.0, s * 0.62, l - 0.2),
+    };
+    readable(toned, theme.bg, NICK_CONTRAST)
+}
+
+/// `color`, made lighter or darker until its contrast with `bg` is at least `least`,
+/// or as far as that goes.
+pub fn readable(color: Color, bg: Color, least: f64) -> Color {
+    let (white, black) = (Color(0xff_ffff), Color(0));
+    let step = if contrast(white, bg) >= contrast(black, bg) {
+        0.01
+    } else {
+        -0.01
+    };
+    let (h, s, mut l) = color.hsl();
+    let mut out = color;
+    while contrast(out, bg) < least && (0.0..=1.0).contains(&l) {
+        l += step;
+        out = Color::from_hsl(h, s, l);
+    }
+    out
+}
+
+/// Two letters for a nick: the first and the last one of its letters, "Ty" for Tony.
+/// One when it has no more; without letters the same of its digits, and "?" when it
+/// is all symbols.
+pub fn initials(nick: &str) -> String {
+    // Some letters become two in the other case, which would be one too many here.
+    fn one(c: char, mut cased: impl Iterator<Item = char>) -> char {
+        match (cased.next(), cased.next()) {
+            (Some(x), None) => x,
+            _ => c,
+        }
+    }
+    let mut of: Vec<char> = nick.chars().filter(|c| c.is_alphabetic()).collect();
+    if of.is_empty() {
+        of = nick.chars().filter(|c| c.is_alphanumeric()).collect();
+    }
+    match of[..] {
+        [] => "?".into(),
+        [a] => one(a, a.to_uppercase()).into(),
+        [a, .., b] => [one(a, a.to_uppercase()), one(b, b.to_lowercase())]
+            .iter()
+            .collect(),
+    }
 }
 
 /// First letter-like character of a nick, skipping decoration like `_` and `[`.
@@ -123,10 +189,64 @@ fn split_links(text: &str, out: &mut Vec<Piece>) {
     }
 }
 
+/// The whitespace of the regular expressions some rules were first written with.
+pub(crate) fn is_space(c: char) -> bool {
+    (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}'
+}
+
+/// Where `text` has one of `words` standing on its own, by the rule that makes a
+/// message a mention: byte ranges in order, without overlaps. `text` is expected
+/// without formatting codes, such as `Row::plain`. For the words see `mention_words`.
+pub fn marks(text: &str, words: &[String]) -> Vec<Range<usize>> {
+    let lower = |c: char| c.to_lowercase();
+    // Lower case can take another number of bytes, so each one knows its character.
+    let mut hay = String::with_capacity(text.len());
+    let mut from: Vec<Range<usize>> = Vec::with_capacity(text.len());
+    for (i, c) in text.char_indices() {
+        hay.extend(lower(c));
+        from.resize(hay.len(), i..i + c.len_utf8());
+    }
+    let mut found: Vec<Range<usize>> = Vec::new();
+    for word in words.iter().filter(|w| !w.is_empty()) {
+        let word: String = word.chars().flat_map(lower).collect();
+        for (i, _) in hay.match_indices(&word) {
+            let end = i + word.len();
+            // With its neighbours, which decide whether it stands on its own.
+            let a = hay[..i].chars().next_back().map_or(0, char::len_utf8);
+            let b = hay[end..].chars().next().map_or(0, char::len_utf8);
+            if murk_core::session::contains_word(&hay[i - a..end + b], &word) {
+                found.push(from[i].start..from[end - 1].end);
+            }
+        }
+    }
+    found.sort_by_key(|r| (r.start, r.end));
+    let mut out: Vec<Range<usize>> = Vec::new();
+    for r in found {
+        match out.last_mut() {
+            Some(last) if r.start < last.end => last.end = last.end.max(r.end),
+            _ => out.push(r),
+        }
+    }
+    out
+}
+
+/// The words that make a message in conversation `idx` a mention: our nick there and
+/// the highlight words of the settings.
+pub fn mention_words(app: &murk_client::App, idx: usize) -> Vec<String> {
+    let nick = app
+        .buffers
+        .get(idx)
+        .and_then(|b| app.networks.get(&b.network))
+        .map(|n| n.nick.clone());
+    nick.into_iter()
+        .chain(app.config.ui.highlights.iter().cloned())
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
 /// The first two different links in a message, for preview cards.
 pub fn links(text: &str) -> Vec<String> {
-    // The whitespace of the regular expression this rule was first written with.
-    let space = |c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}';
+    let space = is_space;
     let mut out: Vec<String> = Vec::new();
     let mut rest = text;
     while out.len() < 2

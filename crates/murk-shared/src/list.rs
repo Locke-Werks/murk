@@ -104,6 +104,75 @@ pub fn pulse(lines: &VecDeque<Line>) -> Vec<u8> {
         .collect()
 }
 
+/// What `pulse` says, in words. Empty for an empty pulse: nothing for half an hour.
+///
+/// Its bins are two and a half minutes each. Empty ones at the end tell how long it has
+/// been quiet, once that is five minutes. Otherwise the last two bins decide: at least
+/// half of the full height, which is never less than three messages in one bin, is busy;
+/// no more than half of an earlier bin that was busy is slowing down.
+pub fn activity(pulse: &[u8]) -> &'static str {
+    const BUSY: u8 = 4;
+    let Some(last) = pulse.iter().rposition(|&n| n > 0) else {
+        return "";
+    };
+    match pulse.len() - 1 - last {
+        0 | 1 => {}
+        2 | 3 => return "quiet for five minutes",
+        4..=7 => return "quiet for ten minutes",
+        _ => return "quiet for twenty minutes",
+    }
+    let (earlier, recent) = pulse.split_at(pulse.len().saturating_sub(2));
+    let top = |bins: &[u8]| bins.iter().copied().max().unwrap_or(0);
+    let (earlier, recent) = (top(earlier), top(recent));
+    if recent >= BUSY {
+        "busy now"
+    } else if earlier >= BUSY && recent * 2 <= earlier {
+        "slowing down"
+    } else {
+        "a few messages"
+    }
+}
+
+/// What waits in all conversations together, for a badge on the application.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+pub struct Totals {
+    pub unread: u32,
+    /// How many of the unread messages mention us.
+    pub mentions: u32,
+    /// Conversations that ask for attention.
+    pub highlighted: usize,
+}
+
+/// Muted conversations count for nothing here, even when somebody mentioned us there.
+/// Those on screen have nothing unread, see `App::set_views`.
+pub fn totals(app: &App) -> Totals {
+    let mut t = Totals::default();
+    for (i, b) in app.buffers.iter().enumerate() {
+        if app.is_muted(i) {
+            continue;
+        }
+        t.unread += b.unread;
+        t.highlighted += b.highlighted as usize;
+        // The lines that were counted in `unread` are the last ones of their kind.
+        t.mentions += b
+            .lines
+            .iter()
+            .rev()
+            .filter(|l| {
+                !l.own
+                    && !l.history
+                    && matches!(
+                        l.kind,
+                        LineKind::Privmsg | LineKind::Action | LineKind::Notice
+                    )
+            })
+            .take(b.unread as usize)
+            .filter(|l| l.highlight)
+            .count() as u32;
+    }
+    t
+}
+
 /// Every conversation, in the order of `App::buffers`.
 pub fn conversations(app: &App) -> Vec<Conversation> {
     let mut last_net = None;

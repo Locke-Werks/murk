@@ -7,7 +7,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 /// A web server giving every request the same answer, and the number of connections it got.
-async fn server(ip: &str, answer: String) -> (SocketAddr, Arc<AtomicUsize>) {
+pub(super) async fn server(ip: &str, answer: String) -> (SocketAddr, Arc<AtomicUsize>) {
     let l = TcpListener::bind((ip, 0)).await.unwrap();
     let addr = l.local_addr().unwrap();
     let hits = Arc::new(AtomicUsize::new(0));
@@ -31,7 +31,7 @@ fn page() -> String {
     )
 }
 
-fn cache(name: &str) -> PathBuf {
+pub(super) fn cache(name: &str) -> PathBuf {
     std::env::temp_dir().join(format!("murk-media-{name}-{}", std::process::id()))
 }
 

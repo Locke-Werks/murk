@@ -2,7 +2,7 @@
 //! folded joins and parts, replies and reactions are decided here, so that a front
 //! end only draws.
 
-use crate::text::{self, Run};
+use crate::text::{self, Piece, Run};
 use murk_client::{App, Buffer};
 use murk_core::{Line, LineKind};
 use serde::Serialize;
@@ -120,25 +120,108 @@ fn kind_name(k: &LineKind) -> &'static str {
     }
 }
 
-/// Text for event lines, which carry no message body of their own.
-fn event_text(l: &Line) -> String {
-    let who = l.sender.as_deref().unwrap_or("");
+/// Text for event lines, which carry no message body of their own. Empty for others.
+pub fn event_text(l: &Line) -> String {
+    describe(&l.kind, l.sender.as_deref(), &l.text)
+}
+
+/// `event_text` from the parts of a line.
+pub(crate) fn describe(kind: &LineKind, sender: Option<&str>, text: &str) -> String {
+    let who = sender.unwrap_or("");
     let opt = |r: &Option<String>| {
         r.as_ref()
             .filter(|r| !r.is_empty())
             .map(|r| format!(" ({})", murk_proto::format::strip(r)))
             .unwrap_or_default()
     };
-    match &l.kind {
+    match kind {
         LineKind::Join => format!("{who} joined"),
         LineKind::Part { reason } => format!("{who} left{}", opt(reason)),
         LineKind::Quit { reason } => format!("{who} quit{}", opt(reason)),
         LineKind::Kick { target, reason } => format!("{target} was kicked by {who}{}", opt(reason)),
         LineKind::Nick { new } => format!("{who} is now known as {new}"),
         LineKind::Topic => format!("{who} changed the topic"),
-        LineKind::Mode => format!("{who} set mode {}", l.text),
+        LineKind::Mode => format!("{who} set mode {text}"),
         _ => String::new(),
     }
+}
+
+/// The start of a message, without formatting, to show where it is answered.
+pub fn snippet(text: &str) -> String {
+    text::truncate(&murk_proto::format::strip(text), 140)
+}
+
+/// The index of the line with this msgid, if it is loaded.
+pub fn position_of(b: &Buffer, msgid: &str) -> Option<usize> {
+    b.lines
+        .iter()
+        .rposition(|l| l.msgid.as_deref() == Some(msgid))
+}
+
+/// How many messages from others stand below the line numbered `serial` (see
+/// `Buffer::serials`), for a button that jumps to them. When that line is gone, which
+/// happens at the top or by clearing, every line left came after it.
+pub fn new_since(b: &Buffer, serial: u64) -> usize {
+    let Some(mut serials) = b.serials() else {
+        return 0;
+    };
+    let from = serials.position(|s| s == serial).map_or(0, |i| i + 1);
+    b.lines
+        .range(from..)
+        .filter(|l| !l.own && is_chat(&l.kind))
+        .count()
+}
+
+/// Whether a message that just arrived calls for confetti. Never for replayed ones.
+pub fn celebrates(row: &Row) -> bool {
+    let text = row.plain.to_ascii_lowercase();
+    let word = |b: Option<&u8>| b.is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
+    let has = |what: &str, whole: bool| {
+        text.match_indices(what).any(|(i, _)| {
+            let before = i.checked_sub(1).and_then(|p| text.as_bytes().get(p));
+            let after = text.as_bytes().get(i + what.len());
+            !word(before) && !(whole && word(after))
+        })
+    };
+    !row.history && (text.contains(['🎉', '🎊']) || has("party", true) || has("congrat", false))
+}
+
+/// The lines at `indexes` as text for the clipboard. Several messages keep when they
+/// were sent and by whom, one alone is only its text. Joins and other lines without a
+/// text of their own are left out.
+pub fn copy_text(b: &Buffer, indexes: impl IntoIterator<Item = usize>) -> String {
+    let indexes: Vec<usize> = indexes.into_iter().filter(|i| *i < b.lines.len()).collect();
+    let several = indexes.len() > 1;
+    let mut out = Vec::new();
+    for i in indexes {
+        let r = row(b, i, "");
+        if r.folded && !r.new_day && !r.unread {
+            continue;
+        }
+        let shown: String = r
+            .body
+            .iter()
+            .flat_map(|run| &run.pieces)
+            .map(|p| match p {
+                Piece::Text(t) | Piece::Link(t) | Piece::Code(t) => t.as_str(),
+            })
+            .collect();
+        let text = match r.kind {
+            "server" if r.log && !r.sender.is_empty() => {
+                format!("{}  {}  {shown}", r.time, r.sender)
+            }
+            "server" | "error" => format!("{}  {shown}", r.time),
+            "action" => format!("\u{2022} {} {shown}", r.sender),
+            "msg" | "notice" => shown,
+            _ => r.plain,
+        };
+        if several && matches!(r.kind, "msg" | "action" | "notice") {
+            out.push(format!("[{}] <{}> {text}", r.time, r.sender));
+        } else if !text.is_empty() {
+            out.push(text);
+        }
+    }
+    out.join("\n")
 }
 
 /// Whether the unread divider goes above `b.lines[i]`: the first message from someone
@@ -212,7 +295,7 @@ pub fn row(b: &Buffer, i: usize, me: &str) -> Row {
         Some(r) => Quote {
             sender: r.sender.clone().unwrap_or_default(),
             color: text::nick_color(r.sender.as_deref().unwrap_or("")),
-            text: text::truncate(&murk_proto::format::strip(&r.text), 140),
+            text: snippet(&r.text),
         },
         None => Quote {
             sender: String::new(),

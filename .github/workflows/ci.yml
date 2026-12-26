@@ -49,6 +49,15 @@ jobs:
         run: |
           export QMAKE="$QT_ROOT_DIR/bin/qmake"
           cargo clippy --workspace --all-targets -- -D warnings
+      - name: Build without sockets
+        if: runner.os == 'Linux'
+        run: sh scripts/no-sockets.sh
+      - name: Check each crate on its own
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          export QMAKE="$QT_ROOT_DIR/bin/qmake"
+          sh scripts/check-each.sh --gui
       - name: Test
         shell: bash
         run: |

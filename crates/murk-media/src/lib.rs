@@ -10,19 +10,39 @@ use reqwest::redirect::Policy;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::Mutex;
 
-const MAX_IMAGE: usize = 12 * 1024 * 1024;
-const MAX_HTML: usize = 512 * 1024;
+mod cache;
 pub mod net;
 pub mod upload;
 
 #[cfg(test)]
 mod address_tests;
+#[cfg(test)]
+mod cache_tests;
 
-const TIMEOUT: Duration = Duration::from_secs(10);
+/// How much one link may cost.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// Larger images are refused, in bytes.
+    pub image: usize,
+    /// How much of a page is read to find its card, in bytes. A page that says it is
+    /// larger gets none.
+    pub html: usize,
+    /// For each request, from connecting to the last byte.
+    pub timeout: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            image: 12 * 1024 * 1024,
+            html: 512 * 1024,
+            timeout: Duration::from_secs(10),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]
 pub struct Preview {
@@ -41,15 +61,29 @@ pub struct Previewer {
     client: reqwest::Client,
     allowed: Allowed,
     cache_dir: PathBuf,
+    limits: Limits,
     memo: Arc<Mutex<HashMap<String, Option<Preview>>>>,
 }
 
 impl Previewer {
     pub fn new(cache_dir: impl Into<PathBuf>) -> Result<Self, String> {
-        Self::with_filter(cache_dir, is_public)
+        Self::with_limits(cache_dir, Limits::default())
     }
 
+    pub fn with_limits(cache_dir: impl Into<PathBuf>, limits: Limits) -> Result<Self, String> {
+        Self::build(cache_dir, is_public, limits)
+    }
+
+    #[cfg(test)]
     fn with_filter(cache_dir: impl Into<PathBuf>, allowed: Allowed) -> Result<Self, String> {
+        Self::build(cache_dir, allowed, Limits::default())
+    }
+
+    fn build(
+        cache_dir: impl Into<PathBuf>,
+        allowed: Allowed,
+        limits: Limits,
+    ) -> Result<Self, String> {
         install_crypto();
         let limit = Policy::limited(5);
         let redirects = Policy::custom(move |next| {
@@ -59,7 +93,7 @@ impl Previewer {
             limit.redirect(next)
         });
         let client = reqwest::Client::builder()
-            .timeout(TIMEOUT)
+            .timeout(limits.timeout)
             .redirect(redirects)
             .dns_resolver(Arc::new(Resolver(allowed)))
             .build()
@@ -70,18 +104,29 @@ impl Previewer {
             client,
             allowed,
             cache_dir,
+            limits,
             memo: Arc::default(),
         })
     }
 
     /// Preview for `url`, or `None` when there is nothing worth showing. Results,
-    /// failures included, are remembered for the life of the process.
+    /// failures included, are remembered for the life of the process, unless
+    /// `trim_cache` or `clear_cache` takes the image away.
     pub async fn preview(&self, url: &str) -> Option<Preview> {
-        if let Some(p) = self.memo.lock().await.get(url) {
-            return p.clone();
+        let known = self.memo.lock().unwrap().get(url).cloned();
+        if let Some(p) = known {
+            if let Some(image) = p.as_ref().and_then(|p| p.image.as_ref()) {
+                cache::touch(image);
+            }
+            return p;
         }
         let p = self.fetch(url).await.ok().flatten();
-        self.memo.lock().await.insert(url.to_string(), p.clone());
+        let mut memo = self.memo.lock().unwrap();
+        // The cache may have been trimmed since the image was written.
+        let image = p.as_ref().and_then(|p| p.image.as_ref());
+        if image.is_none_or(|i| i.exists()) {
+            memo.insert(url.to_string(), p.clone());
+        }
         p
     }
 
@@ -102,7 +147,7 @@ impl Previewer {
         let resp = self.get(url).await?;
         let ctype = content_type(&resp);
         if ctype.starts_with("image/") {
-            let path = self.store(url, resp, MAX_IMAGE).await?;
+            let path = self.store(url, resp).await?;
             return Ok(Some(Preview {
                 url: url.into(),
                 kind: "image".into(),
@@ -139,7 +184,7 @@ impl Previewer {
             }));
         }
         if ctype.starts_with("text/html") || ctype.starts_with("application/xhtml") {
-            let html = read_capped(resp, MAX_HTML).await?;
+            let html = read_capped(resp, self.limits.html, true).await?;
             return Ok(self.card(url, &String::from_utf8_lossy(&html)).await);
         }
         Ok(None)
@@ -147,7 +192,7 @@ impl Previewer {
 
     async fn page(&self, url: &str) -> Result<Option<Preview>, String> {
         let resp = self.get(url).await?;
-        let html = read_capped(resp, MAX_HTML).await?;
+        let html = read_capped(resp, self.limits.html, true).await?;
         Ok(self.card(url, &String::from_utf8_lossy(&html)).await)
     }
 
@@ -193,13 +238,14 @@ impl Previewer {
     async fn image(&self, url: &str) -> Result<PathBuf, String> {
         let path = self.cache_path(url);
         if path.exists() {
+            cache::touch(&path);
             return Ok(path);
         }
         let resp = self.get(url).await?;
         if !content_type(&resp).starts_with("image/") {
             return Err("not an image".into());
         }
-        self.store(url, resp, MAX_IMAGE).await
+        self.store(url, resp).await
     }
 
     async fn get(&self, url: &str) -> Result<reqwest::Response, String> {
@@ -227,13 +273,8 @@ impl Previewer {
         Ok(resp)
     }
 
-    async fn store(
-        &self,
-        url: &str,
-        resp: reqwest::Response,
-        cap: usize,
-    ) -> Result<PathBuf, String> {
-        let bytes = read_capped(resp, cap).await?;
+    async fn store(&self, url: &str, resp: reqwest::Response) -> Result<PathBuf, String> {
+        let bytes = read_capped(resp, self.limits.image, false).await?;
         let path = self.cache_path(url);
         let tmp = path.with_extension("part");
         tokio::fs::write(&tmp, &bytes)
@@ -266,16 +307,20 @@ fn content_type(resp: &reqwest::Response) -> String {
         .to_ascii_lowercase()
 }
 
-async fn read_capped(mut resp: reqwest::Response, cap: usize) -> Result<Vec<u8>, String> {
-    if resp.content_length().is_some_and(|n| n as usize > cap) {
+/// `head` is for HTML, which only needs its start; images over the cap are refused.
+async fn read_capped(
+    mut resp: reqwest::Response,
+    cap: usize,
+    head: bool,
+) -> Result<Vec<u8>, String> {
+    if resp.content_length().is_some_and(|n| n > cap as u64) {
         return Err("too large".into());
     }
     let mut out = Vec::new();
     while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
         out.extend_from_slice(&chunk);
         if out.len() > cap {
-            // HTML only needs its head; images over the cap are refused.
-            if cap == MAX_HTML {
+            if head {
                 break;
             }
             return Err("too large".into());

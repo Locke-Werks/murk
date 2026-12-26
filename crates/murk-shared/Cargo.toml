@@ -9,7 +9,12 @@ authors.workspace = true
 [dependencies]
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 murk-client = { path = "../murk-client" }
-murk-core = { path = "../murk-core" }
+murk-config = { path = "../murk-config" }
+murk-core = { path = "../murk-core", default-features = false }
 murk-proto = { path = "../murk-proto" }
 murk-store = { path = "../murk-store" }
 serde = { version = "1.0.229", features = ["derive"] }
+
+[dev-dependencies]
+murk-core = { path = "../murk-core" }
+tokio = { version = "1.54.1", features = ["io-util", "macros", "rt", "sync", "time"] }

@@ -1,7 +1,7 @@
 //! Logged lines for the search and mentions lists.
 
 use crate::text;
-use murk_store::Stored;
+use murk_store::{Position, Store, Stored};
 use serde::Serialize;
 
 /// Text, and whether it matched the search.
@@ -45,6 +45,64 @@ pub fn entries(hits: &[Stored], query: Option<&str>) -> Vec<Entry> {
             }
         })
         .collect()
+}
+
+/// What happened, for a logged join, topic or other event. Empty for messages.
+pub fn event_text(s: &Stored) -> String {
+    crate::rows::describe(&s.kind, s.sender.as_deref(), &s.text)
+}
+
+/// The log around the line at `at`, to open a search result in its place: up to
+/// `before` lines, the line itself if it is there, and up to `after` lines, oldest
+/// first. For a line found by a search, `at` is `Position::new(s.time, s.id)`; with a
+/// time and id 0 the lines on both sides of that moment are returned.
+pub fn around(
+    store: &Store,
+    network: &str,
+    buffer: &str,
+    at: Position,
+    before: u32,
+    after: u32,
+) -> murk_store::Result<Vec<Stored>> {
+    let mut out = store.page_before(network, buffer, Some(at), before)?;
+    let next = Position {
+        id: at.id.saturating_add(1),
+        ..at
+    };
+    let place = |s: &Stored| Position::new(s.time, s.id);
+    let here = store.page_before(network, buffer, Some(next), 1)?;
+    out.extend(here.into_iter().filter(|s| place(s) == at));
+
+    // The log pages backwards only, so look for the end of the lines wanted: a place
+    // that has exactly `after` lines between it and `at`, or the end of the log.
+    let later = |end: Option<Position>| -> murk_store::Result<Vec<Stored>> {
+        let mut page = store.page_before(network, buffer, end, after.saturating_add(1))?;
+        page.retain(|s| place(s) > at);
+        Ok(page)
+    };
+    let key = |p: Position| (p.time_ms.max(0) as u128) << 64 | p.id.max(0) as u128;
+    let mut page = later(None)?;
+    if page.len() > after as usize {
+        // Too few lines end at `low`, and enough at `high`. Once they are next to each
+        // other, `high` has exactly enough.
+        let mut low = key(at);
+        let mut high = page.last().map_or(low, |s| key(place(s)));
+        while page.len() != after as usize {
+            let middle = low + (high - low) / 2;
+            let probe = if middle == low { high } else { middle };
+            page = later(Some(Position {
+                time_ms: (probe >> 64) as i64,
+                id: (probe as u64).min(i64::MAX as u64) as i64,
+            }))?;
+            if page.len() < after as usize {
+                low = probe;
+            } else {
+                high = probe;
+            }
+        }
+    }
+    out.extend(page);
+    Ok(out)
 }
 
 fn mark(text: &str, words: &[String]) -> Vec<Marked> {
