@@ -22,6 +22,9 @@ fn invisible(c: char) -> bool {
             | 0xfeff
             | 0xffa0
             | 0xfff0..=0xfffb
+            | 0x13430..=0x1343f
+            | 0x1bca0..=0x1bca3
+            | 0x1d173..=0x1d17a
             | 0xe0000..=0xe0fff
     )
 }
@@ -168,24 +171,31 @@ pub fn mentions(text: &str, want: &Url) -> bool {
     })
 }
 
+/// Beyond what is opened, so an address cut here is refused and not misread.
+const LONGEST: usize = 2100;
+
 /// The addresses in a text, as they were most likely meant.
 pub fn links(text: &str) -> Vec<Url> {
     let mut out = Vec::new();
     for word in text.split(ends_token) {
         let mut rest = word;
-        while let Some(i) = ["https://", "http://"]
-            .iter()
-            .filter_map(|p| rest.find(p))
-            .min()
-        {
-            let token = unwrapped(&rest[i..]);
+        // One look ahead at a time: a page can be a single word of a million "http".
+        while let Some(i) = rest.find("http") {
+            rest = &rest[i..];
+            if !(rest.starts_with("https://") || rest.starts_with("http://")) {
+                rest = &rest[4..];
+                continue;
+            }
+            let token = unwrapped(&rest[..rest.floor_char_boundary(LONGEST)]);
             if let Some(u) = address(token.trim_end_matches(|c| trailing(c) && !")]}".contains(c)))
                 && !out.contains(&u)
-                && out.len() < 100
             {
                 out.push(u);
+                if out.len() == 100 {
+                    return out;
+                }
             }
-            rest = &rest[i + token.len().max(7)..];
+            rest = &rest[token.len().max(7)..];
         }
     }
     out
@@ -197,7 +207,7 @@ mod tests {
 
     #[test]
     fn unseen_characters_go() {
-        let s = "a\u{200b}b\u{202e}c\u{e0041}d\u{1b}[31me\r\n\n\n\n<b>\u{2028}x\u{7}";
+        let s = "a\u{200b}b\u{1d173}\u{1bca0}\u{13430}\u{202e}c\u{e0041}d\u{1b}[31me\r\n\n\n\n<b>\u{2028}x\u{7}";
         assert_eq!(tidy(s), "abcd[31me\n\n\u{2039}b\u{203a}\nx");
         assert_eq!(line("  a\n b  ", 10), "a b");
         assert_eq!(line("abcdef", 3), "abc\u{2026}");

@@ -42,6 +42,8 @@ fn public_v4(ip: Ipv4Addr) -> bool {
         || (a, b, c) == (203, 0, 113)
         // Benchmarking, which some VPN and proxy tools use for their own addresses.
         || (a == 198 && b & 0xfe == 18)
+        // The host's own services, on an Azure machine.
+        || ip.octets() == [168, 63, 129, 16]
         // Reserved, and broadcast at the end of it.
         || a >= 240)
 }

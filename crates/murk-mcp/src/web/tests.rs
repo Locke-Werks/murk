@@ -466,6 +466,233 @@ async fn a_page_that_gives_orders_stays_a_page() {
     assert_eq!(serde_json::from_str::<Value>(&sent).unwrap(), v);
 }
 
+#[test]
+fn a_webp_file_cannot_hide_a_larger_picture() {
+    let chunk = |name: &[u8], data: &[u8]| {
+        let mut c = name.to_vec();
+        c.extend((data.len() as u32).to_le_bytes());
+        c.extend(data);
+        c.resize(c.len() + data.len() % 2, 0);
+        c
+    };
+    let file = |chunks: &[Vec<u8>]| {
+        let mut body = b"WEBP".to_vec();
+        body.extend(chunks.concat());
+        chunk(b"RIFF", &body)
+    };
+    // One by one, says the file. Its pictures say 16383 by 16383.
+    let animated = chunk(b"VP8X", &[2, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    let lossy = chunk(b"VP8 ", b"\x10\0\0\x9d\x01\x2a\xff\x3f\xff\x3f\0\0");
+    let lossless = chunk(b"VP8L", b"\x2f\xfe\xbf\xff\x0f\0");
+    for inner in [&lossy, &lossless] {
+        let mut frame = vec![0; 16];
+        frame.extend(inner);
+        for hidden in [chunk(b"ANMF", &frame), inner.clone()] {
+            let f = file(&[animated.clone(), chunk(b"ANIM", &[0; 6]), hidden]);
+            assert!(!picture::webp_fits(&f, 1, 1));
+            assert!(picture::webp_fits(&f, 16_383, 16_383));
+            assert!(picture::still(&f).is_err());
+        }
+    }
+    let mut good = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(41, 23)
+        .write_to(&mut good, image::ImageFormat::WebP)
+        .unwrap();
+    let got = picture::still(&good.into_inner()).unwrap();
+    assert_eq!((got.width, got.height), (41, 23));
+}
+
+/// All that happens to a page's bytes once they are here.
+fn digest(bytes: &[u8]) -> Page {
+    let asked = Url::parse("https://example.org/a").unwrap();
+    let doc = html::read(&decode(bytes, "text/html"));
+    let links: Vec<_> = doc
+        .links
+        .iter()
+        .filter_map(|(l, h)| Some((l.clone(), text::address(asked.join(h).ok()?.as_str())?)))
+        .collect();
+    let mut all = plain_links(&doc.text);
+    all.extend(links);
+    let rules = Rules::default();
+    page(
+        rules,
+        asked,
+        String::new(),
+        "",
+        &doc.title,
+        &doc.text,
+        all,
+        false,
+    )
+}
+
+#[test]
+fn no_page_breaks_the_reader() {
+    const PIECES: &[&str] = &[
+        "<",
+        ">",
+        "/",
+        "=",
+        "\"",
+        "'",
+        "&",
+        ";",
+        "&#",
+        "&#x",
+        "&amp;",
+        "&#xD800;",
+        "&#1114112;",
+        "&#99999999999;",
+        "<!--",
+        "-->",
+        "<!",
+        "<?",
+        "</",
+        "<a href=",
+        "<a href='",
+        "</a>",
+        "<p hidden>",
+        "<p style=\"",
+        "display:none",
+        "left:-",
+        "<script",
+        "</script",
+        "<title>",
+        "</title>",
+        "<base href=",
+        "<img alt=",
+        "<main>",
+        "<pre>",
+        "\u{e9}",
+        "\u{1f600}",
+        "\u{202e}",
+        "\u{2028}",
+        "\u{0}",
+        "\n",
+        " ",
+        "http://",
+        "https://",
+        "[",
+        ")",
+        "charset=",
+        "\\",
+        "x",
+    ];
+    // Always the same pages, so a failure can be repeated.
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    for _ in 0..20_000 {
+        let mut bytes = Vec::new();
+        for _ in 0..next(40) {
+            bytes.extend_from_slice(PIECES[next(PIECES.len())].as_bytes());
+        }
+        // Then a few bytes that are not text at all.
+        for _ in 0..next(4) {
+            let at = next(bytes.len() + 1);
+            bytes.insert(at, next(256) as u8);
+        }
+        digest(&bytes);
+    }
+    // A page with some of everything, cut at every byte and character.
+    let page = "<!DOCTYPE html><title>\u{e9}&eacute;</title><base href='/\u{1f600}/'>\
+        <main><p style='color:\u{e9}' class=\"a\u{1f600}\">\u{1f600}&#x1F600;&#xe9; <a href=\"/\u{e9}?a&amp;b\">\
+        l\u{e9}</a><!-- \u{e9} --><script>'\u{1f600}</script><img alt='\u{1f600}'></main>";
+    for i in 0..=page.len() {
+        digest(&page.as_bytes()[..i]);
+        digest(&page.as_bytes()[i..]);
+    }
+}
+
+#[test]
+fn the_worst_pages_take_time_in_step_with_their_size() {
+    let pages: &[(&str, &str)] = &[
+        ("", "<div>"),
+        ("", "<main><nav><pre>"),
+        ("", "<p hidden>"),
+        ("", "<svg>"),
+        ("", "<a href=x>"),
+        ("", "<a href=https://e.example/x>"),
+        ("", "<"),
+        ("", "<a "),
+        ("<a ", "b=c "),
+        ("<a ", "b='"),
+        ("", "<a b=\""),
+        ("", "<!--"),
+        ("", "</"),
+        ("<script>", "</"),
+        ("<script>", "</scrip"),
+        ("", "<title>"),
+        ("", "&"),
+        ("", "&#x"),
+        ("", "&amp;"),
+        ("<p style='", "left:-1;"),
+        ("<p class='", "a "),
+        ("", "https://"),
+        ("", "http"),
+        ("", "https://a)"),
+        ("<div hidden>", "<table></div>"),
+        ("", "https://a.example/("),
+        ("", "https://a.example/ "),
+        ("<pre>", " "),
+        ("<pre>", "\n "),
+        ("", "\u{202e}"),
+        ("", "\u{e9}"),
+        ("", "x"),
+    ];
+    let time = |start: &str, again: &str, size: usize| {
+        let page = format!("{start}{}", again.repeat(size / again.len()));
+        // The best of a few: other tests run beside this one.
+        (0..3)
+            .map(|_| {
+                let t = Instant::now();
+                digest(page.as_bytes());
+                t.elapsed()
+            })
+            .min()
+            .unwrap()
+    };
+    for (start, again) in pages {
+        let small = time(start, again, MAX_PAGE / 8);
+        let full = time(start, again, MAX_PAGE);
+        // Eight times the size: 8 when linear, 64 when quadratic. Below the floor
+        // the clock says nothing.
+        let most = (small * 24).max(Duration::from_millis(400));
+        assert!(full < most, "{start}{again}: {small:?} then {full:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_panic_is_an_answer_and_the_chat_goes_on() {
+    let site = Site::start("127.0.0.1").await;
+    site.page("/", "fine");
+    let b = Bench::new("links = true\ngifs = true");
+    b.post(&site.url("/"));
+    let turn = b.web.turn.clone().lock_owned().await;
+    let broke: Result<(), _> = off_thread(turn, || panic!("made to fail by this test")).await;
+    assert_eq!(broke.unwrap_err(), FAILED);
+    // The same outside a reading thread, with the shared state in hand.
+    let web = b.web.clone();
+    let poisoned = std::thread::spawn(move || {
+        let _s = web.state();
+        panic!("made to fail by this test")
+    });
+    assert!(poisoned.join().is_err());
+    assert_eq!(b.open(&site.url("/")).await.unwrap()["text"], "fine");
+    let none = b.call(POST, json!({ "gif_id": "x" })).await;
+    assert!(none.is_err());
+    b.post("helper: still there?");
+    let args = json!({ "timeout_seconds": 0 });
+    let got = crate::tools::call(&b.irc, "wait_for_messages", args).await;
+    let got = got.unwrap().unwrap();
+    let last = got["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(last["text"], "helper: still there?");
+}
+
 #[tokio::test]
 async fn links_are_few_and_end_after_three_pages() {
     let site = Site::start("127.0.0.1").await;

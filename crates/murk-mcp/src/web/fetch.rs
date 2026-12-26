@@ -1,10 +1,11 @@
 //! One GET at a time, to public addresses only, bounded in every direction.
 
+use if_addrs::IfAddr;
 use murk_media::net::{self, Allowed};
 use reqwest::header::{ACCEPT, CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, HeaderName, USER_AGENT};
 use reqwest::redirect::Policy;
 use reqwest::{Client, Response, Url};
-use std::net::{IpAddr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, UdpSocket};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -33,34 +34,85 @@ impl Default for Rules {
     }
 }
 
-/// The address this machine would use to reach the internet. Connecting a UDP
-/// socket only picks a route; nothing is sent.
-fn own_address(probe: &str) -> Option<IpAddr> {
-    let any = if probe.starts_with('[') {
-        "[::]:0"
-    } else {
-        "0.0.0.0:0"
+/// The address this machine would use to talk to another. Connecting a UDP socket
+/// only picks a route; nothing is sent.
+fn route_to(ip: IpAddr) -> Option<IpAddr> {
+    let any: IpAddr = match ip {
+        IpAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
+        IpAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
     };
-    let s = UdpSocket::bind(any).ok()?;
-    s.connect(probe.parse::<SocketAddr>().ok()?).ok()?;
+    let s = UdpSocket::bind((any, 0)).ok()?;
+    s.connect((ip, 443)).ok()?;
     Some(s.local_addr().ok()?.ip())
 }
 
-/// IPv6 gives every device at home a public address, so "public" is not enough
-/// to keep a request away from the neighbours on this network.
+/// Offices, VPNs and IPv6 at home give machines on the inside public addresses, so
+/// "public" is not enough to keep a request away from them. When the system does
+/// not say what its networks are, everything counts as inside.
 fn own_network(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(_) => own_address("1.1.1.1:443") == Some(ip),
-        IpAddr::V6(ip) => match own_address("[2606:4700:4700::1111]:443") {
-            Some(IpAddr::V6(own)) => same_site(ip, own),
-            _ => false,
-        },
-    }
+    let Ok(all) = if_addrs::get_if_addrs() else {
+        return true;
+    };
+    let networks: Vec<_> = all
+        .iter()
+        .map(|i| match &i.addr {
+            IfAddr::V4(a) => (IpAddr::V4(a.ip), a.prefixlen),
+            IfAddr::V6(a) => (IpAddr::V6(a.ip), a.prefixlen),
+        })
+        .collect();
+    let internet = route_to(match ip {
+        IpAddr::V4(_) => Ipv4Addr::new(1, 1, 1, 1).into(),
+        IpAddr::V6(_) => Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111).into(),
+    });
+    inside(ip, &networks, route_to(ip), internet)
 }
 
-/// The first 56 bits: the usual share of one household or small office.
-fn same_site(a: Ipv6Addr, b: Ipv6Addr) -> bool {
-    a.octets()[..7] == b.octets()[..7]
+/// Whether an address is on one of these networks, or reached by another way than
+/// the internet is.
+fn inside(
+    ip: IpAddr,
+    networks: &[(IpAddr, u8)],
+    way: Option<IpAddr>,
+    internet: Option<IpAddr>,
+) -> bool {
+    // A site usually has a /48 at most. A prefix too short to be a real network
+    // would shut out the internet itself.
+    let near = networks.iter().any(|(own, prefix)| match own {
+        IpAddr::V4(_) => *prefix >= 8 && same_start(ip, *own, *prefix),
+        IpAddr::V6(_) => *prefix >= 16 && same_start(ip, *own, (*prefix).min(48)),
+    });
+    let same_way = match (way, internet) {
+        // Of several addresses in one IPv6 network, any may be picked.
+        (Some(a @ IpAddr::V6(_)), Some(b)) => same_start(a, b, 64),
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    };
+    near || !same_way
+}
+
+/// Whether two addresses share their first `bits`.
+fn same_start(a: IpAddr, b: IpAddr, bits: u8) -> bool {
+    let number = |ip| match ip {
+        IpAddr::V4(ip) => u128::from(ip.to_bits()) << 96,
+        IpAddr::V6(ip) => ip.to_bits(),
+    };
+    let differ = number(a) ^ number(b);
+    a.is_ipv4() == b.is_ipv4() && differ.leading_zeros() >= u32::from(bits)
+}
+
+/// Names that only mean something on a local network, and that some systems ask
+/// that network about.
+fn local_name(host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    match host.rsplit_once('.') {
+        None => true,
+        Some((_, last)) => {
+            matches!(
+                last,
+                "local" | "localhost" | "localdomain" | "internal" | "intranet" | "lan" | "home"
+            ) || host.ends_with(".home.arpa")
+        }
+    }
 }
 
 impl Rules {
@@ -79,7 +131,11 @@ impl Rules {
         if url.as_str().len() > URL_BYTES {
             return Err("that address is too long".into());
         }
-        if net::literal_ip(url).is_some_and(|ip| !(self.allowed)(ip)) {
+        let public = match net::literal_ip(url) {
+            Some(ip) => (self.allowed)(ip),
+            None => !url.host_str().is_some_and(local_name),
+        };
+        if !public {
             return Err("that is not a public address".into());
         }
         Ok(())
@@ -218,19 +274,66 @@ pub(super) async fn read(mut resp: Response, cap: usize) -> Result<Body, String>
 mod tests {
     use super::*;
 
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
     #[test]
-    fn neighbours_share_a_site() {
-        let ip = |s: &str| s.parse::<Ipv6Addr>().unwrap();
-        assert!(same_site(ip("2a01:1:2:3401::5"), ip("2a01:1:2:34ff::9")));
-        assert!(!same_site(ip("2a01:1:2:3401::5"), ip("2a01:1:2:3501::5")));
+    fn networks_with_public_addresses_are_still_inside() {
+        let networks = [
+            (ip("192.168.1.5"), 24),
+            (ip("8.8.4.5"), 24),
+            (ip("0.0.0.1"), 0),
+            (ip("2a01:1:2:3401::5"), 64),
+            (ip("fe80::1"), 64),
+        ];
+        let home = Some(ip("192.168.1.5"));
+        let six = Some(ip("2a01:1:2:3401::5"));
+        // Neighbours, whatever way leads to them.
+        assert!(inside(ip("8.8.4.200"), &networks, home, home));
+        assert!(inside(ip("2a01:1:2:3401::9"), &networks, six, six));
+        assert!(inside(ip("2a01:1:2:9999::9"), &networks, six, six));
+        // The internet.
+        assert!(!inside(ip("8.8.8.8"), &networks, home, home));
+        assert!(!inside(ip("2a01:1:3::9"), &networks, six, six));
+        let other = Some(ip("2a01:1:2:3401:aaaa::1"));
+        assert!(!inside(ip("2a01:1:3::9"), &networks, other, six));
+        // Through a VPN that takes only some addresses.
+        let vpn = Some(ip("10.8.0.2"));
+        assert!(inside(ip("9.9.9.9"), &networks, vpn, home));
+        assert!(inside(ip("2a02::1"), &networks, Some(ip("2a03::1")), six));
+        // No way to the internet, or none to the address.
+        assert!(inside(ip("2a02::1"), &networks, Some(ip("2a03::1")), None));
+        assert!(inside(ip("2a02::1"), &networks, None, None));
+        assert!(inside(ip("9.9.9.9"), &networks, None, home));
     }
 
     #[test]
     fn this_machine_is_not_the_internet() {
-        for probe in ["1.1.1.1:443", "[2606:4700:4700::1111]:443"] {
-            if let Some(ip) = own_address(probe) {
-                assert!(!(Rules::default().allowed)(ip));
-            }
+        for i in if_addrs::get_if_addrs().unwrap() {
+            assert!(!(Rules::default().allowed)(i.ip()));
         }
+    }
+
+    #[test]
+    fn local_names_are_never_asked_about() {
+        let check = |h: &str| {
+            let url = Url::parse(&format!("http://{h}/")).unwrap();
+            Rules::default().check(&url).is_ok()
+        };
+        for no in [
+            "printer",
+            "printer.",
+            "localhost",
+            "a.localhost",
+            "nas.LOCAL",
+            "nas.local.",
+            "vm.internal",
+            "router.lan",
+            "x.home.arpa",
+        ] {
+            assert!(!check(no), "{no}");
+        }
+        assert!(check("example.org") && check("local.example.org"));
     }
 }

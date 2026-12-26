@@ -378,11 +378,11 @@ impl Gate {
         Ok(v)
     }
 
-    /// Whether someone other than the agent posted this address. `recent` holds
-    /// only live messages from senders the config accepts.
-    pub fn was_posted(&self, url: &reqwest::Url) -> bool {
+    /// What others said lately. `recent` holds only live messages from senders the
+    /// config accepts.
+    pub fn posted(&self) -> Vec<String> {
         let others = self.recent.iter().filter(|m| !m.own);
-        crate::web::written_in(others.map(|m| m.text.as_str()), url)
+        others.map(|m| m.text.clone()).collect()
     }
 
     /// How many bytes of text certainly reach a channel as one message. The same

@@ -71,6 +71,10 @@ const BLOCK: &[&str] = &[
     "tr",
     "ul",
 ];
+/// A closing tag inside one of these does not close what is around it.
+const WALLS: &[&str] = &[
+    "table", "template", "object", "marquee", "applet", "svg", "math",
+];
 /// Around the content rather than part of it.
 const CHROME: &[&str] = &["nav", "footer", "aside"];
 /// Class names the web uses for text only a screen reader gets.
@@ -107,6 +111,15 @@ impl Out {
     }
 }
 
+/// An element being left out.
+struct Skip {
+    name: String,
+    /// How many of that name are open.
+    open: usize,
+    /// How many elements are open in it that its closing tag cannot reach out of.
+    walls: usize,
+}
+
 struct Tag<'a> {
     name: String,
     attrs: Vec<(String, &'a str)>,
@@ -122,7 +135,10 @@ impl Tag<'_> {
     }
 
     fn hidden(&self) -> bool {
-        self.attrs.iter().any(|(k, _)| k == "hidden")
+        let has = |name: &str| self.attrs.iter().any(|(k, _)| k == name);
+        has("hidden")
+            || has("popover")
+            || (self.name == "dialog" && !has("open"))
             || self.attr("class").is_some_and(|c| {
                 c.split_whitespace()
                     .any(|c| HIDDEN_CLASSES.contains(&c.to_ascii_lowercase().as_str()))
@@ -142,10 +158,29 @@ fn hides(style: &str) -> bool {
         .filter(|c| !c.is_whitespace())
         .collect::<String>()
         .to_ascii_lowercase()
-        .replace("!important", "");
+        .replace("!important", "")
+        .replace("calc(", "(");
     flat.split(';')
         .filter_map(|d| d.split_once(':'))
         .any(|(k, v)| {
+            // What is left of a calc() around a single value.
+            let v = match v.strip_prefix('(') {
+                Some(v) => v.trim_start_matches('(').trim_end_matches(')'),
+                None => v,
+            };
+            let clear = || match v.strip_prefix('#') {
+                Some(h) => {
+                    (h.len() == 4 && h.ends_with('0')) || (h.len() == 8 && h.ends_with("00"))
+                }
+                None => {
+                    v == "transparent"
+                        || (v.contains('(')
+                            && [",0)", ",0%)", "/0)", "/0%)"]
+                                .iter()
+                                .any(|e| v.ends_with(e)))
+                            && (v.contains("a(") || v.contains('/'))
+                }
+            };
             let zero = || {
                 let n = v.trim_end_matches(|c: char| c.is_ascii_alphabetic() || c == '%');
                 n.parse::<f32>().is_ok_and(|n| n < 0.05)
@@ -154,15 +189,23 @@ fn hides(style: &str) -> bool {
             match k {
                 "display" => v == "none",
                 "visibility" => v == "hidden" || v == "collapse",
-                "opacity" | "font-size" | "max-height" | "max-width" => zero(),
-                "color" | "-webkit-text-fill-color" => {
-                    v == "transparent" || (v.starts_with("rgba(") && v.ends_with(",0)"))
+                "content-visibility" => v == "hidden",
+                "opacity" | "font-size" => zero(),
+                // Without this, what does not fit in the box is still shown.
+                "height" | "width" | "max-height" | "max-width" => {
+                    zero() && flat.contains("overflow")
                 }
+                "font" => v.starts_with("0/") || v.starts_with("0px") || v.starts_with("0em"),
+                "color" | "-webkit-text-fill-color" => clear(),
                 "text-indent" | "left" | "top" | "right" | "bottom" | "margin-left"
                 | "margin-top" => far(),
                 "clip" => v.starts_with("rect(0") || v.starts_with("rect(1px"),
                 "clip-path" => v.starts_with("inset(50%") || v.starts_with("inset(100%"),
-                "transform" => v.starts_with("scale(0)"),
+                "scale" => zero(),
+                "transform" => ["scale(0", "scale3d(0", "scalex(0", "scaley(0"]
+                    .iter()
+                    .filter_map(|s| v.strip_prefix(s))
+                    .any(|rest| rest.starts_with([')', ','])),
                 _ => false,
             }
         })
@@ -237,7 +280,12 @@ fn raw_end(html: &str, from: usize, name: &str) -> usize {
     while let Some(i) = html[at..].find("</") {
         let start = at + i;
         let rest = &html.as_bytes()[start + 2..];
-        if rest.len() >= name.len() && rest[..name.len()].eq_ignore_ascii_case(name.as_bytes()) {
+        // Another name that only starts the same closes nothing.
+        let ends = |b: &u8| b.is_ascii_whitespace() || matches!(b, b'/' | b'>');
+        if rest.len() >= name.len()
+            && rest[..name.len()].eq_ignore_ascii_case(name.as_bytes())
+            && rest.get(name.len()).is_none_or(ends)
+        {
             return start;
         }
         at = start + 2;
@@ -250,8 +298,7 @@ pub fn read(html: &str) -> Doc {
     // Everything visible, without the chrome, and the main part alone.
     let mut outs = [Out::default(), Out::default(), Out::default()];
     let (mut chrome, mut main, mut pre, mut head) = (0usize, 0usize, 0usize, false);
-    // The element being left out, and how many of that name are open inside it.
-    let mut skip: Option<(String, usize)> = None;
+    let mut skip: Option<Skip> = None;
     let mut link: Option<(String, String)> = None;
     let mut at = 0;
 
@@ -309,12 +356,14 @@ pub fn read(html: &str) -> Doc {
         let block = BLOCK.contains(&name);
 
         if ending {
-            if let Some((what, open)) = &mut skip {
-                if what == name {
-                    *open -= 1;
-                    if *open == 0 {
+            if let Some(s) = &mut skip {
+                if s.name == name && s.walls == 0 {
+                    s.open -= 1;
+                    if s.open == 0 {
                         skip = None;
                     }
+                } else if s.name != name && WALLS.contains(&name) {
+                    s.walls = s.walls.saturating_sub(1);
                 }
                 continue;
             }
@@ -349,13 +398,15 @@ pub fn read(html: &str) -> Doc {
             }
             continue;
         }
-        if let Some((what, open)) = &mut skip {
+        if let Some(s) = &mut skip {
             // A paragraph ends where the next block starts.
-            if what == "p" && block {
+            if s.name == "p" && s.walls == 0 && block {
                 skip = None;
             } else {
-                if what == name {
-                    *open += 1;
+                if s.name == name {
+                    s.open += usize::from(s.walls == 0);
+                } else if WALLS.contains(&name) {
+                    s.walls += 1;
                 }
                 continue;
             }
@@ -367,7 +418,11 @@ pub fn read(html: &str) -> Doc {
         if DROP.contains(&name) || (t.hidden() && !void) {
             // A page hidden as a whole until its script runs is still a page.
             if name != "body" && name != "html" && !(t.closed && DROP.contains(&name)) {
-                skip = Some((name.to_string(), 1));
+                skip = Some(Skip {
+                    name: name.to_string(),
+                    open: 1,
+                    walls: 0,
+                });
             }
             continue;
         }
@@ -554,6 +609,21 @@ mod tests {
             "<!-- SECRET -->",
             "<!-- <p> --><script>'</div>SECRET'</script>",
             "<style>SECRET</style>",
+            "<script></scriptx>SECRET</script>",
+            "<textarea></textareas>SECRET</textarea>",
+            "<dialog>SECRET</dialog>",
+            "<div popover>SECRET</div>",
+            "<div hidden><table><tr><td></div>SECRET</table></div>",
+            "<div hidden><template></div></template>SECRET</div>",
+            "<template><table></template>SECRET</table></template>",
+            "<div style='height:0;overflow:hidden'>SECRET</div>",
+            "<div style='content-visibility:hidden'>SECRET</div>",
+            "<div style='transform:scale(0, 0)'>SECRET</div>",
+            "<div style='position:fixed;left:calc(-9999px)'>SECRET</div>",
+            "<div style='font:0/0 a'>SECRET</div>",
+            "<div style='color:#0000'>SECRET</div>",
+            "<div style='color:rgb(0 0 0 / 0)'>SECRET</div>",
+            "<div style='opacity:calc(0)'>SECRET</div>",
             "<template><p>SECRET</p></template>",
             "<noscript>SECRET</noscript>",
             "<svg><text>SECRET</text></svg>",
@@ -571,6 +641,21 @@ mod tests {
                 d.text.contains("before") && d.text.contains("after"),
                 "{hidden}: {d:?}"
             );
+        }
+    }
+
+    #[test]
+    fn leaves_ordinary_styles_alone() {
+        for shown in [
+            "<p style='color:#000'>SHOWN</p>",
+            "<p style='color:rgb(0,0,0)'>SHOWN</p>",
+            "<p style='color:rgba(0,0,0,0.5)'>SHOWN</p>",
+            "<div style='left:calc(50% - 10px);height:auto;width:100%'>SHOWN</div>",
+            "<div style='transform:scale(0.9)'>SHOWN</div>",
+            "<dialog open>SHOWN</dialog>",
+            "<div hidden><table></table></div>SHOWN",
+        ] {
+            assert!(read(shown).text.contains("SHOWN"), "{shown}");
         }
     }
 

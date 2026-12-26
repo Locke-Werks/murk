@@ -100,7 +100,7 @@ type Running = Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>>;
 /// launcher uses that to inspect the session before the real start.
 pub async fn serve(cfg: Config, config_path: PathBuf, probe: bool) {
     let policy = cfg.reply_policy;
-    let web = Arc::new(lookups(&cfg, &config_path));
+    let web = lookups(&cfg, &config_path).map(Arc::new);
     let irc = Irc::new(cfg);
     let (out, mut out_rx) = mpsc::unbounded_channel::<Value>();
     let writer = tokio::spawn(async move {
@@ -178,7 +178,7 @@ pub async fn serve(cfg: Config, config_path: PathBuf, probe: bool) {
                     .unwrap_or(VERSIONS[0]);
                 let _ = out.send(result(
                     id,
-                    initialize(version, &instructions_for(policy, web.as_ref().as_ref())),
+                    initialize(version, &instructions_for(policy, web.as_deref())),
                 ));
             }
             "ping" => {

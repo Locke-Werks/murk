@@ -45,6 +45,9 @@ pub fn still(bytes: &[u8]) -> Result<Picture, String> {
     if width == 0 || height == 0 || u64::from(width) * u64::from(height) > PIXELS {
         return Err(format!("the picture is too large: {width} by {height}"));
     }
+    if bytes.starts_with(b"RIFF") && !webp_fits(bytes, width, height) {
+        return Err("the picture is damaged or far too large".into());
+    }
     let full = open()?
         .decode()
         .map_err(|_| "the picture is damaged or far too large")?;
@@ -62,6 +65,37 @@ pub fn still(bytes: &[u8]) -> Result<Picture, String> {
         width,
         height,
     })
+}
+
+/// Whether every image inside a WebP file is within the size the file states. The
+/// decoder unpacks one before it compares.
+pub(super) fn webp_fits(file: &[u8], width: u32, height: u32) -> bool {
+    fn chunks(mut rest: &[u8], fits: &impl Fn(u32, u32) -> bool, nested: bool) -> bool {
+        while let Some((head, body)) = rest.split_at_checked(8) {
+            let size = u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as usize;
+            let data = &body[..size.min(body.len())];
+            let ok = match &head[..4] {
+                b"VP8 " => data.get(6..10).is_none_or(|d| {
+                    let side = |a, b| u32::from(u16::from_le_bytes([a, b]) & 0x3fff);
+                    fits(side(d[0], d[1]), side(d[2], d[3]))
+                }),
+                b"VP8L" => data.get(1..5).is_none_or(|d| {
+                    let bits = u32::from_le_bytes([d[0], d[1], d[2], d[3]]);
+                    fits((bits & 0x3fff) + 1, (bits >> 14 & 0x3fff) + 1)
+                }),
+                b"ANMF" if !nested => data.get(16..).is_none_or(|d| chunks(d, fits, true)),
+                _ => true,
+            };
+            if !ok {
+                return false;
+            }
+            // Chunks are padded to an even length.
+            rest = body.get(size.saturating_add(size & 1)..).unwrap_or(&[]);
+        }
+        true
+    }
+    let fits = |w, h| w <= width && h <= height;
+    file.get(12..).is_some_and(|f| chunks(f, &fits, false))
 }
 
 fn on_white(img: &DynamicImage) -> RgbImage {

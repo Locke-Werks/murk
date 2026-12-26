@@ -30,9 +30,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::OwnedMutexGuard;
+use tokio::task::JoinSet;
 
 pub const OPEN: &str = "open_link";
 pub const FIND: &str = "find_gif";
@@ -46,6 +47,7 @@ const MAX_IMAGE: usize = 10 * 1024 * 1024;
 /// Text kept of one page, in characters, and how much of it one call returns.
 const MAX_TEXT: usize = 400_000;
 const PART: usize = 8000;
+const FAILED: &str = "it cannot be read: something in it broke the reader";
 /// Links offered per page. Which one gets opened tells the page's author
 /// something, so there are few, and a chain of them ends.
 const LINKS: usize = 15;
@@ -243,13 +245,25 @@ impl Web {
         &self.cfg
     }
 
-    /// Run one tool. `None` when it does not exist here, or is switched off.
+    /// Run one tool. `None` when it does not exist here, or is switched off. A
+    /// panic becomes an error for the agent; dropping this call stops the tool.
     pub async fn call(
-        &self,
-        irc: &Irc,
+        self: &Arc<Self>,
+        irc: &Arc<Irc>,
         name: &str,
         args: &Value,
     ) -> Option<Result<Answer, String>> {
+        let (web, irc) = (self.clone(), irc.clone());
+        let (name, args) = (name.to_string(), args.clone());
+        let mut task = JoinSet::new();
+        task.spawn(async move { web.run(&irc, &name, &args).await });
+        match task.join_next().await {
+            Some(Ok(r)) => r,
+            _ => Some(Err(FAILED.into())),
+        }
+    }
+
+    async fn run(&self, irc: &Irc, name: &str, args: &Value) -> Option<Result<Answer, String>> {
         if !names(&self.cfg).contains(&name) {
             return None;
         }
@@ -268,6 +282,12 @@ impl Web {
         })
     }
 
+    /// Usable even after a lookup panicked while holding it: at worst one entry is
+    /// missing, and a second panic here could take the chat down.
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Wait for the lookup before this one, then count this one.
     async fn start(&self) -> Result<Turn, String> {
         let turn = self.turn.clone().lock_owned().await;
@@ -276,7 +296,7 @@ impl Web {
     }
 
     fn count(&self, now: Instant) -> Result<(), String> {
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.state();
         let since = |t: &Instant, secs| now.duration_since(*t) < Duration::from_secs(secs);
         while s.lookups.front().is_some_and(|t| !since(t, 3600)) {
             s.lookups.pop_front();
@@ -292,13 +312,15 @@ impl Web {
     /// How many pages lie between this address and one a person or a search
     /// gave, or `None` when nobody gave it.
     async fn depth(&self, irc: &Irc, url: &Url) -> Option<u8> {
-        if irc.gate.lock().unwrap().was_posted(url) {
+        // Looked through after the gate is free again: chat goes on meanwhile.
+        let posted = irc.gate.lock().unwrap().posted();
+        if posted.iter().any(|t| text::mentions(t, url)) {
             return Some(0);
         }
         let deadline = Instant::now() + SETTLE;
         loop {
             {
-                let mut s = self.state.lock().unwrap();
+                let mut s = self.state();
                 let fresh = s.found.as_mut().map(Found::fresh);
                 for u in fresh.iter().flatten() {
                     offer(&mut s.offered, u, 0);
@@ -329,7 +351,7 @@ impl Web {
         match loaded {
             Loaded::Page(page) => {
                 let page = Arc::new(page);
-                let mut s = self.state.lock().unwrap();
+                let mut s = self.state();
                 s.pages.push_back(page.clone());
                 if s.pages.len() > PAGES {
                     s.pages.pop_front();
@@ -357,7 +379,7 @@ impl Web {
     }
 
     fn kept(&self, url: &Url) -> Option<Arc<Page>> {
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.state();
         s.pages.retain(|p| p.at.elapsed() < KEPT);
         s.pages.iter().find(|p| p.asked == *url).cloned()
     }
@@ -383,7 +405,7 @@ impl Web {
             v["cut"] = json!("the page goes on, but only this much of it is read");
         }
         if depth < DEPTH {
-            let mut s = self.state.lock().unwrap();
+            let mut s = self.state();
             for (_, u) in &page.links {
                 offer(&mut s.offered, u.as_str(), depth + 1);
             }
@@ -397,7 +419,7 @@ impl Web {
     }
 
     async fn load(&self, url: &Url, turn: Turn) -> Result<Loaded, String> {
-        let mut from = url.clone();
+        let (mut from, asked, rules) = (url.clone(), url.clone(), self.reader.rules);
         match github::parse(url) {
             Some(github::Link::Api(thing)) => {
                 let api = github::Api {
@@ -405,19 +427,14 @@ impl Web {
                     bases: &self.github,
                 };
                 let p = api.show(&thing).await?;
-                let links = text::links(&p.text)
-                    .into_iter()
-                    .map(|u| (String::new(), u))
-                    .collect();
-                return Ok(Loaded::Page(self.page(
-                    url,
-                    url.to_string(),
-                    "GitHub",
-                    &p.title,
-                    &p.text,
-                    links,
-                    false,
-                )));
+                let address = url.to_string();
+                return off_thread(turn, move || {
+                    let links = plain_links(&p.text);
+                    Ok(Loaded::Page(page(
+                        rules, asked, address, "GitHub", &p.title, &p.text, links, false,
+                    )))
+                })
+                .await;
             }
             Some(github::Link::File(path)) => {
                 from = Url::parse(&format!("{}/{path}", self.github.raw))
@@ -445,39 +462,40 @@ impl Web {
             "text/html" | "application/xhtml+xml" => {
                 let base = resp.url().clone();
                 let body = fetch::read(resp, MAX_PAGE).await?;
-                let doc =
-                    off_thread(turn, move || Ok(html::read(&decode(&body.bytes, &full)))).await?;
-                let base = doc
-                    .base
-                    .as_deref()
-                    .and_then(|b| base.join(b).ok())
-                    .unwrap_or(base);
-                let links = doc
-                    .links
-                    .iter()
-                    .filter_map(|(l, href)| {
-                        let u = base.join(href.trim()).ok()?;
-                        Some((l.clone(), text::address(u.as_str())?))
-                    })
-                    .collect();
-                Ok(Loaded::Page(self.page(
-                    url, address, &kind, &doc.title, &doc.text, links, body.cut,
-                )))
+                off_thread(turn, move || {
+                    let doc = html::read(&decode(&body.bytes, &full));
+                    let base = doc
+                        .base
+                        .as_deref()
+                        .and_then(|b| base.join(b).ok())
+                        .unwrap_or(base);
+                    let links = doc
+                        .links
+                        .iter()
+                        .filter_map(|(l, href)| {
+                            let u = base.join(href.trim()).ok()?;
+                            Some((l.clone(), text::address(u.as_str())?))
+                        })
+                        .collect();
+                    Ok(Loaded::Page(page(
+                        rules, asked, address, &kind, &doc.title, &doc.text, links, body.cut,
+                    )))
+                })
+                .await
             }
             k if k.starts_with("text/")
                 || matches!(k, "application/json" | "application/xml")
                 || k.ends_with("+json") =>
             {
                 let body = fetch::read(resp, MAX_PAGE).await?;
-                let t = decode(&body.bytes, &full);
-                let links = text::links(&t)
-                    .into_iter()
-                    .map(|u| (String::new(), u))
-                    .collect();
-                let title = file_name(&from);
-                Ok(Loaded::Page(
-                    self.page(url, address, &kind, &title, &t, links, body.cut),
-                ))
+                off_thread(turn, move || {
+                    let t = decode(&body.bytes, &full);
+                    let (title, links) = (file_name(&from), plain_links(&t));
+                    Ok(Loaded::Page(page(
+                        rules, asked, address, &kind, &title, &t, links, body.cut,
+                    )))
+                })
+                .await
             }
             "image/png" | "image/jpeg" | "image/jpg" | "image/gif" | "image/webp" => {
                 let body = fetch::read(resp, MAX_IMAGE).await?;
@@ -502,47 +520,6 @@ impl Web {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn page(
-        &self,
-        asked: &Url,
-        address: String,
-        kind: &str,
-        title: &str,
-        body: &str,
-        links: Vec<(String, Url)>,
-        cut: bool,
-    ) -> Page {
-        let body = text::tidy(body);
-        let (body, over) = match body.char_indices().nth(MAX_TEXT) {
-            Some((i, _)) => (&body[..i], true),
-            None => (body.as_str(), false),
-        };
-        let mut listed: Vec<(String, Url)> = Vec::new();
-        for (label, u) in links {
-            if listed.len() == LINKS {
-                break;
-            }
-            if u.as_str().len() <= LINK_BYTES
-                && u != *asked
-                && self.reader.rules.check(&u).is_ok()
-                && !listed.iter().any(|(_, l)| *l == u)
-            {
-                listed.push((text::line(&label, 80), u));
-            }
-        }
-        Page {
-            asked: asked.clone(),
-            at: Instant::now(),
-            address,
-            kind: kind.into(),
-            title: text::line(title, 200),
-            parts: text::split(body, PART),
-            links: listed,
-            cut: cut || over,
-        }
-    }
-
     async fn find(&self, query: &str) -> Result<Value, String> {
         // "@name" would search one uploader's GIFs.
         let query = text::line(query, 1000).replace('@', "");
@@ -561,7 +538,7 @@ impl Web {
             .map(|g| json!({ "gif_id": g.id, "description": g.description }))
             .collect();
         let now = Instant::now();
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.state();
         s.gifs.retain(|(t, old)| {
             now.duration_since(*t) < KEPT && !gifs.iter().any(|g| g.id == old.id)
         });
@@ -584,9 +561,7 @@ impl Web {
         now: Instant,
     ) -> Result<Command, String> {
         let gif = self
-            .state
-            .lock()
-            .unwrap()
+            .state()
             .gifs
             .iter()
             .find(|(t, g)| g.id == p.gif_id && t.elapsed() < KEPT)
@@ -613,6 +588,54 @@ impl Web {
     }
 }
 
+fn plain_links(text: &str) -> Vec<(String, Url)> {
+    text::links(text)
+        .into_iter()
+        .map(|u| (String::new(), u))
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn page(
+    rules: Rules,
+    asked: Url,
+    address: String,
+    kind: &str,
+    title: &str,
+    body: &str,
+    links: Vec<(String, Url)>,
+    cut: bool,
+) -> Page {
+    let body = text::tidy(body);
+    let (body, over) = match body.char_indices().nth(MAX_TEXT) {
+        Some((i, _)) => (&body[..i], true),
+        None => (body.as_str(), false),
+    };
+    let mut listed: Vec<(String, Url)> = Vec::new();
+    for (label, u) in links {
+        if listed.len() == LINKS {
+            break;
+        }
+        if u.as_str().len() <= LINK_BYTES
+            && u != asked
+            && rules.check(&u).is_ok()
+            && !listed.iter().any(|(_, l)| *l == u)
+        {
+            listed.push((text::line(&label, 80), u));
+        }
+    }
+    Page {
+        asked,
+        at: Instant::now(),
+        address,
+        kind: kind.into(),
+        title: text::line(title, 200),
+        parts: text::split(body, PART),
+        links: listed,
+        cut: cut || over,
+    }
+}
+
 /// Remember an address as one that may be opened. The shortest way counts.
 fn offer(offered: &mut VecDeque<(String, u8)>, url: &str, depth: u8) {
     if let Some((_, d)) = offered.iter_mut().find(|(u, _)| u == url) {
@@ -636,7 +659,7 @@ async fn off_thread<T: Send + 'static>(
         work()
     })
     .await
-    .map_err(|_| "it cannot be read")?
+    .map_err(|_| FAILED)?
 }
 
 /// Bytes to text by the byte order mark, the header, or the page's own word.
@@ -666,9 +689,4 @@ fn file_name(url: &Url) -> String {
         .and_then(|mut p| p.next_back())
         .unwrap_or("");
     text::line(last, 120)
-}
-
-/// Whether one of these texts holds the address. For the gate.
-pub(crate) fn written_in<'a>(mut texts: impl Iterator<Item = &'a str>, url: &Url) -> bool {
-    texts.any(|t| text::mentions(t, url))
 }

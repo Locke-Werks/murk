@@ -194,9 +194,11 @@ By `murk-mcp`, whatever the model decides:
 - `open_link` sends plain GET requests over http or https on the default ports,
   without cookies, credentials, a referrer or scripts, and ignores the system proxy.
   The address, every name lookup and every redirect must lead to a public address
-  that is not this machine or its own network. Time, size, redirects and picture
+  that is not in one of this machine's networks and is reached the way the internet
+  is, not through a VPN that takes only some addresses. Local names such as
+  `printer` or `nas.local` are refused without a lookup. Time, size, redirects and picture
   dimensions are limited. Nothing is written to disk.
-- Pages come back as text without scripts, styles and hidden parts, pictures as a
+- Pages come back as text without scripts and styles, pictures as a
   small re-encoded still, other files as name, type and size. A page lists at most
   15 links, and a chain from one posted link ends after three pages.
 - GitHub is read without signing in. A private repository looks like a missing one.
@@ -236,7 +238,9 @@ By the launcher, through Claude Code:
   told not to carry talk between them, but nothing enforces that. Do not put it in
   two channels whose members should not learn about each other.
 - With `[web]` on, a web page can try to steer the agent as a person in the channel
-  can. Text hidden by a page's style sheet is not recognized as hidden.
+  can. The usual ways to hide text in a page's markup are recognized and the text
+  is left out, but not all of them, and text hidden through a style sheet still
+  reaches the agent.
 - Which of a page's links gets opened tells its author something, within the limit
   on links and chains. Search terms can carry what was said in a channel to Anthropic
   or GIPHY.
