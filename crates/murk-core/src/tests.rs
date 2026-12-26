@@ -113,6 +113,34 @@ fn sasl_skipped_when_mech_unsupported() {
 }
 
 #[test]
+fn a_refused_certificate_says_what_to_look_at() {
+    for (tls, cert, want) in [
+        (true, None, "No client certificate is set"),
+        (false, Some("a.pem"), "only shown over TLS"),
+        (true, Some("a.pem"), "fingerprint"),
+    ] {
+        let mut c = NetworkConfig::new("t", "h", "murk");
+        c.sasl = Some(Sasl::External);
+        c.tls = tls;
+        c.client_cert = cert.map(String::from);
+        let mut s = Session::new(1, c);
+        s.start();
+        feed(&mut s, ":srv CAP * LS :sasl=EXTERNAL");
+        assert_eq!(
+            wires(&feed(&mut s, ":srv CAP * ACK sasl")),
+            ["AUTHENTICATE EXTERNAL"]
+        );
+        assert_eq!(wires(&feed(&mut s, "AUTHENTICATE +")), ["AUTHENTICATE +"]);
+        let out = feed(&mut s, ":srv 904 * :SASL authentication failed");
+        let said = out.events.iter().find_map(|e| match e {
+            Event::Line(l) => Some(l.text.clone()),
+            _ => None,
+        });
+        assert!(said.as_ref().is_some_and(|t| t.contains(want)), "{said:?}");
+    }
+}
+
+#[test]
 fn sasl_chunking() {
     assert_eq!(sasl_chunks(b""), vec!["+"]);
     // 300 bytes encode to exactly 400 base64 chars, so a terminating "+" follows.

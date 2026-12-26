@@ -74,8 +74,7 @@ pub trait Transport: Send + Sync {
 #[cfg(feature = "sockets")]
 mod sockets {
     use super::{CertificateError, Connecting, Endpoint, Transport};
-    use rustls_pki_types::pem::PemObject;
-    use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+    use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
     use std::io;
     use std::sync::{Arc, Mutex};
     use tokio::net::TcpStream;
@@ -92,7 +91,7 @@ mod sockets {
 
     /// TCP sockets of our own and rustls, trusting the system's root certificates.
     /// `Endpoint::client_cert` is the path of a PEM file with a certificate and its
-    /// key.
+    /// key, which must not be locked with a password.
     #[derive(Debug, Default, Clone, Copy)]
     pub struct SocketTransport;
 
@@ -151,28 +150,10 @@ mod sockets {
                 provider,
                 refused,
             }));
-        let Some(path) = &to.client_cert else {
-            return Ok(builder.with_no_client_auth());
-        };
-        let unusable = |kind, why: String| {
-            io::Error::new(
-                kind,
-                format!("The client certificate {path} cannot be used: {why}"),
-            )
-        };
-        let invalid = |why: String| unusable(io::ErrorKind::InvalidData, why);
-        let pem = std::fs::read(path).map_err(|e| unusable(e.kind(), e.to_string()))?;
-        let chain = CertificateDer::pem_slice_iter(&pem)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| invalid(e.to_string()))?;
-        if chain.is_empty() {
-            return Err(invalid("there is no certificate in the file".into()));
+        match &to.client_cert {
+            Some(path) => crate::client_cert::with_file(builder, path),
+            None => Ok(builder.with_no_client_auth()),
         }
-        let key = PrivateKeyDer::from_pem_slice(&pem)
-            .map_err(|e| invalid(format!("no private key could be read from the file: {e}")))?;
-        builder
-            .with_client_auth_cert(chain, key)
-            .map_err(|e| invalid(e.to_string()))
     }
 
     /// Fingerprints are often written in capitals with colons between the bytes.

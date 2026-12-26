@@ -322,18 +322,29 @@ impl Session {
         }
     }
 
-    /// `account-tag` says with every message who is logged in as whom.
-    pub(super) fn note_account(&mut self, m: &Message, src: &str) {
+    /// `account-tag` says with every message who is logged in as whom, and by its
+    /// absence who is not.
+    pub(super) fn note_account(&mut self, m: &Message, src: &str, out: &mut Output) {
         // What is in history was true then.
-        let Some(account) = m.tag("account").filter(|_| !m.has_tag("batch")) else {
+        if !self.state.has_cap("account-tag") || m.has_tag("batch") || self.is_past(m) {
             return;
-        };
+        }
+        let account = m.tag("account");
+        // The others tell it themselves. An echo of our own words may lack the tag.
+        let speech = matches!(m.command.as_str(), "PRIVMSG" | "NOTICE" | "TAGMSG");
+        if account.is_none() && (!speech || self.state.is_me(src)) {
+            return;
+        }
         let key = self.state.fold(src);
         for ch in self.state.channels.values_mut() {
             if let Some(mem) = ch.members.get_mut(&key)
-                && mem.account.as_deref() != Some(account)
+                && mem.account.as_deref() != account
             {
-                mem.account = Some(account.to_string());
+                mem.account = account.map(str::to_string);
+                out.events.push(Event::Members {
+                    network: self.id,
+                    channel: ch.name.clone(),
+                });
             }
         }
     }

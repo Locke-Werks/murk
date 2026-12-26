@@ -315,7 +315,7 @@ impl Session {
         if !self.state.registered {
             self.note_unwelcome(m);
         }
-        self.note_account(m, &src);
+        self.note_account(m, &src, &mut out);
         self.settle_label(m, &mut out);
         self.note_refusal(m, &mut out);
 
@@ -332,11 +332,9 @@ impl Session {
                         "908" => SignInFailure::NotOffered,
                         _ => SignInFailure::Refused(text),
                     });
-                    self.server_line(
-                        &mut out,
-                        m,
-                        format!("SASL failed: {}", p(m.params.len().saturating_sub(1))),
-                    );
+                    let why = p(m.params.len().saturating_sub(1));
+                    let hint = self.certificate_hint();
+                    self.server_line(&mut out, m, format!("SASL failed: {why}{hint}"));
                 }
                 if self.cap_phase == CapPhase::Authenticating {
                     self.authenticated = m.command == "903";
@@ -1070,6 +1068,22 @@ impl Session {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// What is wrong on our side with a login by certificate, for the person to read.
+    fn certificate_hint(&self) -> &'static str {
+        match self.sasl() {
+            Some(Sasl::External) if !self.config.tls => {
+                ". A client certificate is only shown over TLS, which is off for this network"
+            }
+            Some(Sasl::External) if self.config.client_cert.is_none() => {
+                ". No client certificate is set for this network"
+            }
+            Some(Sasl::External) => {
+                ". Check that its fingerprint is added to your account on the network"
+            }
+            _ => "",
         }
     }
 

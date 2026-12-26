@@ -221,3 +221,19 @@ async fn one_that_is_not_running_is_started_only_on_request() {
     r.accept().await;
     assert_eq!(r.app.config.networks[0].port, 6699);
 }
+
+#[tokio::test]
+async fn a_login_by_certificate_survives_the_editor() {
+    let mut net = network("Test");
+    net.sasl = Some(murk_config::SaslConfig::External);
+    net.client_cert = Some("me.pem".into());
+    let config = Config {
+        networks: vec![net],
+        ..Default::default()
+    };
+    let mut app = App::bare(Engine::new(), None, config);
+    save(&mut app, &form(json!({ "nick": "other" })), false).unwrap();
+    let n = &app.config.networks[0];
+    assert_eq!(n.sasl, Some(murk_config::SaslConfig::External));
+    assert_eq!(n.client_cert.as_deref(), Some("me.pem"));
+}

@@ -318,6 +318,93 @@ fn tags_keep_accounts_and_names_current() {
 }
 
 #[test]
+fn the_account_follows_every_message() {
+    let mut s = quiet(ALL);
+    feed(&mut s, ":murk!u@h JOIN #a");
+    feed(&mut s, ":srv 353 murk = #a :murk bob");
+    feed(&mut s, ":srv 366 murk #a :End");
+    let account = |s: &Session| {
+        let ch = s.state.channels.values().next().unwrap();
+        ch.members["bob"].account.clone()
+    };
+    let changed = |e: &[Event]| e.iter().any(|e| matches!(e, Event::Members { .. }));
+    // Nobody saw them join, so nothing is known yet.
+    assert_eq!(account(&s), None);
+    assert!(changed(&feed(
+        &mut s,
+        "@account=rob :bob!b@h PRIVMSG #a :hi"
+    )));
+    assert_eq!(account(&s).as_deref(), Some("rob"));
+    assert!(!changed(&feed(
+        &mut s,
+        "@account=rob :bob!b@h PRIVMSG #a :hi"
+    )));
+    // History and other old messages say nothing about now.
+    feed(&mut s, "@batch=x :bob!b@h PRIVMSG #a :old");
+    feed(
+        &mut s,
+        "@time=2020-01-01T00:00:00Z;account=old :bob!b@h PRIVMSG #a :old",
+    );
+    assert_eq!(account(&s).as_deref(), Some("rob"));
+    // Without the tag they are not logged in, when it is said that there would be one.
+    assert!(changed(&feed(&mut s, ":bob!b@h NOTICE #a :bye")));
+    assert_eq!(account(&s), None);
+
+    let mut s = quiet("message-tags extended-join");
+    feed(&mut s, ":murk!u@h JOIN #a * :Me");
+    feed(&mut s, ":bob!b@h JOIN #a rob :Bob");
+    feed(&mut s, ":bob!b@h PRIVMSG #a :hi");
+    assert_eq!(account(&s).as_deref(), Some("rob"));
+}
+
+#[test]
+fn a_label_is_settled_once_by_whatever_answers_it() {
+    let mut s = quiet(ALL);
+    let send = |s: &mut Session| {
+        let out = s.command(Command::Labeled {
+            label: "mine".into(),
+            command: Box::new(say("hi")),
+        });
+        label(&wires(&out)[0])
+    };
+    let delivered = |e: Vec<Event>| {
+        let one = |e: Event| match e {
+            Event::Delivered { label, msgid, .. } => Some((label, msgid)),
+            _ => None,
+        };
+        e.into_iter().filter_map(one).collect::<Vec<_>>()
+    };
+    let mine = |id: Option<&str>| vec![("mine".to_string(), id.map(String::from))];
+
+    // The echo inside a labeled batch.
+    let l = send(&mut s);
+    feed(
+        &mut s,
+        &format!("@label={l} :srv BATCH +z labeled-response"),
+    );
+    let e = feed(&mut s, "@batch=z;msgid=m :murk!u@h PRIVMSG #a :hi");
+    assert_eq!(delivered(e), mine(Some("m")));
+    assert_eq!(delivered(feed(&mut s, ":srv BATCH -z")), []);
+    // Nothing but an acknowledgement.
+    let l = send(&mut s);
+    assert_eq!(
+        delivered(feed(&mut s, &format!("@label={l} :srv ACK"))),
+        mine(None)
+    );
+    // A standard reply that refuses it, and then nothing more can settle it.
+    let l = send(&mut s);
+    let e = feed(
+        &mut s,
+        &format!("@label={l} FAIL PRIVMSG CANNOT_SEND #a :No"),
+    );
+    let refused = |e: &Event| matches!(e, Event::SendRefused { label: Some(l), .. } if l == "mine");
+    assert!(e.iter().any(refused));
+    assert_eq!(delivered(feed(&mut s, &format!("@label={l} :srv ACK"))), []);
+    // A label of somebody else's making.
+    assert_eq!(delivered(feed(&mut s, "@label=other :srv ACK")), []);
+}
+
+#[test]
 fn an_invitation_is_an_event() {
     let mut s = quiet(ALL);
     let e = feed(&mut s, ":bob!b@h INVITE murk #x");

@@ -192,14 +192,59 @@ async fn the_client_certificate_is_presented() {
 #[tokio::test]
 async fn an_unusable_client_certificate_says_so() {
     let s = serve(SERVER).await;
-    for path in [
-        "no/such/file.pem",
-        concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"),
+    let dir = std::env::temp_dir().join(format!("murk-tls-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let text = |b: &[u8]| String::from_utf8(b.to_vec()).unwrap();
+    let (client, server) = (text(CLIENT), text(SERVER));
+    let key_at = |s: &str| {
+        let key = s
+            .lines()
+            .find(|l| l.starts_with("-----BEGIN") && l.contains("KEY"));
+        s.find(key.unwrap()).unwrap()
+    };
+    let cert_at = |s: &str| s.find("-----BEGIN CERTIFICATE").unwrap();
+    let part = |s: &str, from: usize| {
+        let len = s[from..].find("-----END").unwrap();
+        let end = from
+            + len
+            + s[from + len..]
+                .find('\n')
+                .map_or(s.len() - from - len, |n| n + 1);
+        s[from..end].to_string()
+    };
+    let cert = part(&client, cert_at(&client));
+    let locked =
+        "-----BEGIN ENCRYPTED PRIVATE KEY-----\nMAA=\n-----END ENCRYPTED PRIVATE KEY-----\n";
+    for (name, content, why) in [
+        ("missing", None, "no such file"),
+        (
+            "text",
+            Some("hello".to_string()),
+            "no certificate in the file",
+        ),
+        ("bare", Some(cert.clone()), "no private key"),
+        (
+            "locked",
+            Some(format!("{cert}{locked}")),
+            "locked with a password",
+        ),
+        (
+            "mixed",
+            Some(cert + &part(&server, key_at(&server))),
+            "another certificate",
+        ),
+        ("mine.p12", Some("0\u{1}".into()), "openssl pkcs12"),
     ] {
+        let path = dir.join(name);
+        if let Some(c) = content {
+            std::fs::write(&path, c).unwrap();
+        }
+        let path = path.to_str().unwrap();
         let mut to = endpoint(s.port, Some(PIN));
         to.client_cert = Some(path.into());
         let text = hear(to).await.unwrap_err().to_string();
-        let want = format!("The client certificate {path} cannot be used");
-        assert!(text.starts_with(&want), "{text}");
+        let want = format!("The client certificate {path} cannot be used: ");
+        assert!(text.starts_with(&want) && text.contains(why), "{text}");
     }
+    std::fs::remove_dir_all(&dir).unwrap();
 }

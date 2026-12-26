@@ -77,7 +77,8 @@ pub fn save(app: &mut App, v: &Value, connect: bool) -> Result<(), String> {
         .and_then(|x| x.as_bool())
         .unwrap_or(true);
     if sasl_user.is_empty() {
-        n.sasl = None;
+        // The editor does not know of logging in with a certificate.
+        n.sasl = n.sasl.filter(|s| *s == SaslConfig::External);
     } else if let Some(SaslConfig::Plain { username, .. }) = &mut n.sasl {
         *username = sasl_user;
     }

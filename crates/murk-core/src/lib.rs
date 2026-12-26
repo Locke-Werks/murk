@@ -1,5 +1,7 @@
 //! Murk engine: connections, IRCv3 negotiation and tracked state, shared by every frontend.
 
+#[cfg(feature = "sockets")]
+mod client_cert;
 pub mod config;
 pub mod conn;
 pub mod engine;
