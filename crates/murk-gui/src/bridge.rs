@@ -261,7 +261,7 @@ pub mod qobject {
     impl cxx_qt::Threading for Controller {}
 }
 
-use crate::model;
+use crate::view::{self, Shown};
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::QString;
 use murk_client::App;
@@ -309,89 +309,12 @@ struct Upd {
     relaunch: Option<PathBuf>,
 }
 
-#[derive(Default, PartialEq, Clone)]
-struct Shown {
-    buffer: Option<(u32, Option<String>)>,
-    rev: u64,
-    len: usize,
-    last: Option<(SystemTime, String)>,
-}
-
 fn qs(s: &str) -> QString {
     QString::from(s)
 }
 
 fn json_str(v: &serde_json::Value) -> QString {
     QString::from(v.to_string().as_str())
-}
-
-/// Logged lines for the search and mentions views. Matches of `query` words are marked.
-fn stored_json(hits: &[murk_store::Stored], query: Option<&str>) -> serde_json::Value {
-    let words: Vec<String> = query
-        .map(|q| {
-            q.split_whitespace()
-                .map(|w| w.trim_matches('"').to_lowercase())
-                .filter(|w| w.len() > 1)
-                .collect()
-        })
-        .unwrap_or_default();
-    let mark = |text: &str| -> String {
-        let plain = murk_proto::format::strip(text);
-        if words.is_empty() {
-            return crate::html::escape(&plain);
-        }
-        // Mark case-insensitively on char boundaries of the original text.
-        let lower = plain.to_lowercase();
-        if lower.len() != plain.len() {
-            return crate::html::escape(&plain);
-        }
-        let mut out = String::new();
-        let mut i = 0;
-        while i < plain.len() {
-            let hit = words.iter().find(|w| {
-                lower[i..].starts_with(w.as_str()) && plain.is_char_boundary(i + w.len())
-            });
-            match hit {
-                Some(w) => {
-                    out.push_str(&format!(
-                        "<b><u>{}</u></b>",
-                        crate::html::escape(&plain[i..i + w.len()])
-                    ));
-                    i += w.len();
-                }
-                None => {
-                    let c = plain[i..].chars().next().unwrap();
-                    out.push_str(&crate::html::escape(&c.to_string()));
-                    i += c.len_utf8();
-                }
-            }
-        }
-        out
-    };
-    let v: Vec<_> = hits
-        .iter()
-        .map(|s| {
-            let sender = s.sender.clone().unwrap_or_default();
-            let ms = s
-                .time
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as i64)
-                .unwrap_or(0);
-            let t = chrono::DateTime::from_timestamp_millis(ms)
-                .unwrap_or_default()
-                .with_timezone(&chrono::Local);
-            serde_json::json!({
-                "network": s.network,
-                "buffer": s.buffer,
-                "sender": sender,
-                "initial": model::initial(&sender),
-                "color": crate::html::nick_color(&sender),
-                "html": mark(&s.text),
-                "when": t.format("%b %-d, %H:%M").to_string(),
-            })
-        })
-        .collect();
-    v.into()
 }
 
 /// Undo URL percent-encoding (file URLs from drag and drop and file dialogs).
@@ -412,40 +335,6 @@ fn percent_decode(s: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
-}
-
-/// Chat volume over the last 30 minutes in 12 bins, oldest first, scaled 0..=8.
-/// Empty when the buffer has been quiet, so idle rooms draw nothing.
-fn pulse(lines: &std::collections::VecDeque<murk_core::Line>) -> Vec<u8> {
-    use murk_core::LineKind;
-    const BINS: usize = 12;
-    const SPAN: u64 = 30 * 60;
-    let now = std::time::SystemTime::now();
-    let mut bins = [0u32; BINS];
-    for l in lines.iter().rev() {
-        let Ok(age) = now.duration_since(l.time) else {
-            continue;
-        };
-        let age = age.as_secs();
-        if age >= SPAN {
-            break;
-        }
-        if matches!(
-            l.kind,
-            LineKind::Privmsg | LineKind::Action | LineKind::Notice
-        ) {
-            bins[BINS - 1 - (age * BINS as u64 / SPAN) as usize] += 1;
-        }
-    }
-    let max = *bins.iter().max().unwrap_or(&0);
-    if max == 0 {
-        return Vec::new();
-    }
-    // Scale against a floor so a single line does not look like a riot.
-    let top = max.max(6);
-    bins.iter()
-        .map(|&n| ((n * 8).div_ceil(top)) as u8)
-        .collect()
 }
 
 /// The FILEHOST URL the active buffer's network advertises (`draft/FILEHOST`,
@@ -785,31 +674,9 @@ impl qobject::Controller {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-            let since = |secs: u64| {
-                let d = secs;
-                match d {
-                    0..60 => format!("{d}s"),
-                    60..3600 => format!("{}m", d / 60),
-                    3600..86400 => format!("{}h {}m", d / 3600, (d % 3600) / 60),
-                    _ => format!("{}d {}h", d / 86400, (d % 86400) / 3600),
-                }
-            };
-            let json = serde_json::json!({
-                "nick": w.nick,
-                "initial": model::initial(&w.nick),
-                "color": crate::html::nick_color(&w.nick),
-                "mask": format!("{}@{}", w.user, w.host),
-                "realname": murk_proto::format::strip(&w.realname),
-                "server": w.server,
-                "account": w.account.unwrap_or_default(),
-                "channels": w.channels,
-                "idle": w.idle_secs.map(since).unwrap_or_default(),
-                "online": w.signon.map(|s| since(now.saturating_sub(s))).unwrap_or_default(),
-                "away": w.away.unwrap_or_default(),
-                "operator": w.operator,
-                "secure": w.secure,
-            });
-            self.as_mut().whois_ready(qs(&w.nick), json_str(&json));
+            let nick = qs(&w.nick);
+            self.as_mut()
+                .whois_ready(nick, json_str(&view::profile(w, now)));
         }
         if let Some(a) = alert {
             let idx = self
@@ -840,165 +707,9 @@ impl qobject::Controller {
             return;
         };
         let active = app.active;
-        let mut list = Vec::new();
-        let mut last_net = None;
-        for (i, b) in app.buffers.iter().enumerate() {
-            let net = app.networks.get(&b.network);
-            let net_name = net.map(|n| n.name.clone()).unwrap_or_default();
-            list.push(serde_json::json!({
-                "index": i,
-                "name": b.name.clone().unwrap_or_else(|| net_name.clone()),
-                "network": net_name,
-                "firstOfNetwork": last_net != Some(b.network),
-                "server": b.name.is_none(),
-                "channel": b.is_channel_like(),
-                "unread": b.unread,
-                "highlight": b.highlighted,
-                "joined": b.joined || b.name.is_none() || !b.is_channel_like(),
-                "state": match net.map(|n| n.state) {
-                    Some(ConnState::Connected) => "connected",
-                    Some(ConnState::Connecting) | Some(ConnState::Registering) => "connecting",
-                    _ => "disconnected",
-                },
-                "active": i == active,
-                "typing": !b.typing.is_empty(),
-                "muted": app.is_muted(i),
-                "notify": app.notify_level(i).name(),
-                "pulse": pulse(&b.lines),
-            }));
-            last_net = Some(b.network);
-        }
-        let buffers = json_str(&serde_json::Value::Array(list));
-
-        let mut title = String::new();
-        let mut network = String::new();
-        let mut topic = String::new();
-        let mut modes = String::new();
-        let mut kind = "none";
-        let mut nicks = serde_json::Value::Array(vec![]);
-        let mut own_nick = String::new();
-        let mut typing = String::new();
-        let mut shown = Shown::default();
-        let mut reset = None;
-        let mut appended = None;
-        let mut changed = Vec::new();
-        if let Some(b) = app.buffers.get(active) {
-            let net = app.networks.get(&b.network);
-            own_nick = net.map(|n| n.nick.clone()).unwrap_or_default();
-            network = net.map(|n| n.name.clone()).unwrap_or_default();
-            kind = if b.name.is_none() {
-                "server"
-            } else if b.is_channel_like() {
-                "channel"
-            } else {
-                "query"
-            };
-            title = match (&b.name, net) {
-                (Some(n), _) => n.clone(),
-                (None, Some(net)) => net.name.clone(),
-                (None, None) => String::new(),
-            };
-            if b.name.is_none()
-                && let Some(n) = net
-                && n.state == ConnState::Disconnected
-            {
-                topic = match &n.detail {
-                    Some(d) => format!("Disconnected: {}", crate::html::escape(d)),
-                    None => "Disconnected".into(),
-                };
-            }
-            if let Some(name) = &b.name {
-                let st = app.engine.with_state(b.network, |s| {
-                    let ch = s.channel(name);
-                    let topic = ch.and_then(|c| c.topic.clone());
-                    let modes = ch.map(|c| c.modes.clone()).unwrap_or_default();
-                    let members: Vec<_> = s
-                        .sorted_members(name)
-                        .into_iter()
-                        .map(|m| {
-                            serde_json::json!({
-                                "prefix": m.highest_prefix().map(String::from).unwrap_or_default(),
-                                "nick": m.nick,
-                                "initial": model::initial(&m.nick),
-                                "color": crate::html::nick_color(&m.nick),
-                                "away": m.away,
-                            })
-                        })
-                        .collect();
-                    (topic, modes, members)
-                });
-                if let Some((t, m, list)) = st {
-                    topic = t.map(|t| crate::html::styled(&t)).unwrap_or_default();
-                    modes = if m.is_empty() { m } else { format!("+{m}") };
-                    nicks = serde_json::Value::Array(list);
-                }
-            }
-            if !b.typing.is_empty() {
-                let mut who: Vec<&str> = b.typing.keys().map(String::as_str).collect();
-                who.sort();
-                typing = match who.len() {
-                    1 => format!("{} is typing", who[0]),
-                    2 => format!("{} and {} are typing", who[0], who[1]),
-                    n => format!("{n} people are typing"),
-                };
-            }
-            shown = Shown {
-                buffer: Some((b.network, b.name.clone())),
-                rev: b.rev,
-                len: b.lines.len(),
-                last: b.lines.back().map(|l| (l.time, l.text.clone())),
-            };
-            let me = own_nick.as_str();
-            let all = || {
-                (0..b.lines.len())
-                    .map(|i| model::line(b, i, me))
-                    .collect::<Vec<_>>()
-            };
-            if prev.buffer != shown.buffer || prev.last.is_none() {
-                reset = Some(all());
-            } else if prev.rev != shown.rev {
-                if prev.last != shown.last {
-                    // Find the last line the view has and send what follows it.
-                    let pos = b.lines.iter().rev().take(2000).position(|l| {
-                        prev.last
-                            .as_ref()
-                            .is_some_and(|(t, s)| *t == l.time && *s == l.text)
-                    });
-                    match pos {
-                        Some(n) if b.lines.len() >= prev.len => {
-                            let start = b.lines.len() - n;
-                            appended = Some(
-                                (start..b.lines.len())
-                                    .map(|i| model::line(b, i, me))
-                                    .collect::<Vec<_>>(),
-                            );
-                            // The line before may have been the end of a membership run that now continues.
-                            if start > 0
-                                && start < b.lines.len()
-                                && murk_client::fold::is_foldable(&b.lines[start - 1])
-                                && murk_client::fold::is_foldable(&b.lines[start])
-                            {
-                                changed.push(((start - 1) as i32, model::line(b, start - 1, me)));
-                            }
-                        }
-                        _ => reset = Some(all()),
-                    }
-                } else if prev.len != shown.len {
-                    reset = Some(all());
-                }
-                if reset.is_none() {
-                    for id in &dirty {
-                        if let Some(i) =
-                            b.lines.iter().rposition(|l| l.msgid.as_deref() == Some(id))
-                        {
-                            changed.push((i as i32, model::line(b, i, me)));
-                        }
-                    }
-                }
-            }
-        } else if prev.buffer.is_some() {
-            reset = Some(vec![]);
-        }
+        let buffers = json_str(&view::buffer_list(app));
+        let head = view::header(app);
+        let (shown, changes) = view::changes(app, &prev, &dirty);
         let status = app
             .status
             .as_ref()
@@ -1057,29 +768,29 @@ impl qobject::Controller {
             this.as_mut().set_buffers(buffers);
         }
         this.as_mut().set_active(active as i32);
-        this.as_mut().set_title(qs(&title));
-        this.as_mut().set_network(qs(&network));
-        this.as_mut().set_topic(qs(&topic));
-        this.as_mut().set_modes(qs(&modes));
-        let nicks = json_str(&nicks);
+        this.as_mut().set_title(qs(&head.title));
+        this.as_mut().set_network(qs(&head.network));
+        this.as_mut().set_topic(qs(&head.topic));
+        this.as_mut().set_modes(qs(&head.modes));
+        let nicks = json_str(&head.nicks);
         if *this.nicks() != nicks {
             this.as_mut().set_nicks(nicks);
         }
         this.as_mut().set_status(qs(&status));
-        this.as_mut().set_typing(qs(&typing));
-        this.as_mut().set_nick(qs(&own_nick));
-        this.as_mut().set_kind(qs(kind));
+        this.as_mut().set_typing(qs(&head.typing));
+        this.as_mut().set_nick(qs(&head.nick));
+        this.as_mut().set_kind(qs(head.kind));
         if moved {
             this.as_mut().draft_changed(qs(&draft), json_str(&reply));
         }
-        if let Some(r) = reset {
+        if let Some(r) = changes.reset {
             this.as_mut().lines_reset(json_str(&r.into()));
-        } else if let Some(a) = appended
+        } else if let Some(a) = changes.appended
             && !a.is_empty()
         {
             this.as_mut().lines_appended(json_str(&a.into()));
         }
-        for (i, l) in changed {
+        for (i, l) in changes.changed {
             this.as_mut().line_changed(i, json_str(&l));
         }
     }
@@ -1441,14 +1152,17 @@ impl qobject::Controller {
             return qs("[]");
         }
         let hits = store.search(&q, None, None, 200).unwrap_or_default();
-        json_str(&stored_json(&hits, Some(&q)))
+        json_str(&view::stored(&hits, Some(&q)))
     }
 
     pub fn mentions(&self) -> QString {
         let Some(store) = self.app.as_ref().and_then(|a| a.store.as_ref()) else {
             return qs("[]");
         };
-        json_str(&stored_json(&store.mentions(300).unwrap_or_default(), None))
+        json_str(&view::stored(
+            &store.mentions(300).unwrap_or_default(),
+            None,
+        ))
     }
 
     pub fn open_stored(mut self: Pin<&mut Self>, network: &QString, buffer: &QString) -> bool {

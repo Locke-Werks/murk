@@ -5,7 +5,10 @@
 mod bridge;
 mod html;
 mod model;
+#[cfg(test)]
+mod pins;
 mod spell;
+mod view;
 
 use cxx_qt_lib::{QGuiApplication, QQmlApplicationEngine, QString, QUrl};
 use std::sync::OnceLock;
