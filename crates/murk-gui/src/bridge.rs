@@ -123,7 +123,7 @@ pub mod qobject {
         fn load_older(self: Pin<&mut Controller>);
 
         #[qinvokable]
-        fn tick(self: Pin<&mut Controller>);
+        fn tick(self: Pin<&mut Controller>, looking: bool);
 
         /// Called on every change of the message box, including to nothing.
         #[qinvokable]
@@ -622,6 +622,7 @@ impl qobject::Controller {
         let engine = Engine::new();
         let mut events = engine.subscribe();
         let mut app = App::new(engine, store, config, murk_desktop::host());
+        app.options.sync_read = true;
         let logging = app.store.is_some();
         let keeper = logging.then(|| murk_desktop::Keeper::new(&dir, &mut app));
         let startup: Vec<String> = app
@@ -930,13 +931,15 @@ impl qobject::Controller {
         self.with_app(|app| app.load_older());
     }
 
-    pub fn tick(mut self: Pin<&mut Self>) {
+    /// `looking` when the window has the focus and shows the newest messages.
+    pub fn tick(mut self: Pin<&mut Self>, looking: bool) {
         let r = self.as_mut().rust_mut().get_mut();
         if let Some(app) = &mut r.app {
             if let Some(keeper) = &mut r.keeper {
                 keeper.tick(app);
             }
             r.watch.tick(app);
+            app.set_reading(looking && !murk_desktop::person::away());
         }
         self.with_app(|app| app.tick());
     }

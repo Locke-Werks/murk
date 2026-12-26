@@ -438,6 +438,8 @@ fn can_wait(cmd: &Command) -> bool {
     match cmd {
         Command::History { .. } | Command::Chathistory(_) | Command::MarkRead { .. } => true,
         Command::Labeled { command, .. } => can_wait(command),
+        // The question how far another device has read.
+        Command::Raw(line) => line.starts_with("MARKREAD "),
         _ => false,
     }
 }
@@ -1083,6 +1085,9 @@ fn take_copies(out: &mut Output) -> Vec<Event> {
 
 /// What to call a command that was not sent. None for what nobody typed.
 fn name_of(cmd: &Command) -> Option<String> {
+    if can_wait(cmd) {
+        return None;
+    }
     let name = match cmd {
         Command::Labeled { command, .. } | Command::Typed { command, .. } => {
             return name_of(command);

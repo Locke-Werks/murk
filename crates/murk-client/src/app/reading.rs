@@ -3,6 +3,10 @@
 use super::{App, Buffer, NotifyLevel};
 use murk_core::{Command, NetworkId};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::time::Instant;
+
+/// In a busy channel not every message is worth telling the other devices about.
+const PAUSE: Duration = Duration::from_secs(3);
 
 /// Servers keep milliseconds. Comparing anything finer would never settle.
 fn whole_ms(t: SystemTime) -> SystemTime {
@@ -16,9 +20,67 @@ impl Buffer {
         self.mentions = 0;
         self.highlighted = false;
     }
+
+    /// Up to where it was read on this device.
+    fn read_up_to(&self) -> Option<SystemTime> {
+        self.read_marker.max(self.read_here)
+    }
 }
 
 impl App {
+    /// Say whether somebody is looking at the newest messages of what is on screen:
+    /// the window has the focus, is not scrolled up, and the person is there. While
+    /// that is so, `tick` tells the other devices how far they have read, see
+    /// `Options::sync_read`. Otherwise they hear of it when the conversation is left.
+    pub fn set_reading(&mut self, reading: bool) {
+        self.reading = reading;
+    }
+
+    pub(super) fn read_on_screen(&mut self) {
+        let paused = self.read_told.is_some_and(|t| t.elapsed() < PAUSE);
+        if !self.reading || !self.options.sync_read || paused {
+            return;
+        }
+        for i in self.viewed() {
+            let b = &mut self.buffers[i];
+            let newest = b.newest_time();
+            if newest > b.read_up_to() {
+                // The marker stays until the conversation is left, as it is where the
+                // view draws the line between old and new.
+                b.read_here = newest;
+                b.marker_guessed = false;
+                self.read_told = Some(Instant::now());
+                self.keep_marker(i);
+            }
+        }
+    }
+
+    /// Servers tell the marker of a channel on joining it, and that of a private
+    /// conversation only when asked.
+    pub(super) fn ask_marker(&self, idx: usize) {
+        let b = &self.buffers[idx];
+        if let Some(name) = &b.name
+            && self.options.sync_read
+            && !b.is_channel_like()
+            && self.registered(b.network)
+            && self
+                .engine
+                .with_state(b.network, |s| s.has_cap("draft/read-marker"))
+                == Some(true)
+        {
+            let ask = Command::Raw(format!("MARKREAD {name}"));
+            self.engine.send(b.network, ask);
+        }
+    }
+
+    pub(super) fn ask_markers(&self, network: NetworkId) {
+        for i in 0..self.buffers.len() {
+            if self.buffers[i].network == network {
+                self.ask_marker(i);
+            }
+        }
+    }
+
     pub(super) fn mark_place(&mut self, idx: usize) {
         let Some(b) = self.buffers.get_mut(idx) else {
             return;
@@ -61,7 +123,7 @@ impl App {
     /// Write the marker of a conversation down and tell the server.
     fn keep_marker(&mut self, idx: usize) {
         let b = &self.buffers[idx];
-        let Some(time) = b.read_marker else { return };
+        let Some(time) = b.read_up_to() else { return };
         if let Some(store) = &self.store {
             let net = self.net_name(b.network);
             let name = b.name.as_deref().unwrap_or(murk_store::SERVER_BUFFER);
@@ -96,11 +158,12 @@ impl App {
             return;
         };
         let b = &mut self.buffers[idx];
-        b.server_marker = time.map(whole_ms);
+        // An older one crossed ours on the way.
+        b.server_marker = b.server_marker.max(time.map(whole_ms));
         if std::mem::take(&mut b.marker_guessed) && time.is_some() {
             b.read_marker = None;
         }
-        let ours = b.read_marker.map(whole_ms);
+        let ours = b.read_up_to().map(whole_ms);
         if ours < b.server_marker {
             b.read_marker = time;
             self.keep_marker(idx);

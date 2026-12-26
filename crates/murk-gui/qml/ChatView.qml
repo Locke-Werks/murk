@@ -6,6 +6,7 @@ import Murk
 Item {
     id: root
     property alias composer: composer
+    readonly property bool atNewest: list.stick
     property bool showNicks: true
     signal pickReaction(string msgid, Item anchor)
     signal celebrate()

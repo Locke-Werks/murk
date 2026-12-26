@@ -71,7 +71,7 @@ ApplicationWindow {
             chat.composer.focusInput()
     }
 
-    Timer { interval: 1000; running: true; repeat: true; onTriggered: Core.ctl.tick() }
+    Timer { interval: 1000; running: true; repeat: true; onTriggered: Core.ctl.tick(win.active && chat.atNewest) }
 
     // A friend coming online gets a toast. Who is already online when we connect
     // does not: that is the sidebar's job, and a burst of toasts at startup is noise.

@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 mod keeper;
 pub use keeper::Keeper;
+pub mod person;
 mod watch;
 pub use watch::NetworkWatch;
 

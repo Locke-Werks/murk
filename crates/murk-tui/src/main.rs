@@ -5,9 +5,9 @@ mod ui;
 mod update;
 
 use crossterm::event::{
-    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-    Event as TermEvent, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton,
-    MouseEventKind,
+    DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
+    EnableFocusChange, EnableMouseCapture, Event as TermEvent, EventStream, KeyCode, KeyEvent,
+    KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
@@ -17,7 +17,7 @@ use murk_config::Config;
 use murk_core::Engine;
 use std::io::Write;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const USAGE: &str = "Usage: murk [--config <path>] [--no-log] [network...]
        murk secret set <name>   (stores stdin in the OS keyring)
@@ -122,6 +122,7 @@ async fn main() {
     let tz_offset = i64::from(chrono::Local::now().offset().local_minus_utc());
     let engine = Engine::new();
     let mut app = App::new(engine.clone(), store, config, murk_desktop::host());
+    app.options.sync_read = true;
     app.config_path = Some(args.config.clone());
     let logging = app.store.is_some();
     let mut keeper =
@@ -145,7 +146,12 @@ async fn main() {
     }
 
     let mut terminal = ratatui::init();
-    let _ = execute!(std::io::stdout(), EnableBracketedPaste, EnableMouseCapture);
+    let _ = execute!(
+        std::io::stdout(),
+        EnableBracketedPaste,
+        EnableMouseCapture,
+        EnableFocusChange
+    );
     let mut updater = update::Updater::new();
     updater.startup(&mut app);
     let result = run(
@@ -160,7 +166,8 @@ async fn main() {
     let _ = execute!(
         std::io::stdout(),
         DisableBracketedPaste,
-        DisableMouseCapture
+        DisableMouseCapture,
+        DisableFocusChange
     );
     ratatui::restore();
     if let Err(e) = result {
@@ -186,6 +193,7 @@ async fn run(
     let mut input = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     let mut watch = murk_desktop::NetworkWatch::new();
+    let mut person = Person::new();
     let mut last_drawn: Vec<(String, ratatui::layout::Rect)> = Vec::new();
     let mut hits = ui::Hits::default();
 
@@ -277,7 +285,10 @@ async fn run(
                 Err(_) => return Ok(()),
             },
             ev = input.next() => match ev {
-                Some(Ok(e)) => handle_term(app, &mut media, &hits, e),
+                Some(Ok(e)) => {
+                    person.note(&e, Instant::now());
+                    handle_term(app, &mut media, &hits, e);
+                }
                 Some(Err(e)) => return Err(e),
                 None => return Ok(()),
             },
@@ -300,9 +311,40 @@ async fn run(
                     k.tick(app);
                 }
                 watch.tick(app);
+                let newest = app.current().is_some_and(|b| b.scroll == 0);
+                app.set_reading(newest && person.is_here(Instant::now()));
                 app.tick();
             }
         }
+    }
+}
+
+/// Whether somebody looks at the terminal. Not every terminal tells about the focus,
+/// but keys only come from somebody who is there.
+struct Person {
+    focused: bool,
+    last: Instant,
+}
+
+impl Person {
+    fn new() -> Person {
+        Person {
+            focused: true,
+            last: Instant::now(),
+        }
+    }
+
+    fn note(&mut self, ev: &TermEvent, now: Instant) {
+        match ev {
+            TermEvent::Resize(..) => return,
+            TermEvent::FocusLost => self.focused = false,
+            _ => self.focused = true,
+        }
+        self.last = now;
+    }
+
+    fn is_here(&self, now: Instant) -> bool {
+        self.focused && now.saturating_duration_since(self.last) < murk_desktop::person::AWAY
     }
 }
 
@@ -568,4 +610,26 @@ fn catch_up(app: &mut App, events: &mut tokio::sync::broadcast::Receiver<murk_co
         }
     }
     app.events_lost();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn somebody_is_here_while_the_terminal_hears_of_them() {
+        let mut p = Person::new();
+        let start = p.last;
+        let after = |s| start + Duration::from_secs(s);
+        assert!(p.is_here(after(100)));
+        assert!(!p.is_here(after(200)));
+        p.note(&TermEvent::Resize(80, 25), after(200));
+        assert!(!p.is_here(after(200)));
+        p.note(&TermEvent::Paste("x".into()), after(200));
+        assert!(p.is_here(after(300)));
+        p.note(&TermEvent::FocusLost, after(300));
+        assert!(!p.is_here(after(301)));
+        p.note(&TermEvent::FocusGained, after(400));
+        assert!(p.is_here(after(401)));
+    }
 }

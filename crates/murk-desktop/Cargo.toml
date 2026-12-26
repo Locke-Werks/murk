@@ -12,6 +12,9 @@ keyring = "4.2.0"
 murk-client = { path = "../murk-client" }
 murk-config = { path = "../murk-config" }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_System_SystemInformation", "Win32_UI_Input_KeyboardAndMouse"] }
+
 [dev-dependencies]
 murk-core = { path = "../murk-core" }
 murk-store = { path = "../murk-store" }

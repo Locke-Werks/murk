@@ -116,6 +116,8 @@ pub struct Buffer {
     pub refusal: Option<Refusal>,
     /// The read marker as the server last had it.
     server_marker: Option<SystemTime>,
+    /// Read up to here while it was on screen, see `App::set_reading`.
+    read_here: Option<SystemTime>,
     /// `read_marker` is when we came, and nobody has read anything yet.
     marker_guessed: bool,
     /// Reactions by target msgid: emoji and who reacted, in arrival order.
@@ -150,6 +152,7 @@ impl Buffer {
             was_joined: false,
             refusal: None,
             server_marker: None,
+            read_here: None,
             marker_guessed: false,
             reactions: HashMap::new(),
             read_marker: None,
@@ -372,6 +375,9 @@ pub struct App {
     /// The conversation the text in `editor` belongs to.
     editing: Option<(NetworkId, Option<String>)>,
     last_typing_sent: Option<Instant>,
+    reading: bool,
+    /// When the server last heard how far somebody has read on screen.
+    read_told: Option<tokio::time::Instant>,
     /// Protocol traffic log, enabled with MURK_RAW_LOG=<path>.
     raw_log: Option<std::fs::File>,
     /// The hidden words that what is loaded was chosen by.
@@ -463,6 +469,8 @@ impl App {
             adding: None,
             editing: None,
             last_typing_sent: None,
+            reading: false,
+            read_told: None,
             pending_focus: Vec::new(),
             raw_log: std::env::var_os("MURK_RAW_LOG").and_then(|p| {
                 std::fs::OpenOptions::new()
@@ -737,6 +745,7 @@ impl App {
         if self.options.count_missed {
             self.recount(pos);
         }
+        self.ask_marker(pos);
         pos
     }
 
@@ -849,6 +858,7 @@ impl App {
                         if !self.visiting(network) {
                             self.settle_in(network);
                         }
+                        self.ask_markers(network);
                         self.script_event(network, "connect", &[("network", &name)])
                     }
                     ConnState::Disconnected => {
@@ -1855,6 +1865,7 @@ impl App {
         self.settle_arrived();
         self.tell_retry();
         self.catch_up_tick();
+        self.read_on_screen();
         for (_, msg) in self.transfers.poll() {
             self.info(&msg);
         }
