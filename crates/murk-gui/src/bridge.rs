@@ -332,6 +332,13 @@ pub struct ControllerRust {
     next_upload: i32,
 }
 
+impl ControllerRust {
+    /// Not `path`, which is empty until `start`, when the settings panel has already asked.
+    fn settings_file(&self) -> PathBuf {
+        crate::config_path()
+    }
+}
+
 #[derive(Default)]
 struct Upd {
     available: Option<murk_update::Update>,
@@ -1555,7 +1562,7 @@ impl qobject::Controller {
     }
 
     pub fn config_path(&self) -> QString {
-        qs(&self.path.display().to_string())
+        qs(&self.settings_file().display().to_string())
     }
 
     pub fn shutdown(mut self: Pin<&mut Self>) {
@@ -1653,6 +1660,20 @@ impl qobject::Controller {
                     self.install_update();
                 }
             }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_settings_file_is_known_before_the_start() {
+        // The settings panel asks once, while the window is being made.
+        assert_eq!(
+            ControllerRust::default().settings_file(),
+            crate::config_path()
+        );
+    }
+}
             Ok(None) if manual => self.publish_update(serde_json::json!({
                 "state": "current", "version": env!("CARGO_PKG_VERSION"), "manual": true,
             })),
