@@ -214,10 +214,10 @@ pub mod qobject {
         #[qinvokable]
         fn command_hints(self: &Controller, text: &QString) -> QString;
 
-        /// Which of `entries`, JSON `[{label, weight}]`, to show for what was typed
-        /// in the palette: JSON array of their indexes, best first.
+        /// Which of `entries`, JSON `[{label, weight}]`, match what was typed in the
+        /// palette: JSON array of `[index, score]`, in the order given.
         #[qinvokable]
-        fn rank(self: &Controller, query: &QString, entries: &QString) -> QString;
+        fn palette_hits(self: &Controller, query: &QString, entries: &QString) -> QString;
 
         /// The links in a message that get a preview card: JSON array.
         #[qinvokable]
@@ -1228,10 +1228,10 @@ impl qobject::Controller {
         json_str(&serde_json::json!(hints))
     }
 
-    pub fn rank(&self, query: &QString, entries: &QString) -> QString {
+    pub fn palette_hits(&self, query: &QString, entries: &QString) -> QString {
         let entries: Vec<jump::Entry> =
             serde_json::from_str(&entries.to_string()).unwrap_or_default();
-        json_str(&jump::rank(&query.to_string(), &entries).into())
+        json_str(&serde_json::json!(jump::hits(&query.to_string(), &entries)))
     }
 
     pub fn links(&self, text: &QString) -> QString {

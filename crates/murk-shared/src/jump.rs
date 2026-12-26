@@ -51,17 +51,23 @@ pub fn fuzzy(query: &str, label: &str) -> f64 {
     }
 }
 
-/// Indexes of the entries to show for `query`, best first.
-pub fn rank(query: &str, entries: &[Entry]) -> Vec<usize> {
-    let mut hits: Vec<(f64, usize)> = entries
+/// The entries that match `query`, in the order given: index and score.
+pub fn hits(query: &str, entries: &[Entry]) -> Vec<(usize, f64)> {
+    entries
         .iter()
         .enumerate()
-        .map(|(i, e)| (fuzzy(query, &e.label), i))
-        .filter(|(s, _)| *s >= 0.0)
-        .map(|(s, i)| (s + entries[i].weight, i))
-        .collect();
-    hits.sort_by(|a, b| b.0.total_cmp(&a.0));
-    hits.into_iter().take(SHOWN).map(|(_, i)| i).collect()
+        .map(|(i, e)| (i, fuzzy(query, &e.label)))
+        .filter(|(_, s)| *s >= 0.0)
+        .map(|(i, s)| (i, s + entries[i].weight))
+        .collect()
+}
+
+/// Indexes of the entries to show for `query`, best first; equal scores keep the
+/// order given.
+pub fn rank(query: &str, entries: &[Entry]) -> Vec<usize> {
+    let mut hits = hits(query, entries);
+    hits.sort_by(|a, b| b.1.total_cmp(&a.1));
+    hits.into_iter().take(SHOWN).map(|(i, _)| i).collect()
 }
 
 #[cfg(test)]
@@ -106,6 +112,8 @@ mod tests {
         // Nothing typed: by weight, then in the order given.
         assert_eq!(rank("", &all), [2, 3, 1, 0]);
         assert_eq!(rank("rust", &all), [2, 1]);
+        let unsorted: Vec<usize> = hits("rust", &all).into_iter().map(|(i, _)| i).collect();
+        assert_eq!(unsorted, [1, 2]);
         all.extend((0..20).map(|_| entry("x", 0.0)));
         assert_eq!(rank("", &all).len(), 9);
     }
