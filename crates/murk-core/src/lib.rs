@@ -25,6 +25,8 @@ pub use state::{Channel, Member, NetworkState};
 #[cfg(test)]
 mod answers_tests;
 #[cfg(test)]
+mod dial_tests;
+#[cfg(test)]
 mod link_tests;
 #[cfg(test)]
 mod refused_tests;

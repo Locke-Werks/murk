@@ -23,6 +23,9 @@ const PING_IDLE: Duration = Duration::from_secs(120);
 /// How long a server may take over a sign-in that is required.
 const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(30);
 const PING_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long opening a connection may take, with the TLS handshake. Long enough for the
+/// system to give up on one address and try the next.
+const DIAL_TIMEOUT: Duration = Duration::from_secs(60);
 /// How often to ask for the configured nick while another one is in use.
 const REGAIN: Duration = Duration::from_secs(60);
 /// Longest we wait for queued lines (and the QUIT behind them) to be written.
@@ -675,6 +678,23 @@ impl Runner {
 
     /// Open a connection and run it to its end.
     async fn attempt(&mut self, session: &mut Session) -> Exit {
+        // What was said before it began counts for this attempt.
+        loop {
+            match self.rx.try_recv() {
+                // This is the new attempt they ask for.
+                Ok(Msg::Control(Control::ReconnectNow { .. })) => {}
+                Ok(Msg::Control(Control::Reconfigure(config))) => {
+                    self.adopt(session, *config);
+                }
+                Ok(msg) => {
+                    if let Some(exit) = self.while_dialing(session, Some(msg)) {
+                        return exit;
+                    }
+                }
+                Err(mpsc::error::TryRecvError::Empty) => break,
+                Err(mpsc::error::TryRecvError::Disconnected) => return Exit::Stop,
+            }
+        }
         let cfg = &session.config;
         let mut dial = self.transport.connect(Endpoint {
             network: cfg.name.clone(),
@@ -685,46 +705,57 @@ impl Runner {
             pin: cfg.pin.clone(),
             client_cert: cfg.client_cert.clone(),
         });
+        let give_up = Instant::now() + DIAL_TIMEOUT;
         let stream = loop {
-            tokio::select! {
+            let failed = tokio::select! {
                 res = &mut dial => match res {
                     Ok(s) => break s,
-                    Err(e) => {
-                        for cmd in std::mem::take(&mut self.early) {
-                            self.not_sent(&cmd);
-                        }
-                        return ended_by(&e);
-                    }
+                    Err(e) => ended_by(&e),
                 },
-                msg = self.rx.recv() => match msg {
-                    None | Some(Msg::Command(Command::Disconnect { .. })) => return Exit::Stop,
-                    Some(Msg::Command(Command::ConnectWithoutAccount)) => {
-                        session.without_account = true;
-                    }
-                    Some(Msg::Command(cmd)) => self.early.extend(self.give_back(cmd)),
-                    Some(Msg::Control(Control::Suspend { done, .. })) => return Exit::Suspended(done),
-                    // The attempt went out over a path that is gone.
-                    Some(Msg::Control(Control::NetworkChanged)) => {
-                        return Exit::Replace(self.pacing.settle);
-                    }
-                    Some(Msg::Control(Control::ReconnectNow { asked: true })) => {
-                        return Exit::Replace(Duration::ZERO);
-                    }
-                    Some(Msg::Control(Control::Reconfigure(config))) => {
-                        if self.adopt(session, *config) {
-                            return Exit::Reconfigured;
-                        }
-                    }
-                    Some(Msg::Control(Control::Resume { join: true, .. })) => session.visit = false,
-                    Some(Msg::Control(_)) => {}
+                _ = tokio::time::sleep_until(give_up) => {
+                    Exit::Lost("the server did not answer in time".into())
+                }
+                msg = self.rx.recv() => match self.while_dialing(session, msg) {
+                    Some(exit) => return exit,
+                    None => continue,
                 },
+            };
+            for cmd in std::mem::take(&mut self.early) {
+                self.not_sent(&cmd);
             }
+            return failed;
         };
         self.sessions.push_back(Instant::now());
         if self.sessions.len() > 16 {
             self.sessions.pop_front();
         }
         self.connection(session, stream).await
+    }
+
+    /// Act on a message that comes while there is no connection yet. Returns why the
+    /// attempt ends, if it does.
+    fn while_dialing(&mut self, session: &mut Session, msg: Option<Msg>) -> Option<Exit> {
+        match msg {
+            None | Some(Msg::Command(Command::Disconnect { .. })) => return Some(Exit::Stop),
+            Some(Msg::Command(Command::ConnectWithoutAccount)) => session.without_account = true,
+            Some(Msg::Command(cmd)) => self.early.extend(self.give_back(cmd)),
+            Some(Msg::Control(Control::Suspend { done, .. })) => {
+                return Some(Exit::Suspended(done));
+            }
+            // The attempt went out over a path that is gone.
+            Some(Msg::Control(Control::NetworkChanged)) => {
+                return Some(Exit::Replace(self.pacing.settle));
+            }
+            Some(Msg::Control(Control::ReconnectNow { asked: true })) => {
+                return Some(Exit::Replace(Duration::ZERO));
+            }
+            Some(Msg::Control(Control::Reconfigure(config))) => {
+                return self.adopt(session, *config).then_some(Exit::Reconfigured);
+            }
+            Some(Msg::Control(Control::Resume { join: true, .. })) => session.visit = false,
+            Some(Msg::Control(_)) => {}
+        }
+        None
     }
 
     /// Tell about a command that is dropped.
