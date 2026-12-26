@@ -17,6 +17,7 @@ const COMPONENTS: &[&str] = &[
     "qml/Toast.qml",
     "qml/ToastStack.qml",
     "qml/InlineMedia.qml",
+    "qml/MovingPicture.qml",
     "qml/SmoothWheel.qml",
     "qml/Lightbox.qml",
     "qml/PlayGlyph.qml",

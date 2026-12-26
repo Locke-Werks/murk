@@ -231,6 +231,10 @@ pub mod qobject {
         #[qinvokable]
         fn set_badge(self: &Controller, count: i32);
 
+        /// Whether the system is set to reduce animation.
+        #[qinvokable]
+        fn reduce_motion(self: &Controller) -> bool;
+
         /// Change one UI setting and persist it. `value` is JSON.
         #[qinvokable]
         fn set_setting(self: Pin<&mut Controller>, key: &QString, value: &QString);
@@ -1200,6 +1204,15 @@ impl qobject::Controller {
         let qt = self.qt_thread();
         crate::runtime().spawn(async move {
             let preview = p.preview(&url).await;
+            let moves = match &preview {
+                Some(p) if p.kind == "image" => match &p.image {
+                    Some(file) => tokio::fs::read(file)
+                        .await
+                        .is_ok_and(|f| crate::gif::moves(&f)),
+                    None => false,
+                },
+                _ => false,
+            };
             let json = match preview {
                 Some(p) => serde_json::json!({
                     "url": p.url,
@@ -1207,6 +1220,7 @@ impl qobject::Controller {
                     "title": p.title,
                     "description": p.description,
                     "site": p.site,
+                    "moves": moves,
                     "image": p.image.map(|i| format!("file:///{}", i.display().to_string().replace('\\', "/").trim_start_matches('/'))),
                 }),
                 None => serde_json::Value::Null,
@@ -1262,6 +1276,30 @@ impl qobject::Controller {
 
     pub fn set_badge(&self, count: i32) {
         qobject::set_badge_number(count.max(0));
+    }
+
+    /// "Animation effects" in the Windows settings. Elsewhere there is no one place
+    /// to ask with the Qt this builds with, and the answer is no.
+    #[cfg(windows)]
+    pub fn reduce_motion(&self) -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
+        };
+        let mut on = windows::core::BOOL(1);
+        let asked = unsafe {
+            SystemParametersInfoW(
+                SPI_GETCLIENTAREAANIMATION,
+                0,
+                Some((&raw mut on).cast()),
+                Default::default(),
+            )
+        };
+        asked.is_ok() && !on.as_bool()
+    }
+
+    #[cfg(not(windows))]
+    pub fn reduce_motion(&self) -> bool {
+        false
     }
 
     pub fn set_setting(mut self: Pin<&mut Self>, key: &QString, value: &QString) {

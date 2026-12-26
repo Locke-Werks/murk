@@ -73,6 +73,19 @@ QtObject {
         return p === "pending" ? null : p
     }
 
+    // Whether the picture at `url` is an animated GIF to be played.
+    function moves(url) {
+        const p = previewCache[url]
+        return !!p && p !== "pending" && p.moves === true
+    }
+
+    // Asked again whenever Murk comes back to the front, where a change would show.
+    property bool reduceMotion: ctl.reduceMotion()
+    readonly property Connections _motion: Connections {
+        target: Qt.application
+        function onStateChanged() { core.reduceMotion = core.ctl.reduceMotion() }
+    }
+
     readonly property Connections _previews: Connections {
         target: core.ctl
         function onPreviewReady(url, preview) {

@@ -296,6 +296,17 @@ Item {
                             readonly property bool isImage: !!p && p.kind === "image"
                             readonly property bool isCard: !!p && (p.kind === "card" || p.kind === "video")
                             readonly property bool isPlayable: !!p && (p.kind === "movie" || p.kind === "audio")
+                            readonly property bool moves: isImage && p.moves
+                            // Rows are kept ready well above and below what the view shows.
+                            readonly property bool onScreen: {
+                                const v = root.view
+                                if (!moves || !v || !root.visible)
+                                    return false
+                                // mapToItem does not say when its answer changes; these do.
+                                void [v.contentY, v.height, root.y, root.height, y, height]
+                                const top = mapToItem(v, 0, 0).y
+                                return top < v.height && top + height > 0
+                            }
                             width: Math.min(body.width, isImage || isPlayable ? 460 : 520)
                             height: isImage ? imgBox.height : isCard ? card.height : isPlayable && player.item ? player.item.height : 0
                             visible: height > 0
@@ -332,6 +343,14 @@ Item {
                                     sourceSize.height: 600
                                     opacity: status === Image.Ready ? 1 : 0
                                     Behavior on opacity { NumberAnimation { duration: Theme.med } }
+                                    visible: !moving.showing
+                                }
+                                MovingPicture {
+                                    id: moving
+                                    anchors.fill: parent
+                                    file: pv.moves ? pv.p.image : ""
+                                    fillMode: Image.PreserveAspectCrop
+                                    play: pv.moves && pv.onScreen && !Core.reduceMotion && img.status === Image.Ready
                                 }
                                 MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: Core.openLink(pv.modelData) }
                             }

@@ -12,11 +12,14 @@ Popup {
     property string kind: "image"
     // For images, the local cached copy when there is one; otherwise the URL.
     property string source: ""
+    // An animated GIF, played in place of the still picture.
+    property bool moves: false
 
     function show(u, k, s) {
         url = u
         kind = k
         source = s && s.length ? s : u
+        moves = k === "image" && Core.moves(u)
         open()
     }
 
@@ -99,6 +102,16 @@ Popup {
                     mipmap: true
                     asynchronous: true
                     onStatusChanged: if (status === Image.Ready) root.fit()
+                    visible: !moving.showing
+                }
+                // Plays whatever the system says about animation: opening it asked for it.
+                MovingPicture {
+                    id: moving
+                    anchors.fill: parent
+                    smooth: pic.smooth
+                    mipmap: pic.mipmap
+                    file: root.moves ? root.source : ""
+                    play: root.moves && root.visible && pic.status === Image.Ready
                 }
                 // Swallow taps on the picture itself so they do not close the viewer.
                 TapHandler {
