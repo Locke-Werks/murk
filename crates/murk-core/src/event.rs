@@ -174,6 +174,29 @@ pub enum Event {
     },
 }
 
+impl Event {
+    /// The network this is about.
+    pub fn network(&self) -> NetworkId {
+        match self {
+            Event::Line(l) => l.network,
+            Event::State { network, .. }
+            | Event::OwnNick { network, .. }
+            | Event::Joined { network, .. }
+            | Event::Parted { network, .. }
+            | Event::Topic { network, .. }
+            | Event::Members { network, .. }
+            | Event::Typing { network, .. }
+            | Event::Presence { network, .. }
+            | Event::ChannelList { network, .. }
+            | Event::Whois { network, .. }
+            | Event::DccOffer { network, .. }
+            | Event::DccControl { network, .. }
+            | Event::React { network, .. }
+            | Event::Raw { network, .. } => *network,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Command {
     Connect,

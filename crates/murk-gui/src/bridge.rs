@@ -1731,8 +1731,11 @@ impl qobject::Controller {
         let name = name.to_string();
         let path = self.path.clone();
         if let Some(app) = self.as_mut().app_mut() {
-            app.remove_network(&name);
+            let removed = app.remove_network(&name);
             let _ = app.config.save(&path);
+            if let Err(e) = removed {
+                app.set_status(e);
+            }
         }
         self.refresh();
     }

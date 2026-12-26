@@ -493,11 +493,49 @@ impl App {
         Ok(id)
     }
 
-    /// Take a network out of the configuration. The caller saves it.
-    pub fn remove_network(&mut self, name: &str) {
-        self.config
+    /// Take a network out of the configuration, disconnect it, close its buffers
+    /// and delete its passwords. The caller saves the configuration. Its log stays.
+    /// An error means a password is still in the keyring; the rest is done.
+    pub fn remove_network(&mut self, name: &str) -> Result<(), String> {
+        let (gone, left): (Vec<_>, Vec<_>) = std::mem::take(&mut self.config.networks)
+            .into_iter()
+            .partition(|n| n.name.eq_ignore_ascii_case(name));
+        self.config.networks = left;
+        let running: Vec<NetworkId> = self
             .networks
-            .retain(|n| !n.name.eq_ignore_ascii_case(name));
+            .iter()
+            .filter(|(_, n)| n.name.eq_ignore_ascii_case(name))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in running {
+            self.drop_network(id, Some(self.config.identity.quit_message.clone()));
+        }
+        let kept: Vec<&str> = self.config.networks.iter().flat_map(secret_keys).collect();
+        let mut result = Ok(());
+        for key in gone.iter().flat_map(secret_keys) {
+            if !kept.contains(&key)
+                && let Err(murk_config::SecretError::Failed(e)) = self.host.secrets.remove(key)
+            {
+                result = Err(format!(
+                    "Could not delete the password {key} from the keyring: {e}"
+                ));
+            }
+        }
+        result
+    }
+
+    fn drop_network(&mut self, id: NetworkId, reason: Option<String>) {
+        self.engine.send(id, Command::Disconnect { reason });
+        self.engine.remove_network(id);
+        self.networks.remove(&id);
+        self.online.remove(&id);
+        let active = self.current().map(|b| (b.network, b.name.clone()));
+        self.buffers.retain(|b| b.network != id);
+        self.active = active
+            .and_then(|(n, name)| self.find(n, name.as_deref()))
+            .unwrap_or(self.active)
+            .min(self.buffers.len().saturating_sub(1));
+        self.sync_draft();
     }
 
     /// Index of a buffer, creating it after the network's last buffer if missing.
@@ -674,6 +712,10 @@ impl App {
     }
 
     pub fn handle_event(&mut self, ev: Event) {
+        // What a removed network still had to say would open its buffers again.
+        if !self.networks.contains_key(&ev.network()) {
+            return;
+        }
         match ev {
             Event::State {
                 network,
@@ -2241,10 +2283,8 @@ impl App {
                 self.buffers.remove(self.active);
             }
             None => {
-                // Closing a server buffer removes the network and all its buffers.
-                self.engine.remove_network(net);
-                self.networks.remove(&net);
-                self.buffers.retain(|b| b.network != net);
+                // Closing a server buffer closes the network and all its buffers.
+                self.drop_network(net, None);
             }
         }
         self.active = self.active.min(self.buffers.len().saturating_sub(1));
@@ -2273,6 +2313,22 @@ impl App {
             self.info(&l);
         }
     }
+}
+
+/// The keyring entries a network's configuration points to.
+fn secret_keys(n: &murk_config::Network) -> Vec<&str> {
+    let sasl = match &n.sasl {
+        Some(murk_config::SaslConfig::Plain { password, .. }) => Some(password),
+        _ => None,
+    };
+    n.password
+        .iter()
+        .chain(sasl)
+        .filter_map(|s| match s {
+            murk_config::Secret::Keyring { keyring } => Some(keyring.as_str()),
+            murk_config::Secret::Inline(_) => None,
+        })
+        .collect()
 }
 
 /// Glob match (`*` and `?`) of an ignore mask against a nick or full hostmask, case-insensitively.
