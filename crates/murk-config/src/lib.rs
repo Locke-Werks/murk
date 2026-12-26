@@ -491,6 +491,8 @@ impl Config {
             .clone()
             .or_else(|| self.identity.username.clone())
             .unwrap_or(nick);
+        c.own_username = net.username.is_some() || self.identity.username.is_some();
+        c.quit_message = Some(self.identity.quit_message.clone());
         c.realname = net
             .realname
             .clone()

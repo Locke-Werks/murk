@@ -1172,8 +1172,9 @@ impl App {
             }
             return;
         }
-        self.alert_for(&line, false);
+        // Before the alert, which opens the conversation.
         let known = self.find(line.network, line.buffer.as_deref()).is_some();
+        self.alert_for(&line, false);
         let idx = self.buffer_index(line.network, line.buffer.as_deref());
         self.adding = None;
         let on_screen = self.viewed().contains(&idx);

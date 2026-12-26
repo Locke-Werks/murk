@@ -1128,7 +1128,9 @@ impl Session {
                 }
             }
             Command::Disconnect { reason } => {
-                let r = reason.unwrap_or_else(|| "Murk".into());
+                let r = reason
+                    .or_else(|| self.config.quit_message.clone())
+                    .unwrap_or_else(|| "Murk".into());
                 out.send.push(msg("QUIT", &[&r]));
             }
             Command::Connect => {}

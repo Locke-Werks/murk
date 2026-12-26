@@ -345,10 +345,13 @@ fn roll() -> f64 {
 /// Whether a connection made with one of these would do for the other. The nick is
 /// left out, as it can change on an open connection.
 fn same_connection(a: &NetworkConfig, b: &NetworkConfig) -> bool {
+    let from_nick = |c: &NetworkConfig| !c.own_username && c.username == c.nick;
+    let same_user = a.username == b.username || from_nick(a) && from_nick(b);
     (&a.host, a.port, a.tls, a.tls_insecure) == (&b.host, b.port, b.tls, b.tls_insecure)
         && (&a.pin, &a.client_cert) == (&b.pin, &b.client_cert)
         && (&a.password, &a.sasl) == (&b.password, &b.sasl)
-        && (&a.username, &a.realname) == (&b.username, &b.realname)
+        && same_user
+        && a.realname == b.realname
 }
 
 /// How a connection ended by this error is over. The certificate's problem may be

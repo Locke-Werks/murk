@@ -23,7 +23,12 @@ pub struct NetworkConfig {
     pub nick: String,
     pub alt_nicks: Vec<String>,
     pub username: String,
+    /// The person chose `username`. Otherwise it follows the nick, and changes with it
+    /// only on the next connection.
+    pub own_username: bool,
     pub realname: String,
+    /// Said on leaving when the command to leave gives no reason.
+    pub quit_message: Option<String>,
     pub password: Option<String>,
     pub sasl: Option<Sasl>,
     pub autojoin: Vec<String>,
@@ -114,6 +119,8 @@ impl NetworkConfig {
             tls: true,
             tls_insecure: false,
             username: nick.clone(),
+            own_username: false,
+            quit_message: None,
             realname: nick.clone(),
             nick,
             alt_nicks: Vec::new(),

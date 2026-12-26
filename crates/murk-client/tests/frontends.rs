@@ -97,3 +97,47 @@ async fn acting_on_a_conversation_does_not_switch_to_it() {
     assert_eq!(r.app.find(id, Some("#nowhere")), None);
     assert_eq!(r.app.buffers.len(), n);
 }
+
+#[tokio::test]
+async fn a_first_private_message_counts_once() {
+    for count_missed in [true, false] {
+        let mut r = Rig::new();
+        r.app.options.count_missed = count_missed;
+        let (id, mut s) = r.connect().await;
+        r.app.bell = false;
+        s.say(":amy!a@h PRIVMSG murk :hello").await;
+        r.sync(&mut s).await;
+        let amy = r.app.find(id, Some("amy")).unwrap();
+        let b = &r.app.buffers[amy];
+        assert_eq!((b.unread, b.mentions), (1, 1), "{count_missed}");
+        assert!(b.highlighted && r.app.bell, "{count_missed}");
+        assert_eq!(r.app.alerts.len(), 1);
+        s.say(":amy!a@h PRIVMSG murk :again").await;
+        r.sync(&mut s).await;
+        assert_eq!(r.app.buffers[amy].unread, 2, "{count_missed}");
+    }
+}
+
+#[tokio::test]
+async fn only_a_username_somebody_chose_needs_a_new_connection() {
+    let mut r = Rig::new();
+    r.app.config.identity.quit_message = "gone fishing".into();
+    let (_, mut s) = r.connect().await;
+    r.app.config.networks[0].nick = Some("murk2".into());
+    r.app.apply_network("Test").unwrap();
+    // Not a QUIT first: that would end the stream, and this with it.
+    s.until("NICK murk2").await.unwrap();
+    let sent = s.sent().await;
+    assert!(!sent.iter().any(|l| l.starts_with("QUIT")), "{sent:?}");
+
+    // Also when it is changed to the same word as the nick.
+    for (nick, user) in [("murk2", "other"), ("murk3", "murk3"), ("murk4", "murk4")] {
+        let net = &mut r.app.config.networks[0];
+        net.nick = Some(nick.into());
+        net.username = Some(user.into());
+        r.app.apply_network("Test").unwrap();
+        assert_eq!(s.until("QUIT").await.unwrap(), "QUIT :gone fishing");
+        drop(s);
+        s = r.accept().await;
+    }
+}
