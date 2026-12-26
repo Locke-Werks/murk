@@ -1233,7 +1233,9 @@ impl qobject::Controller {
         }
         if self.previewer.is_none() {
             let dir = murk_desktop::data_dir().join("media");
-            let p = murk_media::Previewer::new(dir).ok();
+            let p = murk_media::Previewer::new(dir)
+                .map(|p| p.with_cache_limit(murk_media::cache::DESKTOP_LIMIT))
+                .ok();
             self.as_mut().rust_mut().get_mut().previewer = p;
         }
         let Some(p) = self.previewer.clone() else {

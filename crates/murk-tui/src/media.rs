@@ -66,7 +66,9 @@ impl Media {
         let dir = murk_desktop::data_dir().join("media");
         Media {
             picker,
-            previewer: murk_media::Previewer::new(dir).ok(),
+            previewer: murk_media::Previewer::new(dir)
+                .map(|p| p.with_cache_limit(murk_media::cache::DESKTOP_LIMIT))
+                .ok(),
             entries: HashMap::new(),
             tx,
             rx,

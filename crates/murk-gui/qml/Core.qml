@@ -73,6 +73,20 @@ QtObject {
         return p === "pending" ? null : p
     }
 
+    // The picture of a preview could not be read. The cache may have dropped it since,
+    // so it is fetched again, but only once: it may also be no picture we can show.
+    property var pictureRetried: ({})
+    function pictureFailed(url) {
+        if (pictureRetried[url])
+            return
+        pictureRetried[url] = true
+        delete previewCache[url]
+        previewTick++
+    }
+    function pictureShown(url) {
+        delete pictureRetried[url]
+    }
+
     // Whether the picture at `url` is an animated GIF to be played.
     function moves(url) {
         const p = previewCache[url]

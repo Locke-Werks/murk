@@ -297,6 +297,12 @@ Item {
                             readonly property bool isCard: !!p && (p.kind === "card" || p.kind === "video")
                             readonly property bool isPlayable: !!p && (p.kind === "movie" || p.kind === "audio")
                             readonly property bool moves: isImage && p.moves
+                            function pictureIs(status) {
+                                if (status === Image.Error)
+                                    Core.pictureFailed(modelData)
+                                else if (status === Image.Ready)
+                                    Core.pictureShown(modelData)
+                            }
                             // Rows are kept ready well above and below what the view shows.
                             readonly property bool onScreen: {
                                 const v = root.view
@@ -338,6 +344,7 @@ Item {
                                     id: img
                                     anchors.fill: parent
                                     source: pv.isImage ? pv.p.image : ""
+                                    onStatusChanged: pv.pictureIs(status)
                                     fillMode: Image.PreserveAspectCrop
                                     asynchronous: true
                                     sourceSize.height: 600
@@ -407,6 +414,7 @@ Item {
                                             id: thumb
                                             anchors.fill: parent
                                             source: pv.p && pv.p.image ? pv.p.image : ""
+                                            onStatusChanged: if (pv.isCard) pv.pictureIs(status)
                                             fillMode: Image.PreserveAspectCrop
                                             asynchronous: true
                                             sourceSize.width: 900

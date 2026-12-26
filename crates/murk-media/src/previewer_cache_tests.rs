@@ -2,7 +2,6 @@
 
 use super::address_tests::{cache, server};
 use super::*;
-use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime};
 
 /// A file of `size` bytes, last used `age` seconds ago.
@@ -77,6 +76,70 @@ async fn showing_a_picture_again_counts_as_use_and_a_deleted_one_is_fetched_agai
     assert_eq!(hits.load(Ordering::SeqCst), 2);
     assert!(p.preview(&b).await.unwrap().image.unwrap().exists());
     assert_eq!(hits.load(Ordering::SeqCst), 3);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Wait for the thread that trims.
+async fn until(what: &str, done: impl Fn() -> bool) {
+    for _ in 0..200 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("{what}");
+}
+
+#[tokio::test]
+async fn a_limit_is_kept_at_the_start_and_while_pictures_come_in() {
+    let (addr, _) = server("127.0.0.1", image()).await;
+    let dir = cache("upkeep");
+    let made = || Previewer::with_filter(&dir, |ip| ip.is_loopback()).unwrap();
+    let old: Vec<_> = (0..5)
+        .map(|n| put(&dir_made(&dir), &name(n, "img"), 10, 500 - u64::from(n)))
+        .collect();
+
+    // Without a limit nothing is ever deleted.
+    let free = made();
+    free.preview(&format!("http://{addr}/free")).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(free.cache_size(), 60);
+
+    let p = made().with_upkeep(30, 20);
+    until("not trimmed at the start", || p.cache_size() <= 30).await;
+    assert!(!old[0].exists() && old[4].exists());
+
+    let show = async |n: usize| {
+        let shown = p.preview(&format!("http://{addr}/{n}")).await;
+        shown.unwrap().image.unwrap()
+    };
+    let first = show(0).await;
+    // Below the amount that is worth the work.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(p.cache_size(), 40);
+    let second = show(1).await;
+    until("not trimmed later", || p.cache_size() <= 30).await;
+    // What was just handed out is the last to go.
+    assert!(first.exists() && second.exists() && !old[4].exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn dir_made(dir: &Path) -> PathBuf {
+    std::fs::create_dir_all(dir).unwrap();
+    dir.to_path_buf()
+}
+
+#[tokio::test]
+async fn a_picture_another_murk_deleted_is_fetched_again() {
+    let (addr, hits) = server("127.0.0.1", image()).await;
+    let dir = cache("other");
+    let p = Previewer::with_filter(&dir, |ip| ip.is_loopback()).unwrap();
+    let url = format!("http://{addr}/a");
+    let file = p.preview(&url).await.unwrap().image.unwrap();
+    // The window and the terminal client share the folder.
+    std::fs::remove_file(&file).unwrap();
+    assert!(p.preview(&url).await.unwrap().image.unwrap().exists());
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
     let _ = std::fs::remove_dir_all(dir);
 }
 

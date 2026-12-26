@@ -1,10 +1,14 @@
 //! The pictures of previews on disk, and keeping them to a size. Nothing here runs by
-//! itself: a front end that wants a limit trims when it suits it.
+//! itself: a front end that wants a limit trims when it suits it, or leaves that to
+//! `Previewer::with_cache_limit`.
 
 use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
+
+/// What the desktop and terminal clients let the pictures take, in bytes.
+pub const DESKTOP_LIMIT: u64 = 512 * 1024 * 1024;
 
 /// A partial file this old was left by a crash; no download takes as long.
 const ABANDONED: Duration = Duration::from_secs(3600);

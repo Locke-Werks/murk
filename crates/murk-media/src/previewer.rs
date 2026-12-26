@@ -10,6 +10,7 @@ use reqwest::redirect::Policy;
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[cfg(test)]
@@ -22,8 +23,22 @@ mod cache_tests;
 #[path = "previewer_picture_tests.rs"]
 mod picture_tests;
 
+/// With a limit, the cache is cut down again after this many bytes of new pictures.
+const TRIM_EVERY: u64 = 50 * 1024 * 1024;
+
+/// How much is deleted at a time.
+const TRIM_STEP: u64 = 32 * 1024 * 1024;
+
+struct Upkeep {
+    max_bytes: u64,
+    every: u64,
+    /// Bytes stored since the last time.
+    fresh: AtomicU64,
+}
+
 #[derive(Clone)]
 pub struct Previewer {
+    upkeep: Option<Arc<Upkeep>>,
     client: reqwest::Client,
     allowed: Allowed,
     cache: Cache,
@@ -65,6 +80,7 @@ impl Previewer {
             .build()
             .map_err(|e| e.to_string())?;
         Ok(Previewer {
+            upkeep: None,
             client,
             allowed,
             cache: Cache::new(cache_dir),
@@ -73,16 +89,65 @@ impl Previewer {
         })
     }
 
+    /// Keep the cache at about `max_bytes`: it is trimmed now, and again whenever some
+    /// more pictures have come in, on a thread of its own. Without this the cache only
+    /// shrinks when `trim_cache` or `clear_cache` is called.
+    pub fn with_cache_limit(self, max_bytes: u64) -> Self {
+        self.with_upkeep(max_bytes, TRIM_EVERY)
+    }
+
+    fn with_upkeep(mut self, max_bytes: u64, every: u64) -> Self {
+        self.upkeep = Some(Arc::new(Upkeep {
+            max_bytes,
+            every,
+            fresh: AtomicU64::new(0),
+        }));
+        self.trim_aside(max_bytes);
+        self
+    }
+
+    /// Count a new picture, and trim when there were enough of them.
+    fn stored(&self, bytes: u64) {
+        if let Some(u) = &self.upkeep
+            && u.fresh.fetch_add(bytes, Ordering::Relaxed) + bytes >= u.every
+        {
+            u.fresh.store(0, Ordering::Relaxed);
+            self.trim_aside(u.max_bytes);
+        }
+    }
+
+    fn trim_aside(&self, max_bytes: u64) {
+        let p = self.clone();
+        // Without a thread the cache stays as it is until the next time.
+        let _ = std::thread::Builder::new()
+            .name("murk-media-trim".into())
+            .spawn(move || {
+                // In steps, as previews wait while one is made, and the first time
+                // years of pictures may have to go.
+                loop {
+                    let size = p.cache_size();
+                    let step = max_bytes.max(size.saturating_sub(TRIM_STEP));
+                    if size <= max_bytes || p.trim_cache(step).is_err() {
+                        break;
+                    }
+                }
+            });
+    }
+
     /// Preview for `url`, or `None` when there is nothing worth showing. Results,
     /// failures included, are remembered for the life of the process, unless
     /// `trim_cache` or `clear_cache` takes the image away.
     pub async fn preview(&self, url: &str) -> Option<Preview> {
         let known = self.memo.lock().unwrap().get(url).cloned();
         if let Some(p) = known {
-            if let Some(image) = p.as_ref().and_then(|p| p.image.as_ref()) {
+            let image = p.as_ref().and_then(|p| p.image.as_ref());
+            if let Some(image) = image {
                 cache::touch(image);
             }
-            return p;
+            // Another Murk with the same cache may have deleted it.
+            if image.is_none_or(|i| i.exists()) {
+                return p;
+            }
         }
         let p = self.fetch(url).await.ok().flatten();
         let mut memo = self.memo.lock().unwrap();
@@ -189,6 +254,7 @@ impl Previewer {
         tokio::fs::rename(&tmp, &path)
             .await
             .map_err(|e| e.to_string())?;
+        self.stored(bytes.len() as u64);
         Ok(path)
     }
 
