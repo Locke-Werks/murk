@@ -205,6 +205,21 @@ impl App {
             })
     }
 
+    /// Whether a command, typed without its `/`, may carry a password: to a service, by
+    /// one of the many ways there are, or to the server.
+    pub(super) fn is_login(&self, network: NetworkId, cmd: &str, args: &str) -> bool {
+        let args = args.trim();
+        let (first, rest) = args.split_once(' ').unwrap_or((args, ""));
+        let rest = rest.trim_start().trim_start_matches(':');
+        match cmd {
+            "oper" | "pass" | "identify" | "authenticate" => !args.is_empty(),
+            "quote" | "raw" => self.is_login(network, &first.to_lowercase(), rest),
+            // The usual short forms of NickServ and its like.
+            "ns" | "cs" | "ms" | "os" | "hs" | "bs" => self.is_private(network, "nickserv", args),
+            _ => self.is_private(network, cmd, args) || self.is_private(network, first, rest),
+        }
+    }
+
     /// A private message that did not go out. Front ends that show the outbox offer it
     /// there; for the others it is gone.
     fn park(&mut self, mut q: Queued) {

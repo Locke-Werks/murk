@@ -259,6 +259,9 @@ async fn no_script_hears_a_password() {
         r##"
         murk.on("message", function(m) murk.print("heard " .. m.text) end)
         murk.on("input", function(t) murk.print("typed " .. t) end)
+        for _, c in ipairs({"ns", "nickserv", "q", "privmsg", "raw", "oper", "mine"}) do
+          murk.command(c, function(a) murk.print("heard " .. a) end)
+        end
         "##,
     );
     let ns = r.app.buffer_index(id, Some("NickServ"));
@@ -267,9 +270,28 @@ async fn no_script_hears_a_password() {
     r.app.submit_to(ns, "help");
     r.pump(|a| a.buffers[ns].lines.iter().any(|l| l.text == "help"))
         .await;
+    r.app
+        .config
+        .aliases
+        .insert("id".into(), "/ns identify $1".into());
+    for line in [
+        "/ns identify hunter2",
+        "/NickServ IDENTIFY hunter2",
+        "/q NickServ identify hunter2",
+        "/privmsg NickServ :identify hunter2",
+        "/raw PRIVMSG NickServ :identify hunter2",
+        "/oper me hunter2",
+        "/id hunter2",
+    ] {
+        r.app.submit_to(ns, line);
+    }
+    // Everything else still reaches the script.
+    r.app.submit_to(ns, "/ns info bob");
+    r.app.submit_to(ns, "/mine 1 2");
     let all: Vec<&str> = (0..r.app.buffers.len()).flat_map(|i| r.texts(i)).collect();
     let told = |what: &str| all.iter().any(|l| l.starts_with(what));
     assert!(told("typed help") && told("heard help"), "{all:?}");
+    assert!(told("heard info bob") && told("heard 1 2"), "{all:?}");
     let leaked =
         |l: &&&str| (l.starts_with("heard") || l.starts_with("typed")) && l.contains("hunter2");
     assert_eq!(all.iter().find(leaked), None);

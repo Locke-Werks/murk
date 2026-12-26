@@ -376,6 +376,8 @@ pub struct App {
     editing: Option<(NetworkId, Option<String>)>,
     last_typing_sent: Option<Instant>,
     reading: bool,
+    /// What is really on screen while `active` is where a line is being run.
+    on_screen: Option<(NetworkId, Option<String>)>,
     /// When the server last heard how far somebody has read on screen.
     read_told: Option<tokio::time::Instant>,
     /// Protocol traffic log, enabled with MURK_RAW_LOG=<path>.
@@ -470,6 +472,7 @@ impl App {
             editing: None,
             last_typing_sent: None,
             reading: false,
+            on_screen: None,
             read_told: None,
             pending_focus: Vec::new(),
             raw_log: std::env::var_os("MURK_RAW_LOG").and_then(|p| {
@@ -515,10 +518,14 @@ impl App {
     /// Indexes of the conversations on screen.
     fn viewed(&self) -> Vec<usize> {
         match &self.views {
-            None => (self.active < self.buffers.len())
-                .then_some(self.active)
-                .into_iter()
-                .collect(),
+            None => {
+                let shown = self.on_screen.as_ref();
+                shown
+                    .and_then(|(net, name)| self.find(*net, name.as_deref()))
+                    .or((self.active < self.buffers.len()).then_some(self.active))
+                    .into_iter()
+                    .collect()
+            }
             Some(v) => v
                 .iter()
                 .filter_map(|(net, name)| self.find(*net, name.as_deref()))
@@ -752,6 +759,7 @@ impl App {
     pub fn switch(&mut self, idx: usize) {
         if idx < self.buffers.len() {
             self.mark_read();
+            self.on_screen = None;
             self.active = idx;
             if self.views.is_none() {
                 self.buffers[idx].seen();
@@ -2186,8 +2194,10 @@ impl App {
             return;
         }
         let back = self.active;
+        self.on_screen = self.current().map(|b| (b.network, b.name.clone()));
         self.active = index;
         self.run_lines(text);
+        self.on_screen = None;
         // A command may have closed or added buffers; only restore what still exists.
         if self.active == index && back < self.buffers.len() {
             self.active = back;
@@ -2312,6 +2322,7 @@ impl App {
             // Scripts could define these before Murk explained them.
             let free = ["ctcp", "halfop", "who"].contains(&cmd.as_str());
             if (free || !input::HELP.iter().any(|(n, _)| *n == cmd))
+                && !self.is_login(ctx.network, &cmd, args)
                 && let Some(r) = self
                     .scripts
                     .as_ref()

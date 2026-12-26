@@ -121,6 +121,11 @@ impl App {
         let there = self
             .find(ctx.network, ctx.buffer.as_deref())
             .or_else(|| self.find(ctx.network, None));
+        // What is read is what was there before, see `viewed`.
+        let first = self.on_screen.is_none();
+        if first {
+            self.on_screen = shown.clone();
+        }
         if let Some(i) = there {
             self.active = i;
         }
@@ -128,6 +133,9 @@ impl App {
         let outer = std::mem::replace(&mut self.running_script, true);
         self.run_line(line);
         self.running_script = outer;
+        if first {
+            self.on_screen = None;
+        }
         // Unless the line was there to show something else.
         let find = |a: &App, p: &Option<(_, Option<String>)>| {
             let (net, name) = p.as_ref()?;

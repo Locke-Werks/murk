@@ -229,13 +229,18 @@ impl Buffer {
     /// whose clock may be wrong, or our own and ahead of the server's.
     pub(super) fn newest_time(&self) -> Option<SystemTime> {
         let now = SystemTime::now();
+        self.newest_of_others()
+            .or(self.lines.back().map(|l| l.time.min(now)))
+    }
+
+    /// The same, if somebody else said anything.
+    pub(super) fn newest_of_others(&self) -> Option<SystemTime> {
         self.lines
             .iter()
             .filter(|l| !l.own && l.is_chat())
             .map(|l| l.time)
             .filter(|t| !is_wrong_clock(*t))
             .max()
-            .or(self.lines.back().map(|l| l.time.min(now)))
     }
 
     /// What to ask the server for older messages than: a msgid or a timestamp.

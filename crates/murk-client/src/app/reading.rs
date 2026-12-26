@@ -43,7 +43,7 @@ impl App {
         }
         for i in self.viewed() {
             let b = &mut self.buffers[i];
-            let newest = b.newest_time();
+            let newest = b.newest_of_others();
             if newest > b.read_up_to() {
                 // The marker stays until the conversation is left, as it is where the
                 // view draws the line between old and new.

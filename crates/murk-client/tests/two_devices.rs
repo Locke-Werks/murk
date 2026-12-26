@@ -286,6 +286,33 @@ async fn a_private_conversation_is_asked_about_on_connecting() {
     assert_eq!(p.unread(1, "bob"), 0);
 }
 
+/// A script that shows something else says nothing about the conversation it was
+/// called in.
+#[tokio::test(start_paused = true)]
+async fn a_script_reads_nothing() {
+    let mut p = Pair::joined(CAPS).await;
+    let mut host = murk_script::ScriptHost::new().unwrap();
+    let hook =
+        "murk.on('message', function(m) if m.text == 'go' then murk.run('/window #b') end end)";
+    host.load("s", hook).unwrap();
+    p.app(0).scripts = Some(host);
+    let before = p.marks.clone();
+    p.hear("bob", "#a", "go").await;
+    assert_eq!(p.at(0, "#b"), p.app(0).active);
+    assert_eq!(p.marks, before);
+    assert_eq!((p.unread(0, "#a"), p.unread(1, "#a")), (1, 1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn own_words_are_no_news_to_the_other_device() {
+    let mut p = Pair::joined(CAPS).await;
+    p.show(0, "#a");
+    p.app(0).set_reading(true);
+    let a = p.at(0, "#a");
+    p.app(0).submit_to(a, "hello");
+    assert!(p.settle().await.is_empty());
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_server_without_marks_is_not_bothered() {
     let caps = "batch echo-message labeled-response message-tags server-time";
