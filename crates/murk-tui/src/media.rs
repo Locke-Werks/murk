@@ -63,7 +63,7 @@ impl Media {
     pub fn detect() -> Self {
         let picker = Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks());
         let (tx, rx) = mpsc::unbounded_channel();
-        let dir = murk_config::data_dir().join("media");
+        let dir = murk_desktop::data_dir().join("media");
         Media {
             picker,
             previewer: murk_media::Previewer::new(dir).ok(),

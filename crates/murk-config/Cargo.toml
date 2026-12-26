@@ -6,8 +6,6 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
-dirs = "7.0.0"
-keyring = "4.2.0"
 murk-core = { path = "../murk-core" }
 serde = { version = "1.0.229", features = ["derive"] }
 thiserror = "2.0.21"

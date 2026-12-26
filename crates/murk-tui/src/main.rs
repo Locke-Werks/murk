@@ -34,7 +34,7 @@ struct Args {
 
 fn parse_args() -> Result<Args, String> {
     let mut args = Args {
-        config: murk_config::default_path(),
+        config: murk_desktop::default_path(),
         log: true,
         connect: Vec::new(),
     };
@@ -44,7 +44,7 @@ fn parse_args() -> Result<Args, String> {
             "-c" | "--config" => args.config = it.next().ok_or("--config needs a path")?.into(),
             "--no-log" => args.log = false,
             "-h" | "--help" => {
-                return Err(format!("{USAGE}{}", murk_config::default_path().display()));
+                return Err(format!("{USAGE}{}", murk_desktop::default_path().display()));
             }
             "-V" | "--version" => return Err(format!("murk {}", env!("CARGO_PKG_VERSION"))),
             s if s.starts_with('-') => return Err(format!("unknown option {s}\n\n{USAGE}")),
@@ -66,7 +66,7 @@ fn secret_command(args: &[String]) -> i32 {
         eprintln!("murk: no value on stdin");
         return 1;
     }
-    match murk_config::Secret::store(name, value.trim()) {
+    match murk_config::Secret::store(&murk_desktop::Keyring, name, value.trim()) {
         Ok(_) => {
             eprintln!("Stored. Refer to it in the config as {{ keyring = \"{name}\" }}");
             0
@@ -106,7 +106,7 @@ async fn main() {
         let _ = config.save(&args.config);
     }
     let store = if args.log {
-        let dir = murk_config::data_dir();
+        let dir = murk_desktop::data_dir();
         let _ = std::fs::create_dir_all(&dir);
         match murk_store::Store::open(dir.join("logs.db")) {
             Ok(s) => Some(s),
@@ -121,7 +121,7 @@ async fn main() {
 
     let tz_offset = i64::from(chrono::Local::now().offset().local_minus_utc());
     let engine = Engine::new();
-    let mut app = App::new(engine.clone(), store, config);
+    let mut app = App::new(engine.clone(), store, config, murk_desktop::host());
     app.config_path = Some(args.config.clone());
 
     let mut startup: Vec<String> = app

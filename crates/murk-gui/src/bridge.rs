@@ -500,7 +500,7 @@ fn upload_target(app: &App) -> Result<(String, murk_media::upload::Auth), String
         && let Some((user, password)) = plain_login(app, name)
     {
         let pass = password
-            .resolve()
+            .resolve(app.host.secrets.as_ref())
             .map_err(|e| format!("Could not read the {name} password: {e}"))?;
         return Ok((url.clone(), Auth::Basic { user, pass }));
     }
@@ -522,7 +522,13 @@ fn upload_target(app: &App) -> Result<(String, murk_media::upload::Auth), String
             }
         });
     };
-    let auth = match app.config.upload.token.as_ref().map(|t| t.resolve()) {
+    let auth = match app
+        .config
+        .upload
+        .token
+        .as_ref()
+        .map(|t| t.resolve(app.host.secrets.as_ref()))
+    {
         Some(Ok(t)) => Auth::Bearer(t),
         Some(Err(e)) => return Err(format!("Could not read the upload token: {e}")),
         None => Auth::None,
@@ -670,12 +676,12 @@ impl qobject::Controller {
         if !path.exists() {
             let _ = config.save(&path);
         }
-        let dir = murk_config::data_dir();
+        let dir = murk_desktop::data_dir();
         let _ = std::fs::create_dir_all(&dir);
         let store = murk_store::Store::open(dir.join("logs.db")).ok();
         let engine = Engine::new();
         let mut events = engine.subscribe();
-        let mut app = App::new(engine, store, config);
+        let mut app = App::new(engine, store, config, murk_desktop::host());
         let startup: Vec<String> = app
             .config
             .networks
@@ -1453,7 +1459,7 @@ impl qobject::Controller {
             return;
         }
         if self.previewer.is_none() {
-            let dir = murk_config::data_dir().join("media");
+            let dir = murk_desktop::data_dir().join("media");
             let p = murk_media::Previewer::new(dir).ok();
             self.as_mut().rust_mut().get_mut().previewer = p;
         }
@@ -1652,7 +1658,11 @@ impl qobject::Controller {
         // Secrets go to the OS keyring (Credential Manager on Windows), never the config file.
         let password = s("password");
         if !password.is_empty() {
-            match murk_config::Secret::store(&format!("{name}/server"), &password) {
+            match murk_config::Secret::store(
+                app.host.secrets.as_ref(),
+                &format!("{name}/server"),
+                &password,
+            ) {
                 Ok(secret) => n.password = Some(secret),
                 Err(e) => {
                     return qs(&format!(
@@ -1666,7 +1676,11 @@ impl qobject::Controller {
         if sasl_user.is_empty() {
             n.sasl = None;
         } else if !sasl_pass.is_empty() {
-            match murk_config::Secret::store(&format!("{name}/sasl"), &sasl_pass) {
+            match murk_config::Secret::store(
+                app.host.secrets.as_ref(),
+                &format!("{name}/sasl"),
+                &sasl_pass,
+            ) {
                 Ok(secret) => {
                     n.sasl = Some(murk_config::SaslConfig::Plain {
                         username: sasl_user,

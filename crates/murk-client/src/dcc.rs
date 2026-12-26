@@ -106,12 +106,6 @@ impl Default for Transfers {
     }
 }
 
-pub fn download_dir() -> PathBuf {
-    dirs::download_dir()
-        .or_else(dirs::home_dir)
-        .unwrap_or_else(|| PathBuf::from("."))
-}
-
 pub fn human_size(n: u64) -> String {
     let units = ["B", "KB", "MB", "GB", "TB"];
     let mut v = n as f64;
@@ -217,9 +211,9 @@ impl Transfers {
         }))
     }
 
-    /// Accept an offer and start downloading into the downloads folder. When
-    /// a shorter copy of the file is already there, ask the sender to resume.
-    pub fn accept(&mut self, id: u32, engine: &Engine) -> Result<PathBuf, String> {
+    /// Accept an offer and start downloading into `dir`. When a shorter copy
+    /// of the file is already there, ask the sender to resume.
+    pub fn accept(&mut self, id: u32, dir: &Path, engine: &Engine) -> Result<PathBuf, String> {
         let reporter = self.reporter(id);
         let tx = self.tx.clone();
         // A path another live transfer is writing must not be resumed into:
@@ -236,7 +230,7 @@ impl Transfers {
             .find(|t| t.id == id && t.state == State::Offered)
             .ok_or("No such pending offer")?;
         let offer = t.offer.clone().ok_or("No offer")?;
-        let dir = download_dir();
+        let dir = dir.to_path_buf();
         let whole = dir.join(&t.filename);
         let part = murk_dcc::part_path(&whole);
         let resume = if busy.contains(&whole) {

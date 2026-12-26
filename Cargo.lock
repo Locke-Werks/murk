@@ -2364,7 +2364,6 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 name = "murk-client"
 version = "0.8.0"
 dependencies = [
- "dirs",
  "murk-config",
  "murk-core",
  "murk-dcc",
@@ -2379,8 +2378,6 @@ dependencies = [
 name = "murk-config"
 version = "0.8.0"
 dependencies = [
- "dirs",
- "keyring",
  "murk-core",
  "serde",
  "tempfile",
@@ -2407,6 +2404,16 @@ name = "murk-dcc"
 version = "0.8.0"
 dependencies = [
  "tokio",
+]
+
+[[package]]
+name = "murk-desktop"
+version = "0.8.0"
+dependencies = [
+ "dirs",
+ "keyring",
+ "murk-client",
+ "murk-config",
 ]
 
 [[package]]
@@ -2440,6 +2447,7 @@ dependencies = [
  "murk-client",
  "murk-config",
  "murk-core",
+ "murk-desktop",
  "murk-media",
  "murk-proto",
  "murk-store",
@@ -2514,6 +2522,7 @@ dependencies = [
  "murk-client",
  "murk-config",
  "murk-core",
+ "murk-desktop",
  "murk-media",
  "murk-proto",
  "murk-store",

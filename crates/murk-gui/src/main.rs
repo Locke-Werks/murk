@@ -22,7 +22,7 @@ pub fn config_path() -> std::path::PathBuf {
             return p.into();
         }
     }
-    murk_config::default_path()
+    murk_desktop::default_path()
 }
 
 /// AppUserModelID, matching `aumid` in installer.toml.

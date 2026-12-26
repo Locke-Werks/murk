@@ -1,0 +1,13 @@
+[package]
+name = "murk-desktop"
+description = "Where the desktop and terminal clients keep files and passwords"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+dirs = "7.0.0"
+keyring = "4.2.0"
+murk-client = { path = "../murk-client" }
+murk-config = { path = "../murk-config" }

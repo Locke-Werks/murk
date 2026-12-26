@@ -1,11 +1,13 @@
 //! Client state and the glue between input, engine events and the log store.
 
 use crate::editor::Editor;
-use murk_config::Config;
+use murk_config::{Config, NoSecrets, Secrets};
 use murk_core::input::{self, Action, CommandEq};
-use murk_core::{Command, ConnState, Engine, Event, Line, LineKind, NetworkId};
+use murk_core::{Command, ConnState, Engine, Event, Line, LineKind, NetworkId, Pacing};
 use murk_store::Store;
 use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 /// Lines kept in memory per buffer; older ones page back in from the store.
@@ -204,8 +206,32 @@ pub enum UpdateRequest {
     Install,
 }
 
+/// What the client needs from the machine it runs on. The frontend decides
+/// where passwords and files live.
+#[derive(Clone)]
+pub struct Host {
+    pub secrets: Arc<dyn Secrets>,
+    /// Folder of Lua scripts; without one there is no scripting.
+    pub scripts: Option<PathBuf>,
+    /// Where accepted files are saved; without one they are refused.
+    pub downloads: Option<PathBuf>,
+}
+
+impl Default for Host {
+    fn default() -> Self {
+        Host {
+            secrets: Arc::new(NoSecrets),
+            scripts: None,
+            downloads: None,
+        }
+    }
+}
+
 pub struct App {
     pub engine: Engine,
+    pub host: Host,
+    /// Reconnect timing for networks connected from now on.
+    pub pacing: Pacing,
     pub store: Option<Store>,
     pub config: Config,
     pub buffers: Vec<Buffer>,
@@ -242,15 +268,19 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(engine: Engine, store: Option<Store>, config: Config) -> Self {
+    pub fn new(engine: Engine, store: Option<Store>, config: Config, host: Host) -> Self {
         let mut app = App::bare(engine, store, config);
+        app.host = host;
         app.load_scripts();
         app
     }
 
-    /// An App without scripts, for tests and embedders that manage scripting themselves.
+    /// An App without scripts, passwords or a downloads folder, for tests and
+    /// embedders that set `host` themselves.
     pub fn bare(engine: Engine, store: Option<Store>, config: Config) -> Self {
         App {
+            host: Host::default(),
+            pacing: Pacing::default(),
             scripts: None,
             transfers: Default::default(),
             config_path: None,
@@ -331,8 +361,12 @@ impl App {
                 ));
             }
         };
-        let mut cfg = self.config.engine_config(&net).map_err(|e| e.to_string())?;
+        let mut cfg = self
+            .config
+            .engine_config(&net, self.host.secrets.as_ref())
+            .map_err(|e| e.to_string())?;
         cfg.name = net.name.clone();
+        cfg.pacing = self.pacing.clone();
         let id = self.engine.add_network(cfg);
         self.networks.insert(
             id,
@@ -859,16 +893,11 @@ impl App {
         }
     }
 
-    /// `MURK_SCRIPTS_DIR` overrides the default `<config dir>/scripts`.
-    pub fn scripts_dir() -> std::path::PathBuf {
-        std::env::var_os("MURK_SCRIPTS_DIR")
-            .map(Into::into)
-            .unwrap_or_else(|| murk_config::config_dir().join("scripts"))
-    }
-
     /// (Re)load every script. Failures are reported in the active buffer.
     pub fn load_scripts(&mut self) {
-        let dir = Self::scripts_dir();
+        let Some(dir) = self.host.scripts.clone() else {
+            return;
+        };
         if !dir.exists() {
             let _ = std::fs::create_dir_all(&dir);
             let _ = std::fs::write(dir.join("example.lua.txt"), EXAMPLE_SCRIPT);
@@ -1123,7 +1152,10 @@ impl App {
         let Some(id) = id else {
             return self.info("No pending DCC offers");
         };
-        match self.transfers.accept(id, &self.engine) {
+        let Some(dir) = self.host.downloads.clone() else {
+            return self.info("There is no downloads folder to save to");
+        };
+        match self.transfers.accept(id, &dir, &self.engine) {
             Ok(p) => self.info(&format!("Downloading to {}", p.display())),
             Err(e) => self.info(&e),
         }
@@ -1208,14 +1240,14 @@ impl App {
     }
 
     fn script_command(&mut self, args: &str) {
+        let Some(dir) = self.host.scripts.clone() else {
+            return self.info("Scripting is not available here");
+        };
         match args {
             "reload" => {
                 self.load_scripts();
                 let n = self.scripts.as_ref().map_or(0, |s| s.loaded().len());
-                self.info(&format!(
-                    "Reloaded {n} script(s) from {}",
-                    Self::scripts_dir().display()
-                ));
+                self.info(&format!("Reloaded {n} script(s) from {}", dir.display()));
             }
             "" | "list" => {
                 let (loaded, cmds) = match &self.scripts {
@@ -1224,7 +1256,7 @@ impl App {
                 };
                 self.info(&format!(
                     "Scripts in {}: {}",
-                    Self::scripts_dir().display(),
+                    dir.display(),
                     if loaded.is_empty() { "none" } else { &loaded }
                 ));
                 for (_, help) in cmds {

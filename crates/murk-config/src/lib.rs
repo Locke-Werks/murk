@@ -1,10 +1,8 @@
-//! User configuration: TOML on disk, secrets in the OS keyring.
+//! User configuration: TOML on disk, secrets wherever the frontend keeps them.
 
 use murk_core::{NetworkConfig, Sasl};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-
-const KEYRING_SERVICE: &str = "murk";
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -21,7 +19,7 @@ pub enum Error {
     #[error("serializing config: {0}")]
     Serialize(#[from] toml::ser::Error),
     #[error("keyring: {0}")]
-    Keyring(#[from] keyring::Error),
+    Secrets(#[from] SecretError),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -34,19 +32,54 @@ pub enum Secret {
     Inline(String),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SecretError {
+    #[error("No matching entry found in secure storage")]
+    Missing,
+    #[error("{0}")]
+    Failed(String),
+}
+
+/// Where passwords are kept: the OS keyring on the desktop, whatever the
+/// platform offers elsewhere. Keys are short names such as `Libera/sasl`.
+pub trait Secrets: Send + Sync {
+    fn get(&self, key: &str) -> std::result::Result<String, SecretError>;
+    fn set(&self, key: &str, value: &str) -> std::result::Result<(), SecretError>;
+    /// Removing what is not there succeeds.
+    fn remove(&self, key: &str) -> std::result::Result<(), SecretError>;
+}
+
+/// Keeps nothing, for callers that have no passwords.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoSecrets;
+
+impl Secrets for NoSecrets {
+    fn get(&self, _: &str) -> std::result::Result<String, SecretError> {
+        Err(SecretError::Missing)
+    }
+
+    fn set(&self, _: &str, _: &str) -> std::result::Result<(), SecretError> {
+        Err(SecretError::Failed(
+            "there is nowhere to keep passwords".into(),
+        ))
+    }
+
+    fn remove(&self, _: &str) -> std::result::Result<(), SecretError> {
+        Ok(())
+    }
+}
+
 impl Secret {
-    pub fn resolve(&self) -> Result<String> {
+    pub fn resolve(&self, secrets: &dyn Secrets) -> Result<String> {
         match self {
             Secret::Inline(s) => Ok(s.clone()),
-            Secret::Keyring { keyring } => {
-                Ok(keyring::Entry::new(KEYRING_SERVICE, keyring)?.get_password()?)
-            }
+            Secret::Keyring { keyring } => Ok(secrets.get(keyring)?),
         }
     }
 
-    /// Store `value` in the keyring under `key` and return a reference to it.
-    pub fn store(key: &str, value: &str) -> Result<Secret> {
-        keyring::Entry::new(KEYRING_SERVICE, key)?.set_password(value)?;
+    /// Store `value` in `secrets` under `key` and return a reference to it.
+    pub fn store(secrets: &dyn Secrets, key: &str, value: &str) -> Result<Secret> {
+        secrets.set(key, value)?;
         Ok(Secret::Keyring {
             keyring: key.to_string(),
         })
@@ -226,26 +259,6 @@ impl Default for UpdateSettings {
     }
 }
 
-pub fn config_dir() -> PathBuf {
-    dirs::config_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("murk")
-}
-
-/// Where logs live. `MURK_DATA_DIR` overrides it, for test runs and portable installs.
-pub fn data_dir() -> PathBuf {
-    if let Some(d) = std::env::var_os("MURK_DATA_DIR") {
-        return PathBuf::from(d);
-    }
-    dirs::data_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("murk")
-}
-
-pub fn default_path() -> PathBuf {
-    config_dir().join("murk.toml")
-}
-
 impl Config {
     /// Load from `path`, returning defaults with a Libera entry if it does not exist.
     pub fn load(path: &Path) -> Result<Config> {
@@ -296,7 +309,7 @@ impl Config {
     }
 
     /// Build the engine config for a network, resolving secrets.
-    pub fn engine_config(&self, net: &Network) -> Result<NetworkConfig> {
+    pub fn engine_config(&self, net: &Network, secrets: &dyn Secrets) -> Result<NetworkConfig> {
         let nick = net
             .nick
             .clone()
@@ -315,11 +328,15 @@ impl Config {
             .realname
             .clone()
             .unwrap_or_else(|| self.identity.realname.clone());
-        c.password = net.password.as_ref().map(Secret::resolve).transpose()?;
+        c.password = net
+            .password
+            .as_ref()
+            .map(|s| s.resolve(secrets))
+            .transpose()?;
         c.sasl = match &net.sasl {
             Some(SaslConfig::Plain { username, password }) => Some(Sasl::Plain {
                 username: username.clone(),
-                password: password.resolve()?,
+                password: password.resolve(secrets)?,
             }),
             Some(SaslConfig::External) => Some(Sasl::External),
             None => None,
@@ -398,7 +415,9 @@ j = "/join $1"
             &c.networks[0].sasl,
             Some(SaslConfig::Plain { password: Secret::Keyring { keyring }, .. }) if keyring == "libera"
         ));
-        let local = c.engine_config(c.network("Local").unwrap()).unwrap();
+        let local = c
+            .engine_config(c.network("Local").unwrap(), &NoSecrets)
+            .unwrap();
         assert_eq!(local.password.as_deref(), Some("hunter2"));
         assert_eq!(local.nick, "archon");
 
@@ -406,6 +425,47 @@ j = "/join $1"
         let p = dir.path().join("murk.toml");
         c.save(&p).unwrap();
         assert_eq!(Config::load(&p).unwrap(), c);
+    }
+
+    #[derive(Default)]
+    struct Kept(std::sync::Mutex<std::collections::HashMap<String, String>>);
+
+    impl Secrets for Kept {
+        fn get(&self, key: &str) -> std::result::Result<String, SecretError> {
+            let kept = self.0.lock().unwrap();
+            kept.get(key).cloned().ok_or(SecretError::Missing)
+        }
+        fn set(&self, key: &str, value: &str) -> std::result::Result<(), SecretError> {
+            self.0.lock().unwrap().insert(key.into(), value.into());
+            Ok(())
+        }
+        fn remove(&self, key: &str) -> std::result::Result<(), SecretError> {
+            self.0.lock().unwrap().remove(key);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn secrets_go_where_the_caller_keeps_them() {
+        let kept = Kept::default();
+        let s = Secret::store(&kept, "Net/server", "hunter2").unwrap();
+        // The config file holds the key, in the form older versions wrote.
+        let net = Network {
+            name: "Net".into(),
+            password: Some(s),
+            ..Default::default()
+        };
+        let text = toml::to_string(&net).unwrap();
+        assert!(text.contains(r#"keyring = "Net/server""#) && !text.contains("hunter2"));
+        let cfg = Config::default().engine_config(&net, &kept).unwrap();
+        assert_eq!(cfg.password.as_deref(), Some("hunter2"));
+        let e = Config::default()
+            .engine_config(&net, &NoSecrets)
+            .unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "keyring: No matching entry found in secure storage"
+        );
     }
 
     #[test]

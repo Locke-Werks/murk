@@ -14,6 +14,7 @@ image = { version = "0.25.10", default-features = false, features = ["png", "jpe
 murk-client = { path = "../murk-client" }
 murk-config = { path = "../murk-config" }
 murk-core = { path = "../murk-core" }
+murk-desktop = { path = "../murk-desktop" }
 murk-media = { path = "../murk-media" }
 murk-proto = { path = "../murk-proto" }
 murk-store = { path = "../murk-store" }
