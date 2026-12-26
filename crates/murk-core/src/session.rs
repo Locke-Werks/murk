@@ -782,7 +782,11 @@ impl Session {
                 {
                     out.send.push(msg("NOTICE", &[src, &reply]));
                 }
-                self.server_line(out, m, format!("CTCP {} from {src} {}", c.command, c.args));
+                let text = match self.state.is_me(src) {
+                    true => format!("CTCP {} to {target}", c.command),
+                    false => format!("CTCP {} from {src} {}", c.command, c.args),
+                };
+                self.server_line(out, m, text);
                 return;
             }
             let buffer = self.buffer_for(target, src);
@@ -1089,6 +1093,18 @@ impl Session {
                 action,
             } => {
                 self.note_addressed(&target);
+                // From `/ctcp`. What it says is for a program, not for a conversation.
+                if !action && let Some(c) = ctcp::parse(&text).filter(|c| c.command != "ACTION") {
+                    out.send.push(msg("PRIVMSG", &[&target, &text]));
+                    if !self.state.has_cap("echo-message") {
+                        let said = format!("CTCP {} to {target}", c.command);
+                        let mut l = self.local_line(&target, LineKind::Server, &said);
+                        l.buffer = None;
+                        l.sender = None;
+                        out.events.push(Event::Line(l));
+                    }
+                    return out;
+                }
                 for chunk in split_message(&text, self.max_text_len(&target)) {
                     let body = if action {
                         ctcp::encode("ACTION", &chunk)

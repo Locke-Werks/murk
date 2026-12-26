@@ -10,6 +10,6 @@ pub mod switcher;
 
 pub use app::{
     Alert, App, Buffer, CatchUp, Delivery, Host, Invite, Network, NotifyLevel, Options, Progress,
-    Queued, Reply,
+    Queued, Reply, ViewRequest,
 };
 pub use editor::Editor;

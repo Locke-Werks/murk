@@ -32,6 +32,11 @@ pub struct Options {
     pub hold_untrusted: bool,
     /// How long a message may wait before it is only sent when asked to.
     pub queue_age: Duration,
+    /// The front end has views for the channel list, the search and the transfers.
+    /// Their commands then set `App::view_request` and print nothing.
+    pub has_views: bool,
+    /// The last line of `/help`: the keys of this front end.
+    pub key_help: Option<String>,
 }
 
 impl Default for Options {
@@ -46,6 +51,8 @@ impl Default for Options {
             line_cap: 5000,
             hold_untrusted: false,
             queue_age: Duration::from_secs(600),
+            has_views: false,
+            key_help: Some("Keys: Alt+1..9 or Ctrl+P/N switch, Ctrl+G go to buffer, Alt+L or F2 sidebar, Alt+A next activity, PgUp/PgDn scroll, Tab complete, Ctrl+C quit".into()),
         }
     }
 }

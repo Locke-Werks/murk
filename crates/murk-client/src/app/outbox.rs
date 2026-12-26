@@ -5,6 +5,7 @@ use super::App;
 use super::catchup::is_channel;
 use murk_core::{Command, LineKind, NetworkId, Refusal};
 use murk_store::Unsent;
+use std::borrow::Cow;
 use std::time::{Duration, SystemTime};
 
 /// How many sent messages are remembered to tell what became of them.
@@ -104,6 +105,17 @@ const SERVICES: [&str; 18] = [
 ];
 /// What services take besides the words `mentions_login` knows.
 const SHORT_LOGINS: [&str; 5] = ["id", "resetpass", "setpass", "sidentify", "sregister"];
+
+/// What `/ctcp` sends is framed in characters that cannot be shown.
+fn readable(text: &str) -> Cow<'_, str> {
+    match murk_proto::ctcp::parse(text) {
+        Some(c) => format!("CTCP {} {}", c.command, c.args)
+            .trim_end()
+            .to_string()
+            .into(),
+        None => text.into(),
+    }
+}
 
 /// Whether a host is one networks give to their services.
 fn service_host(host: &str) -> bool {
@@ -245,7 +257,7 @@ impl App {
             } else {
                 "after reconnecting".to_string()
             };
-            self.info(&format!("This will be sent {when}: {}", q.text));
+            self.info(&format!("This will be sent {when}: {}", readable(&q.text)));
         }
         self.enqueue(q);
         self.engine.retry(network);
@@ -326,7 +338,10 @@ impl App {
                         "Your message to {} will be sent when its turn comes",
                         m.target
                     ),
-                    false => format!("This will be sent when its turn comes: {}", m.text),
+                    false => format!(
+                        "This will be sent when its turn comes: {}",
+                        readable(&m.text)
+                    ),
                 };
                 slow.push((m.network, m.target.clone(), text));
             }
@@ -379,9 +394,11 @@ impl App {
     ) {
         let Some(id) = id else {
             let known = self.networks.contains_key(&network);
-            if self.options.quiet_outbox && known && !self.visiting(network) {
+            // Friends are watched anew on every connection.
+            if known && !self.visiting(network) && rest != "MONITOR" {
                 let text = match murk_config::mentions_login(&rest) {
                     true => "The connection ended before a command was sent that may hold a password. It has to be typed again.".to_string(),
+                    false if rest == "TAGMSG" => "The connection ended before a reaction was sent".to_string(),
                     false => format!("The connection ended before this was sent: {rest}"),
                 };
                 self.local_line(network, None, LineKind::Server, &text);
@@ -399,7 +416,8 @@ impl App {
         }
         if let Some(text) = torn {
             let note = format!(
-                "The connection ended while this was being sent, so it may not have arrived: {text}"
+                "The connection ended while this was being sent, so it may not have arrived: {}",
+                readable(&text)
             );
             self.note(network, &target, &note);
             // Whoever wrote it decides whether to risk sending it twice.
@@ -418,7 +436,7 @@ impl App {
             self.put_back(part);
         }
         if !rest.is_empty() {
-            let note = format!("This will be sent after reconnecting: {rest}");
+            let note = format!("This will be sent after reconnecting: {}", readable(&rest));
             self.note(network, &target, &note);
             if started {
                 q.text = rest;
@@ -446,8 +464,8 @@ impl App {
                 let _ = store.remove_unsent(u.id);
             }
             let note = match u.in_doubt {
-                true => format!("This may not have arrived last time: {}", u.text),
-                false => format!("This is still waiting to be sent: {}", u.text),
+                true => format!("This may not have arrived last time: {}", readable(&u.text)),
+                false => format!("This is still waiting to be sent: {}", readable(&u.text)),
             };
             if !private {
                 self.note(network, &u.target, &note);
@@ -666,7 +684,7 @@ impl App {
         for q in &mut self.outbox {
             if !q.expired && now.duration_since(q.time).is_ok_and(|d| d > age) {
                 q.expired = true;
-                late.push((q.network, q.target.clone(), q.text.clone()));
+                late.push((q.network, q.target.clone(), readable(&q.text).into_owned()));
                 // Said once, in the conversation, and not again at every start.
                 if !quiet && let (Some(store), Some(row)) = (&self.store, q.stored.take()) {
                     let _ = store.remove_unsent(row);

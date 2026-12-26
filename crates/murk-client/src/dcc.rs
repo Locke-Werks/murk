@@ -600,6 +600,15 @@ impl Transfers {
         }
     }
 
+    /// Take one ended transfer off the list. False when it goes on or is not there.
+    pub fn remove(&mut self, id: u32) -> bool {
+        let before = self.list.len();
+        self.list.retain(|t| t.id != id || !t.finished());
+        let gone = self.list.len() != before;
+        self.rev += gone as u64;
+        gone
+    }
+
     /// Offer the file of a failed or cancelled send again, the way `passive`
     /// says now. The new transfer takes the old one's place and has a new id.
     pub fn retry(&mut self, id: u32, engine: &Engine) -> Result<u32, String> {

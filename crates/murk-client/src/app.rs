@@ -273,6 +273,20 @@ pub enum UpdateRequest {
     Install,
 }
 
+/// A view that a command opens in front ends that have one for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ViewRequest {
+    /// `/list`, with what was typed after it. Nothing has been asked of the server.
+    Channels { network: NetworkId, query: String },
+    /// `/search`, in one conversation or in the whole log.
+    Search {
+        words: String,
+        within: Option<(NetworkId, Option<String>)>,
+    },
+    /// `/dcc list`.
+    Transfers,
+}
+
 /// What the client needs from the machine it runs on. The frontend decides
 /// where passwords and files live.
 #[derive(Clone)]
@@ -365,6 +379,8 @@ pub struct App {
     pub online: HashMap<NetworkId, Vec<String>>,
     /// Set by `/update`; the frontend takes it.
     pub update_request: Option<UpdateRequest>,
+    /// A command asked for a view, see `Options::has_views`; the front end takes it.
+    pub view_request: Option<ViewRequest>,
 }
 
 impl App {
@@ -397,6 +413,7 @@ impl App {
             closing: Vec::new(),
             online: HashMap::new(),
             update_request: None,
+            view_request: None,
             engine,
             store,
             config,
@@ -793,6 +810,9 @@ impl App {
                     self.unconfirmed(network);
                 }
                 self.local_line(network, None, LineKind::Server, &text);
+                if state == ConnState::Disconnected && was_up {
+                    self.joins_cut_off(network);
+                }
                 let name = self.net_name(network);
                 match state {
                     ConnState::Connected => {
@@ -1043,6 +1063,8 @@ impl App {
                     }
                 }
             }
+            // Asked for by the front end's own list, which gets the event as well.
+            Event::ChannelList { .. } if self.options.has_views => {}
             Event::ChannelList { network, channels } => {
                 // The desktop client has a browser; here the busiest matches are listed.
                 let total = channels.len();
@@ -1101,6 +1123,20 @@ impl App {
         self.config.ignore.iter().any(|m| mask_matches(m, &sender))
     }
 
+    /// Such a message is treated like one from somebody ignored, so it is not logged
+    /// either. Our own are shown, and so is what the server says.
+    fn has_hidden_word(&self, line: &Line) -> bool {
+        let words = &self.config.ui.hidden_words;
+        if words.is_empty() || line.own || !line.is_chat() || line.buffer.is_none() {
+            return false;
+        }
+        let text = murk_proto::format::strip(&line.text).to_lowercase();
+        words
+            .iter()
+            .map(|w| w.trim().to_lowercase())
+            .any(|w| !w.is_empty() && contains_word(&text, &w))
+    }
+
     /// Only for lines that are shown: not from ignored people, not hidden by a
     /// script, and with highlight words already applied.
     fn alert_for(&mut self, l: &Line, missed: bool) {
@@ -1146,6 +1182,9 @@ impl App {
         if let Some(sender) = &line.sender
             && self.ignored(sender, line.sender_host.as_deref())
         {
+            return;
+        }
+        if self.has_hidden_word(&line) {
             return;
         }
         // Highlight words count like the nick, and are logged as highlights for the mentions view.
@@ -1494,6 +1533,26 @@ impl App {
         self.info(&format!("Notifications here: {}", level.name()));
     }
 
+    fn view_for(&self, cmd: &str, args: &str) -> Option<ViewRequest> {
+        let here = self.current().map(|b| (b.network, b.name.clone()));
+        match cmd {
+            "list" => Some(ViewRequest::Channels {
+                network: here?.0,
+                query: args.to_string(),
+            }),
+            "search" | "grep" => {
+                let only_here = args == "-here" || args.starts_with("-here ");
+                let words = if only_here { &args[5..] } else { args };
+                Some(ViewRequest::Search {
+                    words: words.trim().to_string(),
+                    within: here.filter(|_| only_here),
+                })
+            }
+            "dcc" if matches!(args, "" | "list") => Some(ViewRequest::Transfers),
+            _ => None,
+        }
+    }
+
     /// Prints log hits into the current buffer; `-here` limits the search to it.
     fn search_command(&mut self, args: &str) {
         let (here, words) = match args.split_once(char::is_whitespace) {
@@ -1614,12 +1673,29 @@ impl App {
             return self.info("Not connected");
         };
         let path = std::path::PathBuf::from(path.trim().trim_matches('"'));
-        match self.transfers.send(net, nick, path, &self.engine) {
+        match self.dcc_send_on(net, nick, path) {
+            Ok(_) if self.transfers.passive => self.info(&format!(
+                "Offered to {nick}. This machine connects to theirs once they accept."
+            )),
             Ok(_) => self.info(&format!(
                 "Offered to {nick}. They need to reach this machine directly: on the same network, or with a forwarded port."
             )),
             Err(e) => self.info(&e),
         }
+    }
+
+    /// Offer a file to somebody on any network, and return the transfer's id. With
+    /// `Transfers::passive` they listen and we connect.
+    pub fn dcc_send_on(
+        &mut self,
+        network: NetworkId,
+        nick: &str,
+        path: PathBuf,
+    ) -> Result<u32, String> {
+        if !self.registered(network) {
+            return Err("Not connected".into());
+        }
+        self.transfers.send(network, nick, path, &self.engine)
     }
 
     fn dcc_command(&mut self, args: &str) {
@@ -1836,7 +1912,7 @@ impl App {
         };
         let Some(target) = b.name.clone() else { return };
         let net = b.network;
-        if text.is_empty() || text.starts_with('/') {
+        if self.config.ui.hide_typing || text.is_empty() || text.starts_with('/') {
             return;
         }
         if self
@@ -2196,6 +2272,12 @@ impl App {
                 self.notify_command(args.trim());
                 return;
             }
+            if self.options.has_views
+                && let Some(view) = self.view_for(&cmd, args.trim())
+            {
+                self.view_request = Some(view);
+                return;
+            }
             if cmd == "search" || cmd == "grep" {
                 self.search_command(args.trim());
                 return;
@@ -2237,7 +2319,9 @@ impl App {
                 }
                 return;
             }
-            if !input::HELP.iter().any(|(n, _)| *n == cmd)
+            // Scripts could define these before Murk explained them.
+            let free = ["ctcp", "halfop", "who"].contains(&cmd.as_str());
+            if (free || !input::HELP.iter().any(|(n, _)| *n == cmd))
                 && let Some(r) = self
                     .scripts
                     .as_ref()
@@ -2284,6 +2368,12 @@ impl App {
                     {
                         return;
                     }
+                    if matches!(cmd, Command::History { .. })
+                        && self.registered(n)
+                        && !self.keeps_history(n)
+                    {
+                        return self.info("This server keeps no history to ask for");
+                    }
                     // Only retract a typing notice we actually sent.
                     if let Some(name) = target.clone()
                         && matches!(cmd, Command::Say { .. })
@@ -2317,6 +2407,14 @@ impl App {
                             action,
                         } => self.say(n, target, text, action, None),
                         cmd => {
+                            // The engine has nowhere to keep it until there is a connection.
+                            let off = self
+                                .networks
+                                .get(&n)
+                                .is_some_and(|x| x.state == ConnState::Disconnected);
+                            if off && !matches!(cmd, Command::Disconnect { .. }) {
+                                self.info("Not connected, so this was not sent. Type it again once connected.");
+                            }
                             self.engine.send(n, cmd);
                         }
                     }
@@ -2383,7 +2481,7 @@ impl App {
                     None => {
                         let mut v: Vec<String> =
                             input::HELP.iter().map(|(_, u)| u.to_string()).collect();
-                        v.push("Keys: Alt+1..9 or Ctrl+P/N switch, Ctrl+G go to buffer, Alt+L or F2 sidebar, Alt+A next activity, PgUp/PgDn scroll, Tab complete, Ctrl+C quit".into());
+                        v.extend(self.options.key_help.clone());
                         v
                     }
                 };
@@ -2526,6 +2624,10 @@ pub fn mask_matches(mask: &str, nick: &str) -> bool {
             (Some(a), Some(b)) if a.eq_ignore_ascii_case(b) => glob(&p[1..], &s[1..]),
             _ => false,
         }
+    }
+    // No nick has an @, so this is a user and host without the nick.
+    if mask.contains('@') && !mask.contains('!') {
+        return mask_matches(&format!("*!{mask}"), nick);
     }
     let target = if mask.contains('!') {
         nick.to_string()

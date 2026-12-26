@@ -189,7 +189,7 @@ impl App {
             .map(|(id, _)| *id)
     }
 
-    fn keeps_history(&self, network: NetworkId) -> bool {
+    pub(super) fn keeps_history(&self, network: NetworkId) -> bool {
         self.engine.with_state(network, history::supported) == Some(true)
     }
 

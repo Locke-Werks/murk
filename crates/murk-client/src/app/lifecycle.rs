@@ -2,7 +2,7 @@
 
 use super::{App, Network, secret_keys};
 use murk_config::SecretError;
-use murk_core::{Command, ConnState, NetworkConfig, NetworkId, Refusal};
+use murk_core::{Command, ConnState, LineKind, NetworkConfig, NetworkId, Refusal};
 use std::time::SystemTime;
 
 /// Somebody wants us in a channel.
@@ -255,6 +255,22 @@ impl App {
             }
         }
         self.engine.send(network, Command::Join { channel, key });
+    }
+
+    /// Say which channels somebody asked for that the server did not answer about.
+    /// Those we were in are joined again by themselves.
+    pub(super) fn joins_cut_off(&mut self, network: NetworkId) {
+        let (asked, others): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending_focus)
+            .into_iter()
+            .partition(|(n, _)| *n == network);
+        self.pending_focus = others;
+        for (_, channel) in asked {
+            let i = self.find(network, Some(&channel));
+            if !i.is_some_and(|i| self.buffers[i].was_joined) {
+                let text = format!("The connection ended before {channel} was joined");
+                self.local_line(network, None, LineKind::Server, &text);
+            }
+        }
     }
 
     pub(super) fn join_refused(&mut self, network: NetworkId, channel: String, refusal: Refusal) {
