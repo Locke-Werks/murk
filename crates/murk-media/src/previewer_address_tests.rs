@@ -1,6 +1,7 @@
 //! A link posted by a stranger must not make this machine talk to its own network.
 
 use super::*;
+use crate::net::literal_ip;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -85,82 +86,48 @@ async fn an_allowed_address_still_gets_a_preview() {
     let (addr, _) = server("127.0.0.1", page()).await;
     let dir = cache("allowed");
     let p = Previewer::with_filter(&dir, |ip| ip.is_loopback()).unwrap();
-    for host in ["127.0.0.1", "localhost"] {
+    // The third is 127.0.0.1 too, which the URL parser works out before the check.
+    for host in ["127.0.0.1", "localhost", "2130706433"] {
         let url = format!("http://{host}:{}/", addr.port());
         assert_eq!(p.preview(&url).await.unwrap().title, "Router setup");
     }
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// The check of the text must not change what the desktop fetches: on a parsed URL it
+/// says the same as looking at the parsed host.
 #[test]
-fn public_and_private_addresses() {
-    for ip in [
-        "0.0.0.0",
-        "10.1.2.3",
-        "100.64.0.1",
-        "127.8.8.8",
-        "169.254.169.254",
-        "172.16.0.1",
-        "172.31.255.255",
-        "192.168.1.1",
-        "224.0.0.1",
-        "255.255.255.255",
-        "::",
-        "::1",
-        "::ffff:192.168.1.1",
-        "::127.0.0.1",
-        "64:ff9b::7f00:1",
-        "2002:7f00:1::",
-        "fc00::1",
-        "fd12::1",
-        "fe80::1",
-        "fec0::1",
-        "ff02::1",
-        // Benchmarking, protocol, documentation and reserved ranges.
-        "198.18.0.1",
-        "198.19.255.255",
-        "192.0.0.1",
-        "192.0.0.170",
-        "192.0.2.1",
-        "192.88.99.1",
-        "198.51.100.1",
-        "203.0.113.1",
-        "168.63.129.16",
-        "240.0.0.1",
-        "254.1.1.1",
-        "2001:db8::1",
-        "3fff::1",
-        "100::1",
-        "4000::1",
-        // Private IPv4 addresses inside IPv6 ones.
-        "::ffff:0:10.0.0.1",
-        "::ffff:198.18.0.1",
-        "64:ff9b::192.168.1.1",
-        "64:ff9b:1::1.1.1.1",
-        "2002:c0a8:101::1",
-        "2001:0:102:304::1",
-        "2606:4700::5efe:192.168.1.1",
-        "2606:4700::200:5efe:10.0.0.1",
-    ] {
-        assert!(!is_public(ip.parse().unwrap()), "{ip}");
+fn a_parsed_url_is_judged_by_its_host() {
+    let odd = [
+        "http://134744072/",
+        "http://010.8.8.8/",
+        "http://8.8.8.8./",
+        "http://\u{ff18}.8.8.8/",
+        "https://me%40x:p%5cw@b\u{fc}cher.example:8443\\x@y?\\",
+        "https://a@b@example.com/a b\tc",
+        "https:\\\\example.com/",
+        "https://EXAMPLE.com./%0a",
+        "https://ex_am-ple.com/",
+        "http://[2606:4700:0:0::1111]/",
+        "http://xn--tda.example/",
+    ];
+    let mut parsed = 0;
+    for text in crate::net::tests::REFUSED.iter().chain(&odd) {
+        let Ok(url) = reqwest::Url::parse(text) else {
+            continue;
+        };
+        if !matches!(url.scheme(), "http" | "https") {
+            continue;
+        }
+        parsed += 1;
+        let by_host = literal_ip(&url).is_none_or(is_public);
+        assert_eq!(may_fetch(url.as_str(), is_public), by_host, "{text}: {url}");
+        // What passes as text is never an address the parser finds and refuses.
+        assert!(!may_fetch(text, is_public) || by_host, "{text}: {url}");
+        assert_eq!(
+            crate::net::host_name(url.as_str()).as_deref(),
+            url.host_str()
+        );
     }
-    for ip in [
-        "1.1.1.1",
-        "100.63.0.1",
-        "100.128.0.1",
-        "172.32.0.1",
-        "192.169.0.1",
-        "2606:4700::1111",
-        "::ffff:1.1.1.1",
-        "64:ff9b::101:101",
-        "192.0.1.1",
-        "198.17.0.1",
-        "198.20.0.1",
-        "223.255.255.1",
-        "2002:101:101::1",
-        "2001:4860:4860::8888",
-        "2a00:1450:4001::1",
-    ] {
-        assert!(is_public(ip.parse().unwrap()), "{ip}");
-    }
+    assert!(parsed > 30, "{parsed}");
 }

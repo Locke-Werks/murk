@@ -79,7 +79,7 @@ pub async fn upload_bytes(
 }
 
 async fn send(request: filehost::Request, body: reqwest::Body) -> Result<String, String> {
-    crate::install_crypto();
+    crate::net::install_crypto();
     // No overall timeout: 500 MB on a slow uplink can take a long time. A
     // connection that stops moving still fails on the read timeout.
     let client = reqwest::Client::builder()

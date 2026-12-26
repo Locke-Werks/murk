@@ -6,13 +6,19 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 
+[features]
+default = ["fetch"]
+# Fetching and uploading with reqwest. Without it only the rules are left, for a front
+# end that brings its own HTTP client and must not contain a second TLS stack.
+fetch = ["dep:futures-util", "dep:murk-proto", "dep:reqwest", "dep:rustls", "dep:tokio"]
+
 [dependencies]
-futures-util = "0.3.34"
-murk-proto = { path = "../murk-proto" }
-reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "charset", "http2", "gzip", "stream"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+futures-util = { version = "0.3.34", optional = true }
+murk-proto = { path = "../murk-proto", optional = true }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "charset", "http2", "gzip", "stream"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
 serde = { version = "1", features = ["derive"] }
-tokio = { version = "1.54.1", features = ["fs", "net", "sync", "time", "io-util"] }
+tokio = { version = "1.54.1", features = ["fs", "net", "sync", "time", "io-util"], optional = true }
 
 [dev-dependencies]
 tokio = { version = "1.54.1", features = ["rt", "macros"] }

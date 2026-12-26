@@ -3,7 +3,7 @@
 use super::address_tests::{cache, server};
 use super::*;
 use std::sync::atomic::Ordering;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 /// A file of `size` bytes, last used `age` seconds ago.
 fn put(dir: &Path, name: &str, size: usize, age: u64) -> PathBuf {
