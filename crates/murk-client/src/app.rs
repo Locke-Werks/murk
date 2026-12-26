@@ -60,6 +60,8 @@ pub struct Buffer {
     pub history_exhausted: bool,
     pub typing: HashMap<String, Instant>,
     pub joined: bool,
+    /// We were in this channel when the connection ended.
+    was_joined: bool,
     /// Reactions by target msgid: emoji and who reacted, in arrival order.
     pub reactions: HashMap<String, Vec<(String, Vec<String>)>>,
     /// Time of the newest line seen before the user last left this buffer.
@@ -81,6 +83,7 @@ impl Buffer {
             history_exhausted: false,
             typing: HashMap::new(),
             joined: false,
+            was_joined: false,
             reactions: HashMap::new(),
             read_marker: None,
             rev: 0,
@@ -232,6 +235,9 @@ pub struct App {
     pub host: Host,
     /// Reconnect timing for networks connected from now on.
     pub pacing: Pacing,
+    /// After a reconnect, join every channel that was open, not only those on the
+    /// autojoin list. For frontends that are disconnected as a matter of course.
+    pub rejoin: bool,
     pub store: Option<Store>,
     pub config: Config,
     pub buffers: Vec<Buffer>,
@@ -247,6 +253,8 @@ pub struct App {
     pub sidebar_hidden: bool,
     /// The fuzzy buffer switcher, while open.
     pub switcher: Option<crate::switcher::Switcher>,
+    /// Conversations on screen; `None` means the active buffer.
+    views: Option<Vec<(NetworkId, Option<String>)>>,
     last_typing_sent: Option<Instant>,
     /// Protocol traffic log, enabled with MURK_RAW_LOG=<path>.
     raw_log: Option<std::fs::File>,
@@ -281,6 +289,7 @@ impl App {
         App {
             host: Host::default(),
             pacing: Pacing::default(),
+            rejoin: false,
             scripts: None,
             transfers: Default::default(),
             config_path: None,
@@ -301,6 +310,7 @@ impl App {
             flash: None,
             sidebar_hidden: false,
             switcher: None,
+            views: None,
             last_typing_sent: None,
             pending_focus: Vec::new(),
             raw_log: std::env::var_os("MURK_RAW_LOG").and_then(|p| {
@@ -315,6 +325,71 @@ impl App {
 
     pub fn current(&self) -> Option<&Buffer> {
         self.buffers.get(self.active)
+    }
+
+    /// Index of a buffer that exists. Unlike `buffer_index` it creates nothing.
+    pub fn find(&self, network: NetworkId, name: Option<&str>) -> Option<usize> {
+        let name = name.map(str::to_lowercase);
+        self.buffers
+            .iter()
+            .position(|b| b.network == network && b.name.as_deref().map(str::to_lowercase) == name)
+    }
+
+    /// Say which conversations are on screen. New messages there do not count as
+    /// unread, and a conversation that leaves the screen keeps its read place.
+    /// Frontends that show the active buffer and nothing else never call this;
+    /// `None` goes back to that.
+    pub fn set_views(&mut self, views: Option<Vec<(NetworkId, Option<String>)>>) {
+        let before: Vec<usize> = self.viewed();
+        self.views = views;
+        let now = self.viewed();
+        for i in before {
+            if !now.contains(&i) {
+                self.mark_place(i);
+            }
+        }
+        for i in now {
+            self.buffers[i].unread = 0;
+            self.buffers[i].highlighted = false;
+        }
+    }
+
+    /// Indexes of the conversations on screen.
+    fn viewed(&self) -> Vec<usize> {
+        match &self.views {
+            None => (self.active < self.buffers.len())
+                .then_some(self.active)
+                .into_iter()
+                .collect(),
+            Some(v) => v
+                .iter()
+                .filter_map(|(net, name)| self.find(*net, name.as_deref()))
+                .collect(),
+        }
+    }
+
+    /// Leave every network and keep the read places, for when the system is about
+    /// to stop the process. Await the result, handle the events still queued, and
+    /// only then close the store, or their lines are missing from the log.
+    pub fn suspend(&mut self) -> impl Future<Output = ()> + Send + use<> {
+        self.mark_read();
+        self.engine
+            .suspend(Some(self.config.identity.quit_message.clone()))
+    }
+
+    /// Reconnect what `suspend` took down. Put the store back first.
+    pub fn resume(&self) {
+        self.engine.resume();
+    }
+
+    /// See `Engine::network_changed`.
+    pub fn network_changed(&self) {
+        self.engine.network_changed();
+    }
+
+    /// See `Engine::reconnect_now`.
+    pub fn reconnect_now(&self, network: Option<NetworkId>) {
+        self.engine.reconnect_now(network);
     }
 
     pub fn set_status(&mut self, s: impl Into<String>) {
@@ -387,12 +462,7 @@ impl App {
 
     /// Index of a buffer, creating it after the network's last buffer if missing.
     pub fn buffer_index(&mut self, network: NetworkId, name: Option<&str>) -> usize {
-        let fold = |s: &str| s.to_lowercase();
-        if let Some(i) = self
-            .buffers
-            .iter()
-            .position(|b| b.network == network && b.name.as_deref().map(fold) == name.map(fold))
-        {
+        if let Some(i) = self.find(network, name) {
             return i;
         }
         let mut buf = Buffer::new(network, name.map(str::to_string));
@@ -455,11 +525,14 @@ impl App {
 
     /// Page older lines into the active buffer when scrolled to the top.
     pub fn load_older(&mut self) {
-        let Some(mut buf) =
-            (self.active < self.buffers.len()).then(|| self.buffers.remove(self.active))
-        else {
+        self.load_older_in(self.active);
+    }
+
+    pub fn load_older_in(&mut self, idx: usize) {
+        if idx >= self.buffers.len() {
             return;
-        };
+        }
+        let mut buf = self.buffers.remove(idx);
         if !buf.history_exhausted {
             self.load_history(&mut buf);
         } else if let Some(name) = buf.name.clone() {
@@ -473,16 +546,18 @@ impl App {
                 },
             );
         }
-        self.buffers.insert(self.active, buf);
+        self.buffers.insert(idx, buf);
     }
 
     pub fn switch(&mut self, idx: usize) {
         if idx < self.buffers.len() {
             self.mark_read();
             self.active = idx;
-            let b = &mut self.buffers[idx];
-            b.unread = 0;
-            b.highlighted = false;
+            if self.views.is_none() {
+                let b = &mut self.buffers[idx];
+                b.unread = 0;
+                b.highlighted = false;
+            }
         }
     }
 
@@ -506,11 +581,18 @@ impl App {
         }
     }
 
+    /// Everything on screen has been read.
     fn mark_read(&mut self) {
-        if let Some(b) = self.buffers.get_mut(self.active) {
+        for i in self.viewed() {
+            self.mark_place(i);
+        }
+    }
+
+    fn mark_place(&mut self, idx: usize) {
+        if let Some(b) = self.buffers.get_mut(idx) {
             b.read_marker = b.lines.back().map(|l| l.time);
         }
-        let Some(b) = self.buffers.get(self.active) else {
+        let Some(b) = self.buffers.get(idx) else {
             return;
         };
         let (Some(store), Some(last)) = (&self.store, b.lines.back()) else {
@@ -541,6 +623,7 @@ impl App {
                 };
                 if state == ConnState::Disconnected {
                     for b in self.buffers.iter_mut().filter(|b| b.network == network) {
+                        b.was_joined |= b.joined;
                         b.joined = false;
                     }
                 }
@@ -548,6 +631,7 @@ impl App {
                 let name = self.net_name(network);
                 match state {
                     ConnState::Connected => {
+                        self.rejoin_channels(network);
                         self.watch_friends(network, true, &self.config.ui.friends.clone());
                         self.script_event(network, "connect", &[("network", &name)])
                     }
@@ -573,6 +657,7 @@ impl App {
                 let requested = self.pending_focus.len() != before;
                 let i = self.buffer_index(network, Some(&channel));
                 self.buffers[i].joined = true;
+                self.buffers[i].was_joined = false;
                 self.remember_channel(network, &channel, true);
                 if requested || on_server_buffer {
                     self.switch(i);
@@ -672,7 +757,7 @@ impl App {
                         );
                         let i = self.buffer_index(network, Some(&from));
                         self.local_line(network, Some(from), LineKind::Server, &text);
-                        if i != self.active {
+                        if !self.viewed().contains(&i) {
                             self.buffers[i].highlighted = true;
                             self.buffers[i].unread += 1;
                         }
@@ -749,6 +834,26 @@ impl App {
         }
     }
 
+    /// The engine only knows the channels that were on the list when the network
+    /// was added; these are the ones opened since.
+    fn rejoin_channels(&mut self, network: NetworkId) {
+        if !self.rejoin {
+            return;
+        }
+        for b in &self.buffers {
+            if let Some(channel) = &b.name
+                && b.network == network
+                && b.was_joined
+            {
+                let join = Command::Join {
+                    channel: channel.clone(),
+                    key: None,
+                };
+                self.engine.send(network, join);
+            }
+        }
+    }
+
     fn add_line(&mut self, mut line: Line) {
         let net = self.net_name(line.network);
         if let Some(sender) = &line.sender
@@ -818,7 +923,7 @@ impl App {
             }
         }
         let idx = self.buffer_index(line.network, line.buffer.as_deref());
-        let is_active = idx == self.active;
+        let on_screen = self.viewed().contains(&idx);
         let counts = matches!(
             line.kind,
             LineKind::Privmsg | LineKind::Notice | LineKind::Action
@@ -840,14 +945,14 @@ impl App {
             self.flash = Some(Instant::now());
         }
         let buf = &mut self.buffers[idx];
-        if !is_active && counts && !line.history && !muted {
+        if !on_screen && counts && !line.history && !muted {
             buf.unread += 1;
             if line.highlight || is_query || alert_all {
                 buf.highlighted = true;
                 self.bell = true;
             }
         }
-        if is_active && buf.scroll > 0 {
+        if on_screen && buf.scroll > 0 {
             // Keep the viewport steady while reading back.
             buf.scroll += 1;
         }
@@ -1375,10 +1480,17 @@ impl App {
 
     /// Called after each edit, to send throttled typing notifications.
     pub fn typing_changed(&mut self) {
-        let Some(b) = self.current() else { return };
+        let text = self.editor.text().to_string();
+        self.typing_in(self.active, &text);
+    }
+
+    /// The same for the text being written in buffer `idx`.
+    pub fn typing_in(&mut self, idx: usize, text: &str) {
+        let Some(b) = self.buffers.get(idx) else {
+            return;
+        };
         let Some(target) = b.name.clone() else { return };
         let net = b.network;
-        let text = self.editor.text();
         if text.is_empty() || text.starts_with('/') {
             return;
         }
@@ -1510,7 +1622,13 @@ impl App {
 
     /// React to a message in the active buffer, or take back our own reaction.
     pub fn react(&mut self, msgid: &str, emoji: &str) {
-        let Some(b) = self.current() else { return };
+        self.react_in(self.active, msgid, emoji);
+    }
+
+    pub fn react_in(&mut self, idx: usize, msgid: &str, emoji: &str) {
+        let Some(b) = self.buffers.get(idx) else {
+            return;
+        };
         let Some(target) = b.name.clone() else { return };
         let net = b.network;
         let me = self
@@ -1521,10 +1639,11 @@ impl App {
         let remove = b.has_reaction(msgid, emoji, &me);
         if !self.relays_tag(net, "draft/react") && !self.told_no_reactions.contains(&net) {
             self.told_no_reactions.push(net);
-            self.info(&format!(
+            let text = format!(
                 "{} does not pass reactions between people, so only you will see them here.",
                 self.net_name(net)
-            ));
+            );
+            self.local_line(net, Some(target.clone()), LineKind::Server, &text);
         }
         self.engine.send(
             net,
@@ -1539,11 +1658,17 @@ impl App {
 
     /// Send `text` in the active buffer as a reply to `msgid`. Commands are run normally.
     pub fn reply(&mut self, msgid: &str, text: &str) {
+        self.reply_in(self.active, msgid, text);
+    }
+
+    pub fn reply_in(&mut self, idx: usize, msgid: &str, text: &str) {
         if text.starts_with('/') {
-            self.submit_text(text);
+            self.submit_to(idx, text);
             return;
         }
-        let Some(b) = self.current() else { return };
+        let Some(b) = self.buffers.get(idx) else {
+            return;
+        };
         let Some(target) = b.name.clone() else { return };
         let net = b.network;
         // Without reply tags, fall back to the classic "nick: text" so it still reads as a reply.
@@ -1576,6 +1701,10 @@ impl App {
 
     /// Nick and command completion candidates for `prefix`.
     pub fn completions(&self, prefix: &str) -> Vec<String> {
+        self.completions_in(self.active, prefix)
+    }
+
+    pub fn completions_in(&self, idx: usize, prefix: &str) -> Vec<String> {
         let lower = prefix.to_lowercase();
         if let Some(cmd) = prefix.strip_prefix('/') {
             let cmd = cmd.to_lowercase();
@@ -1601,7 +1730,7 @@ impl App {
         {
             return crate::emoji::complete(&code.to_lowercase());
         }
-        let Some(b) = self.current() else {
+        let Some(b) = self.buffers.get(idx) else {
             return Vec::new();
         };
         if prefix.starts_with('#') {

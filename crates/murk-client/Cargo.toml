@@ -15,3 +15,6 @@ murk-script = { path = "../murk-script" }
 murk-store = { path = "../murk-store" }
 unicode-width = "0.2.3"
 tokio = { version = "1.54.1", features = ["rt", "sync", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1.54.1", features = ["io-util", "macros"] }

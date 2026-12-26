@@ -127,7 +127,7 @@ impl Engine {
     /// Leave every network with a QUIT and stay down until `resume`. The returned
     /// future ends when every connection is closed, which takes at most
     /// `SUSPEND_DRAIN`. Networks the user had disconnected stay that way.
-    pub fn suspend(&self, reason: Option<String>) -> impl Future<Output = ()> + Send + 'static {
+    pub fn suspend(&self, reason: Option<String>) -> impl Future<Output = ()> + Send + use<> {
         let waits: Vec<_> = self
             .networks
             .read()
