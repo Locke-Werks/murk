@@ -17,6 +17,7 @@ const USAGE: &str = "murk-mcp: a chat-only MCP server for one IRC network
   murk-mcp agent --print    show the command line and environment names, start nothing
 
   --config <path>           use another config file
+  --version                 print the version
 
 See docs/MCP.md.";
 
@@ -44,6 +45,10 @@ fn run() -> Result<u8, String> {
     }
     if matches!(command.as_str(), "" | "help" | "--help" | "-h") {
         println!("{USAGE}");
+        return Ok(0);
+    }
+    if matches!(command.as_str(), "--version" | "-V") {
+        println!("murk-mcp {}", env!("CARGO_PKG_VERSION"));
         return Ok(0);
     }
     let path = std::path::absolute(&path).map_err(|e| e.to_string())?;
