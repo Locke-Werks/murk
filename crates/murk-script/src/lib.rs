@@ -1,5 +1,5 @@
-//! Lua 5.4 scripting, sandboxed: no `io`, no `os.execute`, no module loading
-//! from disk. Scripts talk to the client only through the `murk` table.
+//! Lua 5.4 scripting, sandboxed: no `io`, no `os.execute`, nothing loaded from
+//! disk, no compiled code. Scripts talk to the client only through the `murk` table.
 //!
 //! ```lua
 //! murk.on("message", function(m)
@@ -15,19 +15,19 @@
 //! the client drains after each hook, against the network and buffer the hook
 //! ran in.
 
-use mlua::{
-    FromLuaMulti, Function, HookTriggers, IntoLuaMulti, Lua, LuaOptions, StdLib, Table, Value,
-    VmState,
-};
-use std::cell::{Cell, RefCell};
+use mlua::chunk::ChunkMode;
+use mlua::{FromLuaMulti, Function, IntoLuaMulti, Lua, LuaOptions, StdLib, Table, Value};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 mod info;
+mod limit;
 use info::Record;
 pub use info::{EVENTS, ScriptError, ScriptInfo};
+use limit::Limit;
 
 /// Where a hook ran: script output goes back here unless it names a target.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -92,6 +92,8 @@ struct State {
     next_timer: u64,
     ctx: Ctx,
     actions: Vec<(Ctx, Action)>,
+    /// How many of them come from the running call.
+    asked: usize,
     /// The script that is loading or called: what is registered now is its own.
     running: Rc<str>,
     /// Every script that was tried, in that order.
@@ -99,6 +101,25 @@ struct State {
 }
 
 impl State {
+    fn ask(&mut self, action: Action) -> mlua::Result<()> {
+        let long = match &action {
+            Action::Say { target, text } | Action::Action { target, text } => {
+                target.len().max(text.len())
+            }
+            Action::React { msgid, emoji } => msgid.len().max(emoji.len()),
+            Action::Raw(text) | Action::Print(text) | Action::Run(text) => text.len(),
+        };
+        if long > LONGEST {
+            return Err(mlua::Error::runtime("the text is too long"));
+        }
+        if self.asked >= ACTIONS_A_CALL || self.actions.len() >= ACTIONS {
+            return Err(mlua::Error::runtime("too many messages and commands"));
+        }
+        self.asked += 1;
+        self.actions.push((self.ctx.clone(), action));
+        Ok(())
+    }
+
     fn own(&self, func: Function) -> Callback {
         Callback {
             func,
@@ -127,15 +148,6 @@ impl State {
     }
 }
 
-#[derive(Default)]
-struct Limit {
-    /// When the running callback has had its time.
-    deadline: Cell<Option<Instant>>,
-    /// Where the running callback was when told to stop, as `name.lua:12: `. Lua does
-    /// not add it to this error.
-    hit: RefCell<Option<String>>,
-}
-
 pub struct ScriptHost {
     lua: Lua,
     state: Rc<RefCell<State>>,
@@ -145,8 +157,16 @@ pub struct ScriptHost {
 
 /// Keep runaway scripts from freezing the client.
 const MEMORY_LIMIT: usize = 64 * 1024 * 1024;
-/// For one call of a hook, command or timer. The client waits for each of them.
-const TIME_LIMIT: Duration = Duration::from_millis(100);
+/// What one call may ask the client to do.
+const ACTIONS_A_CALL: usize = 1000;
+/// And all of them together, until the client takes it.
+const ACTIONS: usize = 10_000;
+/// A message to a server is far shorter, a help text to print may not be.
+const LONGEST: usize = 16 * 1024;
+const TIMERS: usize = 1000;
+const HOOKS_AN_EVENT: usize = 200;
+/// Three years. The clock cannot count to every number that a script can write.
+const FARTHEST: f64 = 1e8;
 
 impl ScriptHost {
     pub fn new() -> Result<Self, String> {
@@ -155,7 +175,7 @@ impl ScriptHost {
         let _ = lua.set_memory_limit(MEMORY_LIMIT);
         let state = Rc::new(RefCell::new(State::default()));
         let limit = Rc::default();
-        limit_time(&lua, &limit).map_err(|e| e.to_string())?;
+        limit::install(&lua, &limit).map_err(|e| e.to_string())?;
         install_api(&lua, &state).map_err(|e| e.to_string())?;
         Ok(ScriptHost {
             lua,
@@ -202,21 +222,17 @@ impl ScriptHost {
     }
 
     pub fn load(&mut self, name: &str, src: &str) -> Result<(), String> {
-        {
-            let mut st = self.state.borrow_mut();
-            *st.record(name) = Record {
-                name: name.to_string(),
-                ..Default::default()
-            };
-            st.running = name.into();
-        }
-        let r = self.lua.load(src).set_name(format!("@{name}.lua")).exec();
-        let mut st = self.state.borrow_mut();
-        if let Err(e) = r {
-            st.failed(name, &e.to_string());
+        *self.state.borrow_mut().record(name) = Record {
+            name: name.to_string(),
+            ..Default::default()
+        };
+        // Lua does not check compiled code, which could do anything.
+        let code = self.lua.load(src).set_mode(ChunkMode::Text);
+        let code = code.set_name(format!("@{name}.lua"));
+        if let Err(e) = self.run(&name.into(), limit::LOAD, || code.exec()) {
             return Err(format!("{name}: {}", short(&e)));
         }
-        st.record(name).loaded = true;
+        self.state.borrow_mut().record(name).loaded = true;
         self.loaded.push(name.to_string());
         Ok(())
     }
@@ -270,19 +286,32 @@ impl ScriptHost {
     }
 
     fn call<R: FromLuaMulti>(&self, f: &Callback, args: impl IntoLuaMulti) -> mlua::Result<R> {
-        self.state.borrow_mut().running = f.script.clone();
-        self.limit.deadline.set(Some(Instant::now() + TIME_LIMIT));
-        let r = f.func.call(args);
-        self.limit.deadline.set(None);
-        let hit = self.limit.hit.take();
+        self.run(&f.script, limit::CALL, || f.func.call(args))
+    }
+
+    /// Runs something of a script, with an end to it.
+    fn run<R>(
+        &self,
+        script: &Rc<str>,
+        time: Duration,
+        f: impl FnOnce() -> mlua::Result<R>,
+    ) -> mlua::Result<R> {
+        {
+            let mut st = self.state.borrow_mut();
+            st.running = script.clone();
+            st.asked = 0;
+        }
+        self.limit.start(time);
+        let r = f();
+        let end = self.limit.end();
         if let Err(e) = &r {
             let mut st = self.state.borrow_mut();
-            match hit {
-                Some(place) => {
-                    st.failed(&f.script, &format!("{place}{}", out_of_time()));
-                    st.record(&f.script).stopped = Some(out_of_time());
+            match end {
+                Some((place, why)) => {
+                    st.failed(script, &format!("{place}{why}"));
+                    st.record(script).stopped = Some(why);
                 }
-                None => st.failed(&f.script, &e.to_string()),
+                None => st.failed(script, &e.to_string()),
             }
         }
         r
@@ -427,52 +456,6 @@ fn short(e: &mlua::Error) -> String {
     s.lines().next().unwrap_or("").to_string()
 }
 
-fn out_of_time() -> String {
-    format!("stopped after {} ms", TIME_LIMIT.as_millis())
-}
-
-/// Stop a callback once its deadline has passed. Built-in functions are not
-/// interrupted, only the script between them.
-fn limit_time(lua: &Lua, limit: &Rc<Limit>) -> mlua::Result<()> {
-    let check = |limit: &Limit, place: &dyn Fn() -> Option<String>| {
-        if limit.deadline.get().is_some_and(|d| Instant::now() >= d) {
-            limit
-                .hit
-                .borrow_mut()
-                .get_or_insert_with(|| place().unwrap_or_default());
-            return Err(mlua::Error::runtime(out_of_time()));
-        }
-        Ok(())
-    };
-    // Coroutines take the hook over from the thread that makes them.
-    let l = limit.clone();
-    lua.set_global_hook(
-        HookTriggers::new().every_nth_instruction(1000),
-        move |_, debug| {
-            let place = || {
-                let line = debug.current_line()?;
-                Some(format!("{}:{line}: ", debug.source().short_src?))
-            };
-            check(&l, &place).map(|()| VmState::Continue)
-        },
-    )?;
-    // A script that catches the error and tries again would never end, so whatever
-    // catches errors passes this one on.
-    let l = limit.clone();
-    let check = lua.create_function(move |_, ()| check(&l, &|| None))?;
-    lua.load(
-        r#"
-        local check = ...
-        local function passed(...) check() return ... end
-        local function wrap(f) return function(...) return passed(f(...)) end end
-        pcall, xpcall = wrap(pcall), wrap(xpcall)
-        coroutine.resume = wrap(coroutine.resume)
-        "#,
-    )
-    .set_name("=murk")
-    .call(check)
-}
-
 fn install_api(lua: &Lua, state: &Rc<RefCell<State>>) -> mlua::Result<()> {
     let murk = lua.create_table()?;
     murk.set("version", env!("CARGO_PKG_VERSION"))?;
@@ -489,7 +472,11 @@ fn install_api(lua: &Lua, state: &Rc<RefCell<State>>) -> mlua::Result<()> {
             }
             let mut s = st.borrow_mut();
             let f = s.own(f);
-            s.hooks.entry(event).or_default().push(f);
+            let hooks = s.hooks.entry(event).or_default();
+            if hooks.len() >= HOOKS_AN_EVENT {
+                return Err(mlua::Error::runtime("too many hooks for this event"));
+            }
+            hooks.push(f);
             Ok(())
         })?,
     )?;
@@ -515,18 +502,16 @@ fn install_api(lua: &Lua, state: &Rc<RefCell<State>>) -> mlua::Result<()> {
         "say",
         lua.create_function(move |_, (a, b): (String, Option<String>)| {
             let mut s = st.borrow_mut();
-            let ctx = s.ctx.clone();
             let (target, text) = match b {
                 Some(text) => (a, text),
                 None => (
-                    ctx.buffer.clone().ok_or_else(|| {
+                    s.ctx.buffer.clone().ok_or_else(|| {
                         mlua::Error::runtime("say: no current buffer; pass a target")
                     })?,
                     a,
                 ),
             };
-            s.actions.push((ctx, Action::Say { target, text }));
-            Ok(())
+            s.ask(Action::Say { target, text })
         })?,
     )?;
 
@@ -535,18 +520,16 @@ fn install_api(lua: &Lua, state: &Rc<RefCell<State>>) -> mlua::Result<()> {
         "me",
         lua.create_function(move |_, (a, b): (String, Option<String>)| {
             let mut s = st.borrow_mut();
-            let ctx = s.ctx.clone();
             let (target, text) = match b {
                 Some(text) => (a, text),
                 None => (
-                    ctx.buffer.clone().ok_or_else(|| {
+                    s.ctx.buffer.clone().ok_or_else(|| {
                         mlua::Error::runtime("me: no current buffer; pass a target")
                     })?,
                     a,
                 ),
             };
-            s.actions.push((ctx, Action::Action { target, text }));
-            Ok(())
+            s.ask(Action::Action { target, text })
         })?,
     )?;
 
@@ -558,12 +541,7 @@ fn install_api(lua: &Lua, state: &Rc<RefCell<State>>) -> mlua::Result<()> {
         let st = state.clone();
         murk.set(
             name,
-            lua.create_function(move |_, text: String| {
-                let mut s = st.borrow_mut();
-                let ctx = s.ctx.clone();
-                s.actions.push((ctx, make(text)));
-                Ok(())
-            })?,
+            lua.create_function(move |_, text: String| st.borrow_mut().ask(make(text)))?,
         )?;
     }
 
@@ -571,10 +549,7 @@ fn install_api(lua: &Lua, state: &Rc<RefCell<State>>) -> mlua::Result<()> {
     murk.set(
         "react",
         lua.create_function(move |_, (msgid, emoji): (String, String)| {
-            let mut s = st.borrow_mut();
-            let ctx = s.ctx.clone();
-            s.actions.push((ctx, Action::React { msgid, emoji }));
-            Ok(())
+            st.borrow_mut().ask(Action::React { msgid, emoji })
         })?,
     )?;
 
@@ -588,8 +563,11 @@ fn install_api(lua: &Lua, state: &Rc<RefCell<State>>) -> mlua::Result<()> {
                     "timer: interval must be at least 0.1 seconds",
                 ));
             }
-            let d = Duration::from_secs_f64(secs);
+            let d = Duration::from_secs_f64(secs.min(FARTHEST));
             let mut s = st.borrow_mut();
+            if s.timers.len() >= TIMERS {
+                return Err(mlua::Error::runtime("too many timers"));
+            }
             s.next_timer += 1;
             let id = s.next_timer;
             let ctx = s.ctx.clone();
@@ -647,17 +625,18 @@ fn install_api(lua: &Lua, state: &Rc<RefCell<State>>) -> mlua::Result<()> {
                 })
                 .collect::<Vec<_>>()
                 .join("\t");
-            let mut s = st.borrow_mut();
-            let ctx = s.ctx.clone();
-            s.actions.push((ctx, Action::Print(text)));
-            Ok(())
+            st.borrow_mut().ask(Action::Print(text))
         })?,
     )?;
     Ok(())
 }
 
 #[cfg(test)]
+mod limit_tests;
+
+#[cfg(test)]
 mod tests {
+    use super::limit_tests::within;
     use super::*;
 
     fn ctx() -> Ctx {
@@ -702,17 +681,6 @@ mod tests {
             ..m
         };
         assert!(!h.on_message(&ctx(), &m).unwrap());
-    }
-
-    /// Run `f` elsewhere and fail, rather than hang, when it does not come back.
-    fn within(limit: Duration, f: impl FnOnce() + Send + 'static) {
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            f();
-            let _ = tx.send(());
-        });
-        rx.recv_timeout(limit)
-            .expect("the hook was not stopped, or a check in it failed");
     }
 
     #[test]
