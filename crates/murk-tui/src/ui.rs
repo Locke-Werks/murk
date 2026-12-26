@@ -4,11 +4,13 @@ use crate::media::{Entry, Media};
 use murk_client::App;
 use murk_core::{ConnState, Line as IrcLine, LineKind};
 use murk_proto::format::{self, Color as IrcColor};
+use murk_proto::runs::{Piece, conceal, runs, spoilers};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph};
+use std::collections::HashSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -25,6 +27,10 @@ pub struct Hits {
     /// Chat rows: (screen row, left edge, the row's text, its message's links).
     pub chat: Vec<(u16, u16, String, Vec<String>)>,
     pub chat_area: Rect,
+    /// Chat rows of messages with spoilers: (screen row, the line's serial).
+    pub spoilers: Vec<(u16, u64)>,
+    /// Lines whose spoilers were clicked. Stays from frame to frame.
+    pub revealed: HashSet<u64>,
 }
 
 const SIDEBAR: u16 = 20;
@@ -102,10 +108,35 @@ fn irc_color(c: IrcColor) -> Option<Color> {
     }
 }
 
-fn styled_text(text: &str, base: Style) -> Vec<Span<'static>> {
-    format::parse(&murk_proto::markdown::to_irc(text))
+/// Text and background of a covered spoiler. The terminal shows it when selected.
+const COVER: Color = rgb(0x6c7086);
+
+/// The text of covered spoilers, without signs that come in colours of their own.
+fn covered(text: &str) -> String {
+    let plain = |c: char| c.is_alphanumeric() || c.is_ascii() || c.width() == Some(0);
+    text.chars()
+        .filter(|c| !matches!(c, '\u{200d}' | '\u{20e3}' | '\u{fe0f}'))
+        .map(|c| if plain(c) { c } else { '\u{2588}' })
+        .collect()
+}
+
+/// A message as spans, with its spoilers covered unless they are `revealed`.
+fn styled_text(text: &str, base: Style, revealed: bool) -> Vec<Span<'static>> {
+    spoilers(runs(text))
         .into_iter()
         .map(|s| {
+            let text: String = s
+                .pieces
+                .iter()
+                .map(|p| match p {
+                    Piece::Code(t) => format!("`{t}`"),
+                    p => p.text().to_string(),
+                })
+                .collect();
+            let text = text.replace('\t', "    ");
+            if s.spoiler && !revealed {
+                return Span::styled(covered(&text), Style::default().fg(COVER).bg(COVER));
+            }
             let mut st = base;
             let (mut fg, mut bg) = (irc_color(s.style.fg), irc_color(s.style.bg));
             if s.style.reverse {
@@ -129,7 +160,7 @@ fn styled_text(text: &str, base: Style) -> Vec<Span<'static>> {
             if s.style.strikethrough {
                 st = st.add_modifier(Modifier::CROSSED_OUT);
             }
-            Span::styled(s.text.replace('\t', "    "), st)
+            Span::styled(text, st)
         })
         .collect()
 }
@@ -147,7 +178,25 @@ fn timestamp(t: SystemTime, fmt: &str, offset_secs: i64) -> String {
         .replace("%S", &format!("{:02}", sod % 60))
 }
 
-fn render_line(theme: &Theme, l: &IrcLine, ts: String) -> (Vec<Span<'static>>, usize) {
+/// What there is to read of a message, to look for links, and whether it has spoilers.
+fn readable(text: &str, revealed: bool) -> (String, bool) {
+    let all = spoilers(runs(text));
+    match (all.iter().any(|r| r.spoiler), revealed) {
+        (false, _) => (format::strip(text), false),
+        (true, false) => (conceal(text), true),
+        (true, true) => {
+            let pieces = all.iter().flat_map(|r| &r.pieces);
+            (pieces.map(Piece::text).collect(), true)
+        }
+    }
+}
+
+fn render_line(
+    theme: &Theme,
+    l: &IrcLine,
+    ts: String,
+    revealed: bool,
+) -> (Vec<Span<'static>>, usize) {
     let mut spans = vec![Span::styled(
         format!("{ts} "),
         Style::default().fg(theme.dim),
@@ -226,7 +275,7 @@ fn render_line(theme: &Theme, l: &IrcLine, ts: String) -> (Vec<Span<'static>>, u
     }
     let (spans, indent) = indent_of(spans);
     let mut spans = spans;
-    spans.extend(styled_text(&l.text, base));
+    spans.extend(styled_text(&l.text, base, revealed));
     (spans, indent)
 }
 
@@ -305,7 +354,10 @@ pub fn draw(
     tz_offset: i64,
     update_notice: Option<&str>,
 ) {
-    *hits = Hits::default();
+    *hits = Hits {
+        revealed: std::mem::take(&mut hits.revealed),
+        ..Default::default()
+    };
     let theme = &theme_named(&app.config.ui.theme);
     let area = f.area();
     let [main, status, input] = Layout::vertical([
@@ -549,6 +601,8 @@ fn draw_chat(
     let mut marks: Vec<Option<(String, u16)>> = Vec::new();
     // For each row, the links of the message it belongs to, for clicks.
     let mut row_links: Vec<Vec<String>> = Vec::new();
+    // For each row, the line it belongs to if that has spoilers.
+    let mut row_spoilers: Vec<Option<u64>> = Vec::new();
     for (i, l) in buf.lines.iter().enumerate().rev() {
         // Before anything is skipped: the line may be hidden or folded by now.
         if let Some((_, row, was)) = held.take_if(|h| ids.get(i) == Some(&h.0)) {
@@ -569,6 +623,9 @@ fn draw_chat(
         if folded {
             continue;
         }
+        let id = ids.get(i).copied().unwrap_or_default();
+        let revealed = hits.revealed.contains(&id);
+        let (text, has_spoilers) = readable(&l.text, revealed);
         let (mut spans, indent) = match summary {
             Some(s) => (
                 vec![
@@ -580,7 +637,7 @@ fn draw_chat(
                 ],
                 0,
             ),
-            None => render_line(theme, l, timestamp(l.time, &fmt, tz_offset)),
+            None => render_line(theme, l, timestamp(l.time, &fmt, tz_offset), revealed),
         };
         // Reactions trail the message: " 👍 2  🎉 1".
         if let Some(rs) = l.msgid.as_deref().and_then(|id| buf.reactions.get(id)) {
@@ -600,7 +657,6 @@ fn draw_chat(
                 LineKind::Privmsg | LineKind::Action | LineKind::Notice
             )
         {
-            let text = format::strip(&l.text);
             for url in crate::media::links(&text).into_iter().rev() {
                 media.request(&url);
                 let pad = Span::raw(" ".repeat(indent));
@@ -657,7 +713,7 @@ fn draw_chat(
                 Some(r) => format!(
                     "{}: {}",
                     r.sender.as_deref().unwrap_or(""),
-                    format::strip(&r.text)
+                    conceal(&r.text)
                 ),
                 None => "an earlier message".into(),
             };
@@ -679,14 +735,16 @@ fn draw_chat(
             marks.push(None);
         }
         let line_links = if summary_links_ok(&l.kind) {
-            crate::media::links(&format::strip(&l.text))
+            crate::media::links(&text)
         } else {
             Vec::new()
         };
         while row_links.len() < rows.len() {
             row_links.push(line_links.clone());
         }
-        let id = ids.get(i).copied().unwrap_or_default();
+        while row_spoilers.len() < rows.len() {
+            row_spoilers.push(has_spoilers.then_some(id));
+        }
         let from = owners.len();
         owners.extend((from..rows.len()).map(|r| (id, r - from)));
         if held.is_none() && rows.len() >= height + buf.scroll {
@@ -719,8 +777,11 @@ fn draw_chat(
             .map(|s| s.content.as_ref())
             .collect();
         let links = row_links.get(idx).cloned().unwrap_or_default();
-        hits.chat
-            .push((area.y + (pad + k) as u16, area.x, text, links));
+        let y = area.y + (pad + k) as u16;
+        hits.chat.push((y, area.x, text, links));
+        if let Some(Some(id)) = row_spoilers.get(idx) {
+            hits.spoilers.push((y, *id));
+        }
     }
 
     media.drawn.clear();
@@ -871,6 +932,26 @@ mod tests {
     fn hard_breaks_long_words() {
         let rows = wrap(vec![Span::raw("x".repeat(30))], 10, 0);
         assert_eq!(rows.len(), 3);
+    }
+
+    #[test]
+    fn spoilers_are_covered_until_revealed() {
+        let text = "he ||*d\u{ef}ed* \u{1f480} https://x.org|| `x`";
+        let show = |revealed| styled_text(text, Style::default(), revealed);
+        let all = |spans: &[Span]| spans.iter().map(|s| s.content.clone()).collect::<String>();
+        let hidden = show(false);
+        assert_eq!(all(&hidden), "he d\u{ef}ed \u{2588} https://x.org `x`");
+        for s in &hidden[1..hidden.len() - 1] {
+            assert_eq!((s.style.fg, s.style.bg), (Some(COVER), Some(COVER)));
+            assert!(s.style.add_modifier.is_empty());
+        }
+        let shown = show(true);
+        assert!(all(&shown).contains('\u{1f480}') && shown.iter().all(|s| s.style.bg.is_none()));
+
+        assert_eq!(readable(text, false), ("he [spoiler] `x`".into(), true));
+        let whole = "he d\u{ef}ed \u{1f480} https://x.org x";
+        assert_eq!(readable(text, true), (whole.into(), true));
+        assert_eq!(readable("*a*", false), ("*a*".into(), false));
     }
 
     #[test]

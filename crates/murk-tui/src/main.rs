@@ -287,7 +287,7 @@ async fn run(
             ev = input.next() => match ev {
                 Some(Ok(e)) => {
                     person.note(&e, Instant::now());
-                    handle_term(app, &mut media, &hits, e);
+                    handle_term(app, &mut media, &mut hits, e);
                 }
                 Some(Err(e)) => return Err(e),
                 None => return Ok(()),
@@ -348,7 +348,7 @@ impl Person {
     }
 }
 
-fn handle_term(app: &mut App, media: &mut media::Media, hits: &ui::Hits, ev: TermEvent) {
+fn handle_term(app: &mut App, media: &mut media::Media, hits: &mut ui::Hits, ev: TermEvent) {
     match ev {
         TermEvent::Key(k) if k.kind != KeyEventKind::Release => handle_key(app, media, k),
         TermEvent::Paste(s) => {
@@ -383,7 +383,7 @@ fn inside(r: ratatui::layout::Rect, x: u16, y: u16) -> bool {
 
 /// A left click: a buffer in the sidebar switches to it, a nick opens a private
 /// conversation, a link or picture in the chat opens with the system's handler.
-fn click(app: &mut App, media: &media::Media, hits: &ui::Hits, x: u16, y: u16) {
+fn click(app: &mut App, media: &media::Media, hits: &mut ui::Hits, x: u16, y: u16) {
     if inside(hits.sidebar, x, y) {
         if let Some((_, i)) = hits.buffers.iter().find(|(row, _)| *row == y) {
             app.switch(*i);
@@ -403,11 +403,24 @@ fn click(app: &mut App, media: &media::Media, hits: &ui::Hits, x: u16, y: u16) {
         open_external(url);
         return;
     }
-    let Some((_, left, text, links)) = hits.chat.iter().find(|(row, ..)| *row == y) else {
+    if open_link(app, hits, x, y) {
         return;
+    }
+    // Anywhere else on a message with spoilers shows them, or covers them again.
+    if let Some((_, id)) = hits.spoilers.iter().find(|(row, _)| *row == y)
+        && !hits.revealed.remove(id)
+    {
+        hits.revealed.insert(*id);
+    }
+}
+
+/// Open the link at a place in the chat, if there is one.
+fn open_link(app: &mut App, hits: &ui::Hits, x: u16, y: u16) -> bool {
+    let Some((_, left, text, links)) = hits.chat.iter().find(|(row, ..)| *row == y) else {
+        return false;
     };
     if links.is_empty() {
-        return;
+        return false;
     }
     // The run of non-space text under the pointer; a wrapped link shows only
     // part of itself on a row, so match it as a piece of a link.
@@ -432,16 +445,18 @@ fn click(app: &mut App, media: &media::Media, hits: &ui::Hits, x: u16, y: u16) {
         at += w;
     }
     if !start.is_some_and(|s| s <= col && col < at) {
-        return;
+        return false;
     }
     let piece = word.trim_matches(|c: char| ".,);:!?'\"".contains(c));
     if piece.len() < 4 {
-        return;
+        return false;
     }
-    if let Some(url) = links.iter().find(|u| u.contains(piece)) {
-        open_external(url);
-        app.set_status(format!("Opened {url}"));
-    }
+    let Some(url) = links.iter().find(|u| u.contains(piece)) else {
+        return false;
+    };
+    open_external(url);
+    app.set_status(format!("Opened {url}"));
+    true
 }
 
 /// Hand a URL to whatever the system opens it with.
