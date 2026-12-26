@@ -7,7 +7,7 @@ use crate::state::{Channel, Member, NetworkState};
 use base64::Engine as _;
 use murk_proto::{Message, Prefix, ctcp};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 mod answers;
 use answers::{Asked, Batch};
@@ -44,6 +44,10 @@ pub const SASL_REQUIRED: &str = "SASL login did not succeed";
 
 /// How many nicks of our own making are tried when those in the settings are refused.
 const MORE_NICKS: usize = 6;
+
+/// What is said about somebody this much later is about the past. Longer than people
+/// leave an offer open, and than clocks usually differ.
+const PAST: Duration = Duration::from_secs(300);
 
 /// Marks a `WHO <channel> %tnfa,<token>` query whose replies fill in the
 /// member list instead of being shown.
@@ -285,6 +289,14 @@ impl Session {
             ("461", "PASS") | ("464", _) => self.refuse("password", m, false),
             _ => {}
         }
+    }
+
+    /// Whether this was said some time ago, to be read and not to be acted on.
+    fn is_past(&self, m: &Message) -> bool {
+        let batch = m.tag("batch").and_then(|b| self.batches.get(b));
+        let replayed = |b: &Batch| b.kind.ends_with("chathistory") || b.kind.ends_with("playback");
+        let said = m.tag("time").and_then(crate::time::parse);
+        batch.is_some_and(replayed) || said.is_some_and(|t| t.elapsed().is_ok_and(|age| age > PAST))
     }
 
     pub fn handle(&mut self, m: &Message) -> Output {
@@ -816,6 +828,17 @@ impl Session {
             if c.command == "DCC" && self.state.is_me(src) {
                 return;
             }
+            let past = self.is_past(m);
+            if c.command == "DCC" && !notice && past {
+                // Nobody waits for the answer any more, and somebody else may be at
+                // that address by now.
+                if let Some(o) = murk_proto::dcc::parse(c.args) {
+                    let kind = c.args.split(' ').next().unwrap_or("");
+                    let text = format!("An earlier DCC offer from {src}: {kind} {}", o.filename);
+                    self.server_line(out, m, text);
+                }
+                return;
+            }
             if c.command == "DCC" && !notice {
                 match murk_proto::dcc::parse(c.args) {
                     Some(offer) => out.events.push(Event::DccOffer {
@@ -841,6 +864,7 @@ impl Session {
             }
             if c.command != "ACTION" {
                 if !notice
+                    && !past
                     && self.config.ctcp_replies
                     && !self.state.is_me(src)
                     && let Some(reply) = ctcp_reply(&c.command, c.args)

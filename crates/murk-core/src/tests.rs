@@ -492,3 +492,45 @@ fn a_marked_who_fills_in_the_member_list() {
     let out = feed(&mut s, ":srv 354 murk 1 alice G al");
     assert_eq!(lines(&out).len(), 1);
 }
+
+fn texts(out: &crate::session::Output) -> Vec<&str> {
+    let text = |e| match e {
+        &Event::Line(ref l) if l.kind == LineKind::Server => Some(l.text.as_str()),
+        _ => None,
+    };
+    out.events.iter().filter_map(text).collect()
+}
+
+fn is_offer(e: &Event) -> bool {
+    matches!(e, Event::DccOffer { .. } | Event::DccControl { .. })
+}
+
+#[test]
+fn an_offer_from_the_past_is_not_an_offer() {
+    let mut s = session();
+    register(&mut s);
+    let send = "PRIVMSG murk :\u{1}DCC SEND a.bin 1572395042 4000 9\u{1}";
+    let resume = "PRIVMSG murk :\u{1}DCC RESUME a.bin 4000 5\u{1}";
+    let version = "PRIVMSG murk :\u{1}VERSION\u{1}";
+    let now = crate::time::format(std::time::SystemTime::now());
+    for batch in ["chathistory", "draft/chathistory", "znc.in/playback"] {
+        feed(&mut s, &format!(":srv BATCH +h {batch} bob"));
+        for line in [send, resume, version] {
+            let out = feed(&mut s, &format!("@batch=h;time={now} :bob!b@h {line}"));
+            assert!(!out.events.iter().any(is_offer), "{batch}: {line}");
+            assert!(out.send.is_empty(), "{batch}: answered {line}");
+        }
+        let out = feed(&mut s, &format!("@batch=h;time={now} :bob!b@h {send}"));
+        assert_eq!(texts(&out), ["An earlier DCC offer from bob: SEND a.bin"]);
+        feed(&mut s, ":srv BATCH -h");
+    }
+    // Bouncers without batches only say when it was.
+    let old = format!("@time=2020-01-01T00:00:00.000Z :bob!b@h {send}");
+    assert!(!feed(&mut s, &old).events.iter().any(is_offer));
+
+    let live = feed(&mut s, &format!("@time={now} :bob!b@h {send}"));
+    assert!(live.events.iter().any(is_offer));
+    let live = feed(&mut s, &format!(":bob!b@h {resume}"));
+    assert!(live.events.iter().any(is_offer));
+    assert_eq!(feed(&mut s, &format!(":bob!b@h {version}")).send.len(), 1);
+}
