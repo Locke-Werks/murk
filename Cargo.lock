@@ -2450,6 +2450,7 @@ dependencies = [
  "murk-desktop",
  "murk-media",
  "murk-proto",
+ "murk-shared",
  "murk-store",
  "murk-update",
  "notify-rust",
@@ -2499,6 +2500,18 @@ name = "murk-script"
 version = "0.8.0"
 dependencies = [
  "mlua",
+]
+
+[[package]]
+name = "murk-shared"
+version = "0.8.0"
+dependencies = [
+ "chrono",
+ "murk-client",
+ "murk-core",
+ "murk-proto",
+ "murk-store",
+ "serde",
 ]
 
 [[package]]

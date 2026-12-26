@@ -108,3 +108,48 @@ pub fn fold_summary(run: &[&Line]) -> String {
         .collect::<Vec<_>>()
         .join(", ")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ev(nick: &str, kind: LineKind) -> Line {
+        Line {
+            network: 1,
+            buffer: Some("#c".into()),
+            kind,
+            sender: Some(nick.into()),
+            sender_host: None,
+            text: String::new(),
+            time: std::time::SystemTime::UNIX_EPOCH,
+            msgid: None,
+            own: false,
+            highlight: false,
+            history: false,
+            reply_to: None,
+        }
+    }
+
+    #[test]
+    fn folds_membership_runs() {
+        let quit = || LineKind::Quit { reason: None };
+        let lines = [
+            ev("alice", quit()),
+            ev("alice", LineKind::Join),
+            ev("bob", LineKind::Join),
+            ev("carol", LineKind::Join),
+            ev("carol", LineKind::Part { reason: None }),
+            ev(
+                "dave",
+                LineKind::Nick {
+                    new: "dave_".into(),
+                },
+            ),
+        ];
+        let run: Vec<&Line> = lines.iter().collect();
+        assert_eq!(
+            fold_summary(&run),
+            "alice reconnected, bob joined, carol joined and left, dave now known as dave_"
+        );
+    }
+}

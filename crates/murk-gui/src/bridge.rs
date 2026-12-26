@@ -210,6 +210,19 @@ pub mod qobject {
         #[qinvokable]
         fn commands(self: &Controller) -> QString;
 
+        /// The commands to suggest while `text` is typed, in the same form.
+        #[qinvokable]
+        fn command_hints(self: &Controller, text: &QString) -> QString;
+
+        /// Which of `entries`, JSON `[{label, weight}]`, to show for what was typed
+        /// in the palette: JSON array of their indexes, best first.
+        #[qinvokable]
+        fn rank(self: &Controller, query: &QString, entries: &QString) -> QString;
+
+        /// The links in a message that get a preview card: JSON array.
+        #[qinvokable]
+        fn links(self: &Controller, text: &QString) -> QString;
+
         /// Show a desktop notification.
         #[qinvokable]
         fn notify(self: &Controller, title: &QString, text: &QString);
@@ -261,11 +274,13 @@ pub mod qobject {
     impl cxx_qt::Threading for Controller {}
 }
 
-use crate::view::{self, Shown};
+use crate::view;
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::QString;
 use murk_client::App;
 use murk_core::{ConnState, Engine, Event};
+use murk_shared::rows::Shown;
+use murk_shared::{commands, jump, text};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::time::SystemTime;
@@ -942,13 +957,7 @@ impl qobject::Controller {
 
     pub fn preview_html(&self, text: &QString) -> QString {
         let text = text.to_string();
-        let mirc = text.chars().any(|c| {
-            matches!(
-                c,
-                '\x02' | '\x03' | '\x04' | '\x11' | '\x16' | '\x1d' | '\x1e' | '\x1f'
-            )
-        });
-        if text.starts_with('/') || !(mirc || murk_proto::markdown::has_markup(&text)) {
+        if text.starts_with('/') || !text::has_formatting(&text) {
             return QString::default();
         }
         QString::from(crate::html::styled(&text).replace('\n', "<br>").as_str())
@@ -1207,18 +1216,26 @@ impl qobject::Controller {
     }
 
     pub fn commands(&self) -> QString {
-        let mut v: Vec<_> = murk_core::input::HELP
-            .iter()
-            .map(|(n, u)| serde_json::json!({ "name": n, "usage": u }))
-            .collect();
-        v.push(serde_json::json!({ "name": "script", "usage": "/script [list|reload]" }));
-        v.push(serde_json::json!({ "name": "update", "usage": "/update [check|install]" }));
-        if let Some(s) = self.app.as_ref().and_then(|a| a.scripts.as_ref()) {
-            for (n, u) in s.commands() {
-                v.push(serde_json::json!({ "name": n, "usage": format!("{u}  (script)") }));
-            }
-        }
-        json_str(&v.into())
+        json_str(&serde_json::json!(self.all_commands()))
+    }
+
+    fn all_commands(&self) -> Vec<commands::Command> {
+        commands::all(self.app.as_ref(), &[("update", "/update [check|install]")])
+    }
+
+    pub fn command_hints(&self, text: &QString) -> QString {
+        let hints = commands::hints(&text.to_string(), self.all_commands());
+        json_str(&serde_json::json!(hints))
+    }
+
+    pub fn rank(&self, query: &QString, entries: &QString) -> QString {
+        let entries: Vec<jump::Entry> =
+            serde_json::from_str(&entries.to_string()).unwrap_or_default();
+        json_str(&jump::rank(&query.to_string(), &entries).into())
+    }
+
+    pub fn links(&self, text: &QString) -> QString {
+        json_str(&text::links(&text.to_string()).into())
     }
 
     pub fn notify(&self, title: &QString, text: &QString) {

@@ -1,0 +1,15 @@
+[package]
+name = "murk-shared"
+description = "What a graphical Murk client shows, computed without any UI toolkit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
+murk-client = { path = "../murk-client" }
+murk-core = { path = "../murk-core" }
+murk-proto = { path = "../murk-proto" }
+murk-store = { path = "../murk-store" }
+serde = { version = "1.0.229", features = ["derive"] }

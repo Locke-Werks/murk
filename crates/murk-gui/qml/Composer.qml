@@ -97,13 +97,7 @@ Rectangle {
     }
 
     // Slash command suggestions for what is typed so far.
-    readonly property var hints: {
-        const t = input.text
-        if (!t.startsWith("/") || t.indexOf(" ") >= 0 || t.indexOf("\n") >= 0)
-            return []
-        const q = t.slice(1).toLowerCase()
-        return Core.commands.filter(c => c.name.startsWith(q)).slice(0, 7)
-    }
+    readonly property var hints: JSON.parse(Core.ctl.commandHints(input.text))
     property int hintIndex: 0
     onHintsChanged: hintIndex = 0
 

@@ -58,15 +58,9 @@ Popup {
         const q = query.text.trim()
         if (q.startsWith("/"))
             return [{ label: "Run " + q, detail: "command", icon: "↵", run: () => Core.ctl.submit(q), weight: 0 }]
-        const r = []
-        for (const a of actions) {
-            const s = Core.fuzzy(q, a.label)
-            if (s >= 0)
-                r.push({ a: a, s: s + a.weight })
-        }
-        r.sort((x, y) => y.s - x.s)
-        return r.slice(0, 9).map(x => x.a)
+        return JSON.parse(Core.ctl.rank(q, entries)).map(i => actions[i])
     }
+    readonly property string entries: JSON.stringify(actions.map(a => ({ label: a.label, weight: a.weight })))
     onResultsChanged: sel = 0
 
     function activate(i) {

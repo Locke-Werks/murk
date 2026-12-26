@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/murk-config","crates/murk-core","crates/murk-desktop","crates/murk-proto", "crates/murk-store", "crates/murk-tui", "crates/murk-client", "crates/murk-gui", "crates/murk-media", "crates/murk-script", "crates/murk-dcc", "crates/murk-files", "crates/murk-mcp", "crates/murk-update"]
+members = ["crates/murk-config","crates/murk-core","crates/murk-desktop","crates/murk-proto", "crates/murk-store", "crates/murk-tui", "crates/murk-client", "crates/murk-gui", "crates/murk-media", "crates/murk-script", "crates/murk-shared","crates/murk-dcc", "crates/murk-files", "crates/murk-mcp", "crates/murk-update"]
 
 [workspace.package]
 version = "0.8.0"

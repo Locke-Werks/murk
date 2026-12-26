@@ -4,7 +4,8 @@
 #[path = "../../murk-client/tests/rig/mod.rs"]
 mod rig;
 
-use crate::view::{self, Shown};
+use crate::view;
+use murk_shared::rows::Shown;
 use rig::*;
 use serde_json::Value;
 use std::time::{Duration, SystemTime};
@@ -76,7 +77,7 @@ async fn rows() {
     r.app.buffers[a].read_marker = Some(r.app.buffers[a].lines[i].time);
     let b = &r.app.buffers[a];
     let rows = (0..b.lines.len())
-        .map(|i| brief(&crate::model::line(b, i, "murk"), CLOCK))
+        .map(|i| brief(&view::line(b, i, "murk"), CLOCK))
         .collect();
     check(
         rows,
@@ -108,7 +109,7 @@ async fn server_rows_read_as_a_log() {
     r.sync(&mut s).await;
     let b = &r.app.buffers[0];
     let i = b.lines.iter().position(|l| l.text.contains("hello"));
-    let row = crate::model::line(b, i.unwrap(), "murk");
+    let row = view::line(b, i.unwrap(), "murk");
     check(
         vec![brief(&row, &["time", "stamp", "day", "newDay"])],
         &[
@@ -131,7 +132,7 @@ async fn days() {
     b.lines[0].time = noon - 9 * day;
     b.lines[1].time = noon - day;
     b.lines[2].time = noon;
-    let v: Vec<_> = (0..3).map(|i| crate::model::line(b, i, "")).collect();
+    let v: Vec<_> = (0..3).map(|i| view::line(b, i, "")).collect();
     let date = chrono::DateTime::<chrono::Local>::from(noon - 9 * day);
     assert_eq!(v[0]["day"], date.format("%A, %B %-d, %Y").to_string());
     assert_eq!(

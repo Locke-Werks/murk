@@ -4,7 +4,6 @@
 
 mod bridge;
 mod html;
-mod model;
 #[cfg(test)]
 mod pins;
 mod spell;
