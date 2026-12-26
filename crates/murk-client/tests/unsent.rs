@@ -305,3 +305,74 @@ async fn a_rename_that_fails_changes_nothing() {
     assert_eq!(passwords(&r.app, "Test"), ("one".into(), "two".into()));
     assert_eq!(vault.kept.lock().unwrap().len(), 2);
 }
+
+/// A log on disk, gone with this.
+struct Log(std::path::PathBuf);
+
+impl Log {
+    fn new(name: &str) -> Log {
+        let dir = std::env::temp_dir().join(format!("murk-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Log(dir)
+    }
+
+    fn open(&self) -> Store {
+        Store::open(self.path()).unwrap()
+    }
+
+    fn path(&self) -> std::path::PathBuf {
+        self.0.join("murk.db")
+    }
+}
+
+impl Drop for Log {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_may_have_arrived_is_not_sent_again_by_the_next_start() {
+    // As it is written now, and as it was before the log could say so.
+    for earlier in [false, true] {
+        let log = Log::new(if earlier { "earlier" } else { "held" });
+        let mut r = Rig::new();
+        r.app.store = Some(log.open());
+        quiet(&mut r);
+        r.room(64);
+        let (_, a, s) = in_channel(&mut r).await;
+        let text = "too long for what the connection takes at once ".repeat(4);
+        r.app.submit_to(a, text.trim());
+        // The server reads no further, so the writer stops within the line.
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        cut(&mut r, s).await;
+        assert!(r.app.outbox[0].expired);
+        let config = r.app.config.clone();
+        drop(r);
+
+        if earlier {
+            let db = rusqlite::Connection::open(log.path()).unwrap();
+            db.execute_batch("ALTER TABLE unsent DROP COLUMN held; PRAGMA user_version = 2;")
+                .unwrap();
+        }
+
+        let mut r = Rig::with(config, Some(log.open()));
+        quiet(&mut r);
+        let (_, _, mut s) = in_channel(&mut r).await;
+        let sent = s.sent().await;
+        assert!(!sent.iter().any(|l| l.contains("PRIVMSG")), "{sent:?}");
+        let [q] = &r.app.outbox[..] else {
+            panic!("{:?}", r.app.outbox)
+        };
+        assert_eq!((q.text.as_str(), q.expired), (text.trim(), true));
+
+        let id = q.id;
+        r.app.send_queued(id);
+        let line = r.until(&mut s, "@").await;
+        assert!(line.contains("PRIVMSG #a :too long"), "{line}");
+        r.pump(|a| a.outbox.is_empty()).await;
+        let kept = r.app.store.as_ref().unwrap().unsent("Test").unwrap();
+        assert!(kept.is_empty());
+        drop(r);
+    }
+}

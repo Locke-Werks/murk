@@ -173,6 +173,7 @@ impl App {
                 action: q.action,
                 reply_to: q.reply_to.clone(),
                 time: q.time,
+                held: q.expired,
             };
             q.stored = store.add_unsent(&self.net_name(q.network), &row).ok();
         }
@@ -261,7 +262,7 @@ impl App {
                 action: u.action,
                 reply_to: u.reply_to,
                 time: u.time,
-                expired: false,
+                expired: u.held,
                 refused: None,
                 stored: Some(u.id),
             });
@@ -464,9 +465,9 @@ impl App {
         q.text = text.to_string();
         q.time = SystemTime::now();
         q.expired &= q.refused.is_some();
-        let (network, stored) = (q.network, q.stored);
+        let (network, stored, held) = (q.network, q.stored, q.expired);
         if let (Some(store), Some(row)) = (&self.store, stored) {
-            let _ = store.update_unsent_text(row, text);
+            let _ = store.update_unsent(row, text, held);
         }
         if self.registered(network) {
             self.flush_outbox(network, None);

@@ -7,7 +7,7 @@ use murk_config::{Config, Network};
 use murk_core::{BoxStream, Connecting, Endpoint, Engine, Event, NetworkId, Pacing, Transport};
 use murk_store::Store;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::io::{
     AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines, ReadHalf, WriteHalf,
@@ -15,13 +15,14 @@ use tokio::io::{
 use tokio::sync::{broadcast, mpsc};
 
 struct Pipes {
+    room: Arc<AtomicUsize>,
     accept: mpsc::UnboundedSender<DuplexStream>,
     refuse: Arc<AtomicBool>,
 }
 
 impl Transport for Pipes {
     fn connect(&self, _: Endpoint) -> Connecting {
-        let (ours, theirs) = tokio::io::duplex(64 * 1024);
+        let (ours, theirs) = tokio::io::duplex(self.room.load(Ordering::SeqCst));
         let refuse = self.refuse.load(Ordering::SeqCst);
         if !refuse {
             let _ = self.accept.send(theirs);
@@ -83,6 +84,7 @@ pub struct Rig {
     events: broadcast::Receiver<Event>,
     incoming: mpsc::UnboundedReceiver<DuplexStream>,
     refuse: Arc<AtomicBool>,
+    room: Arc<AtomicUsize>,
 }
 
 pub async fn soon<T>(f: impl Future<Output = T>) -> T {
@@ -113,7 +115,9 @@ impl Rig {
     pub fn with(config: Config, store: Option<Store>) -> Rig {
         let (accept, incoming) = mpsc::unbounded_channel();
         let refuse = Arc::new(AtomicBool::new(false));
+        let room = Arc::new(AtomicUsize::new(1 << 16));
         let engine = Engine::with_transport(Arc::new(Pipes {
+            room: Arc::clone(&room),
             accept,
             refuse: Arc::clone(&refuse),
         }));
@@ -130,7 +134,13 @@ impl Rig {
             events,
             incoming,
             refuse,
+            room,
         }
+    }
+
+    /// How many bytes the next connections take before the server reads them.
+    pub fn room(&self, bytes: usize) {
+        self.room.store(bytes, Ordering::SeqCst);
     }
 
     /// While set, every connection attempt fails.

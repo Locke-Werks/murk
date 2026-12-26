@@ -54,6 +54,8 @@ pub struct Unsent {
     pub action: bool,
     pub reply_to: Option<String>,
     pub time: SystemTime,
+    /// Only to be sent when somebody asks for it: it may have arrived already.
+    pub held: bool,
 }
 
 fn gap_row(r: &Row<'_>) -> Result<Gap> {
@@ -153,8 +155,8 @@ impl Store {
     /// Returns the id it is kept under; the one in `unsent` is ignored.
     pub fn add_unsent(&self, network: &str, unsent: &Unsent) -> Result<i64> {
         self.conn.execute(
-            "INSERT INTO unsent (network, buffer, target, text, action, reply_to, time_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO unsent (network, buffer, target, text, action, reply_to, time_ms, held)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 network,
                 unsent.target.to_lowercase(),
@@ -162,16 +164,17 @@ impl Store {
                 unsent.text,
                 unsent.action,
                 unsent.reply_to,
-                to_ms(unsent.time)
+                to_ms(unsent.time),
+                unsent.held
             ],
         )?;
         Ok(self.conn.last_insert_rowid())
     }
 
-    pub fn update_unsent_text(&self, id: i64, text: &str) -> Result<()> {
+    pub fn update_unsent(&self, id: i64, text: &str, held: bool) -> Result<()> {
         self.conn.execute(
-            "UPDATE unsent SET text = ?2 WHERE id = ?1",
-            params![id, text],
+            "UPDATE unsent SET text = ?2, held = ?3 WHERE id = ?1",
+            params![id, text, held],
         )?;
         Ok(())
     }
@@ -186,7 +189,7 @@ impl Store {
     pub fn unsent(&self, network: &str) -> Result<Vec<Unsent>> {
         self.conn
             .prepare_cached(
-                "SELECT id, target, text, action, reply_to, time_ms FROM unsent
+                "SELECT id, target, text, action, reply_to, time_ms, held FROM unsent
                  WHERE network = ?1 ORDER BY time_ms, id",
             )?
             .query_map([network], |r| {
@@ -197,6 +200,7 @@ impl Store {
                     action: r.get(3)?,
                     reply_to: r.get(4)?,
                     time: from_ms(r.get(5)?),
+                    held: r.get::<_, Option<bool>>(6)?.unwrap_or(true),
                 })
             })?
             .collect()

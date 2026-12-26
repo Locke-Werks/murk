@@ -18,7 +18,7 @@ PRAGMA secure_delete = ON;
 
 /// Step `n` takes a file from version `n` to `n + 1`. Never change a released
 /// step, add one.
-const MIGRATIONS: &[fn(&Connection) -> Result<()>] = &[released, conversations];
+const MIGRATIONS: &[fn(&Connection) -> Result<()>] = &[released, conversations, held];
 
 /// What 0.9.0 and earlier create without setting a version.
 const RELEASED: &str = "
@@ -122,6 +122,11 @@ fn released(conn: &Connection) -> Result<()> {
 
 fn conversations(conn: &Connection) -> Result<()> {
     conn.execute_batch(CONVERSATIONS)
+}
+
+/// NULL in the rows that are there already: whether those may be sent is not known.
+fn held(conn: &Connection) -> Result<()> {
+    conn.execute_batch("ALTER TABLE unsent ADD COLUMN held INTEGER")
 }
 
 fn version(conn: &Connection) -> Result<i64> {
