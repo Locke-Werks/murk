@@ -1,8 +1,12 @@
 //! User configuration: TOML on disk, secrets wherever the frontend keeps them.
 
+mod transfer;
+
 use murk_core::{NetworkConfig, Sasl};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+
+pub use transfer::{Change, Import, mentions_login};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -456,29 +460,6 @@ impl Config {
         Config::default()
     }
 
-    /// The configuration as TOML without any secret, to hand to somebody or to take to
-    /// another machine. PLAIN logins are gone as a whole. Of the lines sent on
-    /// connecting only kinds that cannot carry a password are kept.
-    pub fn export(&self) -> String {
-        let mut c = self.clone();
-        for n in &mut c.networks {
-            n.password = None;
-            if matches!(n.sasl, Some(SaslConfig::Plain { .. })) {
-                n.sasl = None;
-            }
-            // A channel's key may stand behind its name.
-            for channel in &mut n.autojoin {
-                *channel = channel.split(' ').next().unwrap_or("").to_string();
-            }
-            n.perform.retain(|line| harmless(line));
-        }
-        c.aliases.retain(|_, body| !mentions_login(body));
-        c.upload.token = None;
-        // An address can carry a login or a token as well.
-        c.upload.url = c.upload.url.filter(|u| !u.contains(['@', '?', '#']));
-        toml::to_string_pretty(&c).expect("the configuration is plain data")
-    }
-
     pub fn starter() -> Config {
         Config {
             networks: vec![Network {
@@ -540,28 +521,6 @@ impl Config {
         c.regain_nick = net.regain_nick;
         Ok(c)
     }
-}
-
-fn harmless(line: &str) -> bool {
-    let words: Vec<&str> = line.split_whitespace().collect();
-    match words.first().map(|w| w.to_ascii_uppercase()).as_deref() {
-        // `+k` sets a channel's key.
-        Some("MODE") => !words.get(2).is_some_and(|modes| modes.contains('k')),
-        Some("JOIN") => words.len() <= 2,
-        Some("AWAY" | "MONITOR") => true,
-        _ => false,
-    }
-}
-
-/// Whether one of the words is there that come with a password when talking to a
-/// server or its services.
-pub fn mentions_login(body: &str) -> bool {
-    const WORDS: [&str; 11] = [
-        "auth", "ghost", "identify", "login", "oper", "pass", "password", "recover", "regain",
-        "register", "release",
-    ];
-    body.split(|c: char| !c.is_alphanumeric())
-        .any(|w| WORDS.iter().any(|x| w.eq_ignore_ascii_case(x)))
 }
 
 /// Expand an alias body with `$1`..`$9`, `$N-` (from N onward) and `$*`.
