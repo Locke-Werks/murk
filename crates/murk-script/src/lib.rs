@@ -15,8 +15,11 @@
 //! the client drains after each hook, against the network and buffer the hook
 //! ran in.
 
-use mlua::{Function, Lua, LuaOptions, StdLib, Table, Value};
-use std::cell::RefCell;
+use mlua::{
+    FromLuaMulti, Function, HookTriggers, IntoLuaMulti, Lua, LuaOptions, StdLib, Table, Value,
+    VmState,
+};
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
@@ -86,10 +89,14 @@ pub struct ScriptHost {
     lua: Lua,
     state: Rc<RefCell<State>>,
     loaded: Vec<String>,
+    /// When the running callback has had its time.
+    deadline: Rc<Cell<Option<Instant>>>,
 }
 
 /// Keep runaway scripts from freezing the client.
 const MEMORY_LIMIT: usize = 64 * 1024 * 1024;
+/// For one call of a hook, command or timer. The client waits for each of them.
+const TIME_LIMIT: Duration = Duration::from_millis(100);
 
 impl ScriptHost {
     pub fn new() -> Result<Self, String> {
@@ -97,11 +104,14 @@ impl ScriptHost {
         let lua = Lua::new_with(libs, LuaOptions::default()).map_err(|e| e.to_string())?;
         let _ = lua.set_memory_limit(MEMORY_LIMIT);
         let state = Rc::new(RefCell::new(State::default()));
+        let deadline = Rc::default();
+        limit_time(&lua, &deadline).map_err(|e| e.to_string())?;
         install_api(&lua, &state).map_err(|e| e.to_string())?;
         Ok(ScriptHost {
             lua,
             state,
             loaded: Vec::new(),
+            deadline,
         })
     }
 
@@ -160,6 +170,13 @@ impl ScriptHost {
         v
     }
 
+    fn call<R: FromLuaMulti>(&self, f: &Function, args: impl IntoLuaMulti) -> mlua::Result<R> {
+        self.deadline.set(Some(Instant::now() + TIME_LIMIT));
+        let r = f.call(args);
+        self.deadline.set(None);
+        r
+    }
+
     fn set_ctx(&self, ctx: &Ctx) {
         self.state.borrow_mut().ctx = ctx.clone();
     }
@@ -183,7 +200,7 @@ impl ScriptHost {
         let t = self.message_table(m).map_err(|e| short(&e))?;
         let mut keep = true;
         for f in hooks {
-            match f.call::<Value>(t.clone()) {
+            match self.call::<Value>(&f, t.clone()) {
                 Ok(Value::Boolean(false)) => keep = false,
                 Ok(_) => {}
                 Err(e) => return Err(short(&e)),
@@ -204,7 +221,7 @@ impl ScriptHost {
             t.set(*k, *v).map_err(|e| short(&e))?;
         }
         for f in hooks {
-            f.call::<()>(t.clone()).map_err(|e| short(&e))?;
+            self.call::<()>(&f, t.clone()).map_err(|e| short(&e))?;
         }
         Ok(())
     }
@@ -218,7 +235,10 @@ impl ScriptHost {
         self.set_ctx(ctx);
         let mut text = text.to_string();
         for f in hooks {
-            match f.call::<Value>(text.clone()).map_err(|e| short(&e))? {
+            match self
+                .call::<Value>(&f, text.clone())
+                .map_err(|e| short(&e))?
+            {
                 Value::Boolean(false) => return Ok(None),
                 Value::String(s) => text = s.to_str().map(|s| s.to_string()).unwrap_or(text),
                 _ => {}
@@ -236,7 +256,7 @@ impl ScriptHost {
             .get(&name.to_lowercase())
             .map(|(f, _)| f.clone())?;
         self.set_ctx(ctx);
-        Some(f.call::<()>(args.to_string()).map_err(|e| short(&e)))
+        Some(self.call::<()>(&f, args.to_string()).map_err(|e| short(&e)))
     }
 
     /// Fire due timers. Errors are returned; a failing timer is dropped.
@@ -262,7 +282,7 @@ impl ScriptHost {
         let mut errors = Vec::new();
         for (id, f, ctx) in due {
             self.set_ctx(&ctx);
-            if let Err(e) = f.call::<()>(()) {
+            if let Err(e) = self.call::<()>(&f, ()) {
                 errors.push(short(&e));
                 self.state.borrow_mut().timers.retain(|t| t.id != id);
             }
@@ -294,6 +314,41 @@ impl ScriptHost {
 fn short(e: &mlua::Error) -> String {
     let s = e.to_string();
     s.lines().next().unwrap_or("").to_string()
+}
+
+/// Stop a callback once its deadline has passed. Built-in functions are not
+/// interrupted, only the script between them.
+fn limit_time(lua: &Lua, deadline: &Rc<Cell<Option<Instant>>>) -> mlua::Result<()> {
+    let check = |deadline: &Cell<Option<Instant>>| {
+        if deadline.get().is_some_and(|d| Instant::now() >= d) {
+            return Err(mlua::Error::runtime(format!(
+                "stopped after {} ms",
+                TIME_LIMIT.as_millis()
+            )));
+        }
+        Ok(())
+    };
+    // Coroutines take the hook over from the thread that makes them.
+    let d = deadline.clone();
+    lua.set_global_hook(
+        HookTriggers::new().every_nth_instruction(1000),
+        move |_, _| check(&d).map(|()| VmState::Continue),
+    )?;
+    // A script that catches the error and tries again would never end, so whatever
+    // catches errors passes this one on.
+    let d = deadline.clone();
+    let check = lua.create_function(move |_, ()| check(&d))?;
+    lua.load(
+        r#"
+        local check = ...
+        local function passed(...) check() return ... end
+        local function wrap(f) return function(...) return passed(f(...)) end end
+        pcall, xpcall = wrap(pcall), wrap(xpcall)
+        coroutine.resume = wrap(coroutine.resume)
+        "#,
+    )
+    .set_name("=murk")
+    .call(check)
 }
 
 fn install_api(lua: &Lua, state: &Rc<RefCell<State>>) -> mlua::Result<()> {
@@ -521,6 +576,61 @@ mod tests {
             ..m
         };
         assert!(!h.on_message(&ctx(), &m).unwrap());
+    }
+
+    /// Run `f` elsewhere and fail, rather than hang, when it does not come back.
+    fn within(limit: Duration, f: impl FnOnce() + Send + 'static) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            f();
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(limit)
+            .expect("the hook was not stopped, or a check in it failed");
+    }
+
+    #[test]
+    fn a_hook_that_never_returns_is_stopped() {
+        // All but the first try to survive it, by catching the error or in a coroutine.
+        for body in [
+            "while true do end",
+            "pcall(function() while true do end end) while true do end",
+            "coroutine.wrap(function() while true do end end)()",
+            "while true do pcall(function() while true do end end) end",
+            "while true do coroutine.resume(coroutine.create(function() while true do end end)) end",
+        ] {
+            within(Duration::from_secs(5), move || {
+                let mut h = ScriptHost::new().unwrap();
+                h.load(
+                    "stuck",
+                    &format!(
+                        r#"
+                        local function stuck() {body} end
+                        for _, e in ipairs({{"message", "join", "input"}}) do murk.on(e, stuck) end
+                        murk.command("stuck", stuck)
+                        murk.command("fine", function() murk.print("ok") end)
+                        murk.timer(0.1, stuck, true)
+                        "#
+                    ),
+                )
+                .unwrap();
+                let c = ctx();
+                let mut errors = vec![
+                    h.on_message(&c, &Message::default()).unwrap_err(),
+                    h.on_event(&c, "join", &[]).unwrap_err(),
+                    h.on_input(&c, "hi").unwrap_err(),
+                    h.run_command(&c, "stuck", "").unwrap().unwrap_err(),
+                ];
+                errors.extend(h.tick(Instant::now() + Duration::from_secs(1)));
+                assert_eq!(errors.len(), 5);
+                for e in errors {
+                    assert!(e.contains("stopped after 100 ms"), "{body}: {e}");
+                }
+                // Nothing of it lingers: the next call has its own time.
+                h.run_command(&c, "fine", "").unwrap().unwrap();
+                assert_eq!(h.take_actions(), vec![(c, Action::Print("ok".into()))]);
+            });
+        }
     }
 
     #[test]
