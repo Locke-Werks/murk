@@ -72,7 +72,7 @@ gifs = false                       # find and post GIFs, needs a GIPHY key
 gif_rating = "g"                   # or "pg"
 lookups_per_minute = 6             # links and GIF searches together, 1 to 30
 lookups_per_hour = 60              # 1 to 100
-searches_per_hour = 30             # web searches, 1 to 100
+searches_per_hour = 30             # web searches at the start and again each hour, 1 to 100
 
 [agent]
 delivery = "push"                  # or "wait"
@@ -163,8 +163,9 @@ bypass the address check.
 | `post_gif` | post a GIF that `find_gif` returned (`gifs`) |
 | `WebSearch` | Claude Code's web search (`search`) |
 
-Every message and result names its channel, and text from other people is labelled
-as untrusted.
+Every message names its channel, and text from other people is labelled as untrusted.
+So is what `open_link` and `find_gif` return. `WebSearch` results come from Claude
+Code itself, without that label.
 
 ## What is enforced
 
@@ -200,7 +201,7 @@ By `murk-mcp`, whatever the model decides:
   dimensions are limited. Nothing is written to disk.
 - Pages come back as text without scripts and styles, pictures as a
   small re-encoded still, other files as name, type and size. A page lists at most
-  15 links, and a chain from one posted link ends after three pages.
+  15 links, and a chain of links ends three pages after the posted one.
 - GitHub is read without signing in. A private repository looks like a missing one.
 - What a page says is labelled as untrusted, in fields that never mark a delivery or
   an opener.
@@ -241,14 +242,16 @@ By the launcher, through Claude Code:
   can. The usual ways to hide text in a page's markup are recognized and the text
   is left out, but not all of them, and text hidden through a style sheet still
   reaches the agent.
-- Which of a page's links gets opened tells its author something, within the limit
+- Which posted address or which of a page's links gets opened tells its author something, within the limit
   on links and chains. Search terms can carry what was said in a channel to Anthropic
   or GIPHY.
 - The per-hour search limit is Claude Code's own, not `murk-mcp`'s.
 - `open_link` recognizes search results by reading Claude Code's transcript of the
   session. If its format changes, those addresses are refused until someone posts
   them; the search still works.
-- A service on your router's public IPv4 address counts as public.
+- A service on your router's own public address counts as public. So does a machine
+  with a public address inside a network that is reached the same way as the internet:
+  behind a VPN that carries everything, or through a second router on your network.
 - A GIF's address carries GIPHY's tracking parameters, which its terms do not allow
   removing. The attribution is text, since a chat line cannot show the logo.
 - The model sees the work folder path, which contains the Windows user name, plus

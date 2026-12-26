@@ -134,6 +134,51 @@ fn the_trial_start_wants_exactly_the_expected_list() {
     }
 }
 
+/// A file written for the version before `[web]`, with every table it had. The flags
+/// are spelled out as that version built them.
+#[test]
+fn a_configuration_from_before_starts_the_same_session() {
+    let cfg = config(
+        "port = 6697\nreply_policy = \"social\"\n[limits]\nmessages_per_minute = 5\n\
+         [agent]\ndelivery = \"push\"\nmodel = \"sonnet\"\n",
+    );
+    assert!(!cfg.web.search && !cfg.web.links && !cfg.web.gifs);
+    let l = started(&cfg, false);
+    let chat = "mcp__murk__wait_for_messages,mcp__murk__read_messages,mcp__murk__send_message,\
+                mcp__murk__reply,mcp__murk__react,mcp__murk__list_members";
+    let names: Vec<_> = l
+        .args
+        .iter()
+        .map(|a| match a.split_once('=') {
+            Some((k @ ("--mcp-config" | "--settings" | "--system-prompt"), _)) => k,
+            _ => a.as_str(),
+        })
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "--restricted",
+            "--strict-mcp-config",
+            "--mcp-config",
+            "--setting-sources=",
+            "--settings",
+            "--tools=",
+            &format!("--allowedTools={chat}"),
+            "--permission-mode=dontAsk",
+            "--disable-slash-commands",
+            "--no-chrome",
+            "--system-prompt",
+            "--model=sonnet",
+            "--dangerously-load-development-channels=server:murk",
+        ]
+    );
+    let settings: Value = serde_json::from_str(flag(&l, "--settings=")).unwrap();
+    let deny = settings["permissions"]["deny"].as_array().unwrap();
+    for tool in ["WebSearch", "WebFetch", "Bash", "Read", "Write"] {
+        assert!(deny.contains(&json!(tool)), "{tool}");
+    }
+}
+
 #[test]
 fn with_everything_off_nothing_changes() {
     for policy in ["addressed", "social"] {
@@ -294,5 +339,5 @@ fn without_a_key_there_are_no_gif_tools_and_it_says_so() {
     let (text, names, errors) = ask((false, true, true), None);
     assert!(names.contains(&web::OPEN.to_string()));
     assert!(!names.iter().any(|n| n.contains("gif")) && !text.contains("gif"));
-    assert!(errors.contains("set-gif-key"), "{errors}");
+    assert!(errors.contains("GIPHY key"), "{errors}");
 }

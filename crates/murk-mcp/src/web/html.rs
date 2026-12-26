@@ -75,8 +75,13 @@ const BLOCK: &[&str] = &[
 const WALLS: &[&str] = &[
     "table", "template", "object", "marquee", "applet", "svg", "math",
 ];
-/// Around the content rather than part of it.
-const CHROME: &[&str] = &["nav", "footer", "aside"];
+const TABLE: &[&str] = &["table", "tbody", "thead", "tfoot"];
+/// What a page's head may hold. Anything else ends it.
+const IN_HEAD: &[&str] = &[
+    "html", "head", "title", "style", "script", "base", "link", "meta", "noscript", "template",
+];
+/// Longer addresses are neither opened nor joined to others.
+const HREF: usize = 2000;
 /// Class names the web uses for text only a screen reader gets.
 const HIDDEN_CLASSES: &[&str] = &["sr-only", "visually-hidden", "screen-reader-text"];
 
@@ -120,6 +125,56 @@ struct Skip {
     walls: usize,
 }
 
+impl Skip {
+    /// Whether it is a span or the like, which a closing block takes along.
+    fn inline(&self) -> bool {
+        let n = self.name.as_str();
+        !BLOCK.contains(&n) && !DROP.contains(&n) && !WALLS.contains(&n) && !self.cell()
+    }
+
+    fn cell(&self) -> bool {
+        matches!(self.name.as_str(), "td" | "th")
+    }
+
+    fn wall(&self, tag: &str) -> bool {
+        WALLS.contains(&tag)
+            || match self.name.as_str() {
+                "li" => matches!(tag, "ul" | "ol"),
+                "dt" | "dd" => tag == "dl",
+                // Not those whose closing tag is often left out.
+                _ if self.inline() => {
+                    BLOCK.contains(&tag)
+                        && !matches!(tag, "br" | "hr" | "p" | "li" | "dt" | "dd" | "tr")
+                }
+                _ => false,
+            }
+    }
+
+    /// Whether the start of this element ends the one left out.
+    fn ends_before(&self, tag: &str) -> bool {
+        match self.name.as_str() {
+            "p" => BLOCK.contains(&tag) && tag != "br",
+            "li" => tag == "li",
+            "dt" | "dd" => matches!(tag, "dt" | "dd"),
+            "tr" => tag == "tr" || TABLE[1..].contains(&tag),
+            "td" | "th" => matches!(tag, "td" | "th" | "tr") || TABLE[1..].contains(&tag),
+            _ => false,
+        }
+    }
+
+    /// Whether the end of this element around it ends the one left out.
+    fn ends_with(&self, tag: &str) -> bool {
+        match self.name.as_str() {
+            "p" => BLOCK.contains(&tag) && tag != "br",
+            "li" => matches!(tag, "ul" | "ol"),
+            "dt" | "dd" => tag == "dl",
+            "tr" => TABLE.contains(&tag),
+            "td" | "th" => tag == "tr" || TABLE.contains(&tag),
+            _ => self.inline() && BLOCK.contains(&tag) && !matches!(tag, "br" | "p"),
+        }
+    }
+}
+
 struct Tag<'a> {
     name: String,
     attrs: Vec<(String, &'a str)>,
@@ -136,20 +191,28 @@ impl Tag<'_> {
 
     fn hidden(&self) -> bool {
         let has = |name: &str| self.attrs.iter().any(|(k, _)| k == name);
-        has("hidden")
+        // React sends content in such elements and shows it with a script.
+        let sent_ahead = || self.attr("id").is_some_and(|id| id.starts_with("S:"));
+        (has("hidden") && !sent_ahead())
             || has("popover")
             || (self.name == "dialog" && !has("open"))
             || self.attr("class").is_some_and(|c| {
-                c.split_whitespace()
-                    .any(|c| HIDDEN_CLASSES.contains(&c.to_ascii_lowercase().as_str()))
+                !c.contains("not-sr-only")
+                    && c.split_whitespace()
+                        .any(|c| HIDDEN_CLASSES.contains(&c.to_ascii_lowercase().as_str()))
             })
-            || self.attr("style").is_some_and(|s| hides(&s))
+            || self
+                .attr("style")
+                .is_some_and(|s| hides(&s, matches!(self.name.as_str(), "td" | "th")))
     }
 }
 
-/// Whether an inline style keeps text away from a reader.
-fn hides(style: &str) -> bool {
-    // Escapes and comments in an inline style have no honest use.
+/// Whether an inline style keeps text away from a reader. Table cells get sizes of
+/// zero for the layout, with the real size further inside.
+fn hides(style: &str, cell: bool) -> bool {
+    // Escapes and comments in an inline style have no honest use, but for one that
+    // old browsers alone understood.
+    let style = style.replace("\\9", "");
     if style.contains('\\') || style.contains("/*") {
         return true;
     }
@@ -160,6 +223,10 @@ fn hides(style: &str) -> bool {
         .to_ascii_lowercase()
         .replace("!important", "")
         .replace("calc(", "(");
+    // Without the first, what does not fit in a box is still shown. With the second,
+    // a background shows through the letters.
+    let cuts = flat.contains("overflow");
+    let painted = flat.contains("background-clip:text");
     flat.split(';')
         .filter_map(|d| d.split_once(':'))
         .any(|(k, v)| {
@@ -185,21 +252,39 @@ fn hides(style: &str) -> bool {
                 let n = v.trim_end_matches(|c: char| c.is_ascii_alphabetic() || c == '%');
                 n.parse::<f32>().is_ok_and(|n| n < 0.05)
             };
-            let far = || v.starts_with('-') && v.trim_start_matches('-').len() >= 5;
+            // Far enough to be off the screen, not a hanging indent.
+            let far = || {
+                let unit = v.trim_start_matches(|c: char| !c.is_ascii_alphabetic() && c != '%');
+                let most = match unit {
+                    "em" | "rem" | "ch" | "ex" => -30.0,
+                    // A column moved beside another.
+                    "%" if k.starts_with("margin") => return false,
+                    "%" | "vw" | "vh" => -100.0,
+                    _ => -500.0,
+                };
+                let n = &v[..v.len() - unit.len()];
+                n.parse::<f32>().is_ok_and(|n| n <= most)
+            };
+            // Cut down to nothing, or to one pixel.
+            let nothing = || {
+                v.starts_with("rect(")
+                    && v.chars()
+                        .filter(char::is_ascii_digit)
+                        .all(|c| matches!(c, '0' | '1'))
+            };
             match k {
                 "display" => v == "none",
                 "visibility" => v == "hidden" || v == "collapse",
                 "content-visibility" => v == "hidden",
-                "opacity" | "font-size" => zero(),
-                // Without this, what does not fit in the box is still shown.
-                "height" | "width" | "max-height" | "max-width" => {
-                    zero() && flat.contains("overflow")
-                }
+                "opacity" => zero(),
+                "font-size" | "width" | "max-width" if cell => false,
+                "font-size" => zero(),
+                "height" | "width" | "max-height" | "max-width" => zero() && cuts,
                 "font" => v.starts_with("0/") || v.starts_with("0px") || v.starts_with("0em"),
-                "color" | "-webkit-text-fill-color" => clear(),
+                "color" | "-webkit-text-fill-color" => clear() && !painted,
                 "text-indent" | "left" | "top" | "right" | "bottom" | "margin-left"
                 | "margin-top" => far(),
-                "clip" => v.starts_with("rect(0") || v.starts_with("rect(1px"),
+                "clip" => nothing(),
                 "clip-path" => v.starts_with("inset(50%") || v.starts_with("inset(100%"),
                 "scale" => zero(),
                 "transform" => ["scale(0", "scale3d(0", "scalex(0", "scaley(0"]
@@ -293,21 +378,72 @@ fn raw_end(html: &str, from: usize, name: &str) -> usize {
     html.len()
 }
 
+/// The length of a comment that starts here.
+fn comment(html: &str) -> usize {
+    let mut at = 2;
+    while let Some(i) = html[at..].find("--") {
+        let rest = &html[at + i + 2..];
+        if rest.starts_with('>') {
+            return at + i + 3;
+        }
+        // Another way to end one, by mistake, that browsers accept.
+        if rest.starts_with("!>") && at + i > 2 {
+            return at + i + 4;
+        }
+        at += i + 1;
+    }
+    html.len()
+}
+
+/// Everything visible, that without the chrome, the articles, and the main part.
+type Outs = [Out; 4];
+
+/// How many elements of each kind are open.
+#[derive(Default)]
+struct Place {
+    chrome: usize,
+    article: usize,
+    main: usize,
+}
+
+impl Place {
+    /// Which of the outputs text goes to here.
+    fn on(&self) -> [bool; 4] {
+        let content = self.chrome == 0;
+        [
+            true,
+            content,
+            content && self.article > 0,
+            content && self.main > 0,
+        ]
+    }
+
+    fn count(&mut self, name: &str) -> Option<&mut usize> {
+        match name {
+            "main" => Some(&mut self.main),
+            "article" => Some(&mut self.article),
+            // Inside the content, these are notes to it.
+            "aside" if self.main + self.article > 0 => None,
+            "nav" | "footer" | "aside" => Some(&mut self.chrome),
+            _ => None,
+        }
+    }
+}
+
 pub fn read(html: &str) -> Doc {
     let mut doc = Doc::default();
-    // Everything visible, without the chrome, and the main part alone.
-    let mut outs = [Out::default(), Out::default(), Out::default()];
-    let (mut chrome, mut main, mut pre, mut head) = (0usize, 0usize, 0usize, false);
+    let mut outs: Outs = Default::default();
+    let mut place = Place::default();
+    let (mut pre, mut head) = (0usize, false);
     let mut skip: Option<Skip> = None;
     let mut link: Option<(String, String)> = None;
     let mut at = 0;
 
-    let on = |chrome: usize, main: usize| [true, chrome == 0, chrome == 0 && main > 0];
     while at < html.len() {
         let next = html[at..].find('<').map_or(html.len(), |i| at + i);
         if next > at && skip.is_none() && !head {
             let text = decode(&html[at..next]);
-            for (o, on) in outs.iter_mut().zip(on(chrome, main)) {
+            for (o, on) in outs.iter_mut().zip(place.on()) {
                 if on {
                     o.push(&text, pre > 0);
                 }
@@ -323,7 +459,7 @@ pub fn read(html: &str) -> Doc {
         }
         let rest = &html[next..];
         if rest.starts_with("<!--") {
-            at = rest.find("-->").map_or(html.len(), |i| next + i + 3);
+            at = next + comment(rest);
             continue;
         }
         if rest.starts_with("<!") || rest.starts_with("<?") {
@@ -337,9 +473,14 @@ pub fn read(html: &str) -> Doc {
             .get(name_at)
             .is_some_and(u8::is_ascii_alphabetic)
         {
+            if ending {
+                // A browser takes this for a comment.
+                at = rest.find('>').map_or(html.len(), |i| next + i + 1);
+                continue;
+            }
             // Not markup after all.
             if skip.is_none() && !head {
-                for (o, on) in outs.iter_mut().zip(on(chrome, main)) {
+                for (o, on) in outs.iter_mut().zip(place.on()) {
                     if on {
                         o.push("<", pre > 0);
                     }
@@ -357,32 +498,39 @@ pub fn read(html: &str) -> Doc {
 
         if ending {
             if let Some(s) = &mut skip {
-                if s.name == name && s.walls == 0 {
-                    s.open -= 1;
-                    if s.open == 0 {
-                        skip = None;
+                if s.walls == 0 && s.name != name && s.ends_with(name) {
+                    skip = None;
+                } else {
+                    if s.name == name && s.walls == 0 {
+                        s.open -= 1;
+                        if s.open == 0 {
+                            skip = None;
+                        }
+                    } else if s.name != name && s.wall(name) {
+                        s.walls = s.walls.saturating_sub(1);
                     }
-                } else if s.name != name && WALLS.contains(&name) {
-                    s.walls = s.walls.saturating_sub(1);
+                    continue;
                 }
-                continue;
             }
             match name {
                 "head" => head = false,
-                "main" | "article" => main = main.saturating_sub(1),
                 "pre" => pre = pre.saturating_sub(1),
-                "a" => finish_link(&mut link, &mut outs, on(chrome, main)),
+                "a" => finish_link(&mut link, &mut outs, place.on()),
                 _ => {}
             }
             if block {
                 outs.iter_mut().for_each(Out::new_line);
             }
-            if CHROME.contains(&name) {
-                chrome = chrome.saturating_sub(1);
+            if let Some(n) = place.count(name) {
+                *n = n.saturating_sub(1);
             }
             continue;
         }
 
+        let drawing = |s: &Skip| s.walls > 0 || s.name == "svg" || s.name == "math";
+        if RAW.contains(&name) && t.closed && skip.as_ref().is_some_and(drawing) {
+            continue;
+        }
         if RAW.contains(&name) {
             let end = raw_end(html, at, name);
             if name == "title" && doc.title.is_empty() && skip.is_none() {
@@ -399,25 +547,25 @@ pub fn read(html: &str) -> Doc {
             continue;
         }
         if let Some(s) = &mut skip {
-            // A paragraph ends where the next block starts.
-            if s.name == "p" && s.walls == 0 && block {
+            if s.walls == 0 && s.ends_before(name) {
                 skip = None;
             } else {
                 if s.name == name {
                     s.open += usize::from(s.walls == 0);
-                } else if WALLS.contains(&name) {
+                } else if s.wall(name) {
                     s.walls += 1;
                 }
                 continue;
             }
         }
         let void = VOID.contains(&name);
-        if name == "body" {
+        if !IN_HEAD.contains(&name) {
+            // Its closing tag may be left out.
             head = false;
         }
         if DROP.contains(&name) || (t.hidden() && !void) {
             // A page hidden as a whole until its script runs is still a page.
-            if name != "body" && name != "html" && !(t.closed && DROP.contains(&name)) {
+            if name != "body" && name != "html" && !(t.closed && matches!(name, "svg" | "math")) {
                 skip = Some(Skip {
                     name: name.to_string(),
                     open: 1,
@@ -426,8 +574,8 @@ pub fn read(html: &str) -> Doc {
             }
             continue;
         }
-        if CHROME.contains(&name) {
-            chrome += 1;
+        if let Some(n) = place.count(name) {
+            *n += 1;
         }
         if block {
             outs.iter_mut().for_each(Out::new_line);
@@ -440,12 +588,14 @@ pub fn read(html: &str) -> Doc {
         };
         match name {
             "head" => head = true,
-            "base" if doc.base.is_none() => doc.base = t.attr("href"),
-            "main" | "article" => main += 1,
+            "base" if doc.base.is_none() => doc.base = t.attr("href").filter(|h| h.len() <= HREF),
             "pre" => pre += 1,
             "a" => {
-                finish_link(&mut link, &mut outs, on(chrome, main));
-                link = t.attr("href").map(|h| (String::new(), h));
+                finish_link(&mut link, &mut outs, place.on());
+                link = t
+                    .attr("href")
+                    .filter(|h| h.len() <= HREF)
+                    .map(|h| (String::new(), h));
             }
             _ => {}
         }
@@ -454,7 +604,7 @@ pub fn read(html: &str) -> Doc {
             .flatten()
             .filter(|a| !a.trim().is_empty())
             .map(|a| format!("[picture: {}]", a.trim()));
-        for (o, on) in outs.iter_mut().zip(on(chrome, main)) {
+        for (o, on) in outs.iter_mut().zip(place.on()) {
             if on {
                 o.push(mark, true);
                 if let Some(a) = &alt {
@@ -463,19 +613,24 @@ pub fn read(html: &str) -> Doc {
             }
         }
     }
-    finish_link(&mut link, &mut outs, on(chrome, main));
+    finish_link(&mut link, &mut outs, place.on());
 
-    let pick = (1..3)
-        .rev()
-        .find(|&i| outs[i].text.len() >= ENOUGH)
-        .unwrap_or(0);
+    let long = |i: usize| outs[i].text.len();
+    let pick = if long(3) >= ENOUGH {
+        3
+    } else if long(2) >= ENOUGH && long(2) >= long(1) / 3 {
+        // Unless the articles are teasers or comments beside the content.
+        2
+    } else {
+        usize::from(long(1) >= ENOUGH)
+    };
     let Out { text, links } = std::mem::take(&mut outs[pick]);
     doc.text = text;
     doc.links = links;
     doc
 }
 
-fn finish_link(link: &mut Option<(String, String)>, outs: &mut [Out; 3], on: [bool; 3]) {
+fn finish_link(link: &mut Option<(String, String)>, outs: &mut Outs, on: [bool; 4]) {
     let Some((label, href)) = link.take() else {
         return;
     };
@@ -523,6 +678,22 @@ const NAMED: &[(&str, &str)] = &[
     ("Ouml", "\u{d6}"),
     ("Uuml", "\u{dc}"),
     ("szlig", "\u{df}"),
+    ("aacute", "\u{e1}"),
+    ("iacute", "\u{ed}"),
+    ("oacute", "\u{f3}"),
+    ("uacute", "\u{fa}"),
+    ("acirc", "\u{e2}"),
+    ("ecirc", "\u{ea}"),
+    ("icirc", "\u{ee}"),
+    ("ocirc", "\u{f4}"),
+    ("ucirc", "\u{fb}"),
+    ("atilde", "\u{e3}"),
+    ("otilde", "\u{f5}"),
+    ("aring", "\u{e5}"),
+    ("aelig", "\u{e6}"),
+    ("oslash", "\u{f8}"),
+    ("iquest", "\u{bf}"),
+    ("iexcl", "\u{a1}"),
     ("eacute", "\u{e9}"),
     ("egrave", "\u{e8}"),
     ("agrave", "\u{e0}"),
@@ -624,6 +795,13 @@ mod tests {
             "<div style='color:#0000'>SECRET</div>",
             "<div style='color:rgb(0 0 0 / 0)'>SECRET</div>",
             "<div style='opacity:calc(0)'>SECRET</div>",
+            "<p style='display:none'>a<br>SECRET</p>",
+            "<template/>SECRET</template>",
+            "a</ SECRET>b",
+            "<span hidden><div></span>SECRET</div></span>",
+            "<div style='text-indent:-999em'>SECRET</div>",
+            "<div style='clip:rect(1px, 1px, 1px, 1px)'>SECRET</div>",
+            "<ul><li hidden>a<ul><li>SECRET</ul>SECRET</li></ul>",
             "<template><p>SECRET</p></template>",
             "<noscript>SECRET</noscript>",
             "<svg><text>SECRET</text></svg>",
@@ -654,6 +832,24 @@ mod tests {
             "<div style='transform:scale(0.9)'>SHOWN</div>",
             "<dialog open>SHOWN</dialog>",
             "<div hidden><table></table></div>SHOWN",
+            "<p style='text-indent:-1.5em'>SHOWN</p>",
+            "<p style='margin-top:-100px'>SHOWN</p>",
+            "<p style='margin-left:calc(-50vw + 50%)'>SHOWN</p>",
+            "<p style='width:100px\\9'>SHOWN</p>",
+            "<p style='clip:rect(0,500px,500px,0)'>SHOWN</p>",
+            "<h1 style='-webkit-background-clip:text;color:transparent'>SHOWN</h1>",
+            "<table><tr><td style='font-size:0px'><p>SHOWN</p></table>",
+            "<span class='sr-only sm:not-sr-only'>SHOWN</span>",
+            "<div hidden id='S:0'>SHOWN</div>",
+            "<head><title>T</title><h1>SHOWN</h1>",
+            "<ul><li hidden>a<li>SHOWN</ul>",
+            "<ul><li hidden>a</ul><p>SHOWN",
+            "<table><tr style='display:none'><td>a<tr><td>SHOWN</table>",
+            "<table><tr><td hidden>a<td>SHOWN</table>",
+            "<div><span hidden>x</div><p>SHOWN",
+            "<svg><title/><path/></svg><p>SHOWN",
+            "<!-- a --!>SHOWN",
+            "<main><aside>SHOWN</aside></main>",
         ] {
             assert!(read(shown).text.contains("SHOWN"), "{shown}");
         }
@@ -667,6 +863,13 @@ mod tests {
         ));
         assert!(!d.text.contains("menu") && !d.text.contains("foot"));
         assert_eq!(d.links.len(), 1);
+        // Teasers beside the content do not take its place.
+        let d = read(&format!(
+            "<div>POST {}</div>{}",
+            long.repeat(9),
+            format!("<article>{}</article>", "tease ".repeat(10)).repeat(8)
+        ));
+        assert!(d.text.contains("POST"));
         // A page that is only a menu still says something.
         assert!(read("<nav>menu</nav>").text.contains("menu"));
     }

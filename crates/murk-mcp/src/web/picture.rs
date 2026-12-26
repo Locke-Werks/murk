@@ -6,8 +6,15 @@ use image::{DynamicImage, ImageFormat, ImageReader, Limits, Rgb, RgbImage};
 use std::io::Cursor;
 
 const SIDE: u32 = 16_384;
-const PIXELS: u64 = 50_000_000;
+/// The decoders take several times this in bytes, whatever limit they are given.
+const PIXELS: u64 = 25_000_000;
 const MEMORY: u64 = 256 * 1024 * 1024;
+/// Passes over a JPEG. A real one has about ten; a small file can ask for so many
+/// that decoding takes minutes.
+const SCANS: usize = 100;
+/// Bytes of a lossless WebP image. Its decoding tables, which no limit covers, can
+/// take hundreds of times as much.
+const LOSSLESS: usize = 1_000_000;
 /// Longest side of what the agent gets.
 const SHOWN: u32 = 1024;
 const QUALITY: u8 = 80;
@@ -45,7 +52,11 @@ pub fn still(bytes: &[u8]) -> Result<Picture, String> {
     if width == 0 || height == 0 || u64::from(width) * u64::from(height) > PIXELS {
         return Err(format!("the picture is too large: {width} by {height}"));
     }
-    if bytes.starts_with(b"RIFF") && !webp_fits(bytes, width, height) {
+    // Inside picture data this pair cannot occur.
+    let scans = || bytes.windows(2).filter(|w| *w == [0xff, 0xda]).count();
+    if (bytes.starts_with(b"RIFF") && !webp_fits(bytes, width, height))
+        || (bytes.starts_with(&[0xff, 0xd8]) && scans() > SCANS)
+    {
         return Err("the picture is damaged or far too large".into());
     }
     let full = open()?
@@ -79,12 +90,15 @@ pub(super) fn webp_fits(file: &[u8], width: u32, height: u32) -> bool {
                     let side = |a, b| u32::from(u16::from_le_bytes([a, b]) & 0x3fff);
                     fits(side(d[0], d[1]), side(d[2], d[3]))
                 }),
+                b"VP8L" | b"ALPH" if data.len() > LOSSLESS => false,
+                b"ALPH" => true,
                 b"VP8L" => data.get(1..5).is_none_or(|d| {
                     let bits = u32::from_le_bytes([d[0], d[1], d[2], d[3]]);
                     fits((bits & 0x3fff) + 1, (bits >> 14 & 0x3fff) + 1)
                 }),
                 b"ANMF" if !nested => data.get(16..).is_none_or(|d| chunks(d, fits, true)),
-                _ => true,
+                // In a frame, the decoder takes some for a picture whatever the name.
+                _ => !nested,
             };
             if !ok {
                 return false;

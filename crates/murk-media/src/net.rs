@@ -89,6 +89,8 @@ impl Resolve for Resolver {
         Box::pin(async move {
             let found: Vec<SocketAddr> = tokio::net::lookup_host((name.as_str(), 0))
                 .await?
+                // A name can have thousands, and each check asks the system.
+                .take(16)
                 .filter(|a| allowed(a.ip()))
                 .collect();
             if found.is_empty() {

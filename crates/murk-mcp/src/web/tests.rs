@@ -494,12 +494,48 @@ fn a_webp_file_cannot_hide_a_larger_picture() {
             assert!(picture::still(&f).is_err());
         }
     }
+    let mut frame = vec![0; 16];
+    frame.extend([chunk(b"ALPH", &[0; 4]), chunk(b"XXXX", &lossy[8..])].concat());
+    assert!(!picture::webp_fits(
+        &file(&[animated, chunk(b"ANMF", &frame)]),
+        1,
+        1
+    ));
+    let mut large = vec![0; 1_000_001];
+    large[0] = 0x2f;
+    assert!(!picture::webp_fits(
+        &file(&[chunk(b"VP8L", &large)]),
+        99,
+        99
+    ));
     let mut good = std::io::Cursor::new(Vec::new());
     image::DynamicImage::new_rgb8(41, 23)
         .write_to(&mut good, image::ImageFormat::WebP)
         .unwrap();
     let got = picture::still(&good.into_inner()).unwrap();
     assert_eq!((got.width, got.height), (41, 23));
+}
+
+#[test]
+fn a_jpeg_of_endless_passes_is_refused_at_once() {
+    let mut good = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(300, 200)
+        .write_to(&mut good, image::ImageFormat::Jpeg)
+        .unwrap();
+    let mut file = good.into_inner();
+    assert!(picture::still(&file).is_ok());
+    file.truncate(file.len() - 2);
+    file.extend(b"\xff\xda\0\x0c\x03\x01\0\x02\0\x03\0\0\x3f\0\0\0".repeat(200));
+    assert!(picture::still(&file).is_err());
+}
+
+#[tokio::test]
+async fn a_lookup_that_hangs_does_not_hold_the_next_one() {
+    let b = Bench::new("links = true\ngifs = true");
+    b.post("https://example.org/");
+    let _held = b.web.turn.clone().lock_owned().await;
+    let got = b.open("https://example.org/").await.unwrap_err();
+    assert!(got.contains("still running"), "{got}");
 }
 
 /// All that happens to a page's bytes once they are here.
@@ -609,6 +645,15 @@ fn no_page_breaks_the_reader() {
 }
 
 #[test]
+fn a_huge_base_address_is_not_copied_into_every_link() {
+    let base = "\u{e9}".repeat(900_000);
+    let links = "<a href=x>".repeat(500);
+    let page = format!("<base href='https://a.example/{base}/'>{links}");
+    let doc = html::read(&page);
+    assert_eq!((doc.base, doc.links.len()), (None, 500));
+}
+
+#[test]
 fn the_worst_pages_take_time_in_step_with_their_size() {
     let pages: &[(&str, &str)] = &[
         ("", "<div>"),
@@ -631,6 +676,11 @@ fn the_worst_pages_take_time_in_step_with_their_size() {
         ("", "&#x"),
         ("", "&amp;"),
         ("<p style='", "left:-1;"),
+        ("<p style='", "width:0;"),
+        ("<base href='https://a.example/", "\u{e9}"),
+        ("", "<!-- --!"),
+        ("", "<li hidden><ul>"),
+        ("<span hidden>", "<div></span>"),
         ("<p class='", "a "),
         ("", "https://"),
         ("", "http"),

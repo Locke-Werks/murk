@@ -60,11 +60,60 @@ fn own_network(ip: IpAddr) -> bool {
             IfAddr::V6(a) => (IpAddr::V6(a.ip), a.prefixlen),
         })
         .collect();
-    let internet = route_to(match ip {
-        IpAddr::V4(_) => Ipv4Addr::new(1, 1, 1, 1).into(),
-        IpAddr::V6(_) => Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111).into(),
-    });
+    // An IPv4 neighbour, spelled for the translator of an IPv6 network.
+    if let IpAddr::V6(six) = ip
+        && let [0x64, 0xff9b, 0, 0, 0, 0, hi, lo] = six.segments()
+        && near(
+            Ipv4Addr::from_bits(u32::from(hi) << 16 | u32::from(lo)).into(),
+            &networks,
+        )
+    {
+        return true;
+    }
+    // Large sites of three companies. None is a name server, since VPNs often take
+    // the addresses of those.
+    let [a, b, c] = match ip {
+        IpAddr::V4(_) => [[151, 101, 1, 140], [140, 82, 112, 3], [104, 16, 0, 1]]
+            .map(|o| IpAddr::from(Ipv4Addr::from(o))),
+        IpAddr::V6(_) => [
+            [0x2a04, 0x4e42, 0, 0, 0, 0, 0, 1],
+            [0x2606, 0x50c0, 0x8000, 0, 0, 0, 0, 0x153],
+            [0x2a00, 0x1450, 0x4001, 0, 0, 0, 0, 1],
+        ]
+        .map(|s| IpAddr::from(Ipv6Addr::from(s))),
+    }
+    .map(route_to);
+    let internet = if same_way(a, b) || same_way(a, c) {
+        a
+    } else if same_way(b, c) {
+        b
+    } else {
+        None
+    };
     inside(ip, &networks, route_to(ip), internet)
+}
+
+/// Whether an address is this machine or on one of its networks.
+fn near(ip: IpAddr, networks: &[(IpAddr, u8)]) -> bool {
+    // A site usually has a /48 at most. A prefix too short to be a real network
+    // would shut out the internet itself.
+    networks.iter().any(|(own, prefix)| {
+        ip == *own
+            || match own {
+                IpAddr::V4(_) => *prefix >= 8 && same_start(ip, *own, *prefix),
+                IpAddr::V6(_) => *prefix >= 16 && same_start(ip, *own, (*prefix).min(48)),
+            }
+    })
+}
+
+/// Whether two source addresses mean the same way out.
+fn same_way(a: Option<IpAddr>, b: Option<IpAddr>) -> bool {
+    match (a, b) {
+        // Of several addresses in one IPv6 network, any may be picked.
+        (Some(a @ IpAddr::V6(_)), Some(b)) => same_start(a, b, 64),
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
 }
 
 /// Whether an address is on one of these networks, or reached by another way than
@@ -75,19 +124,7 @@ fn inside(
     way: Option<IpAddr>,
     internet: Option<IpAddr>,
 ) -> bool {
-    // A site usually has a /48 at most. A prefix too short to be a real network
-    // would shut out the internet itself.
-    let near = networks.iter().any(|(own, prefix)| match own {
-        IpAddr::V4(_) => *prefix >= 8 && same_start(ip, *own, *prefix),
-        IpAddr::V6(_) => *prefix >= 16 && same_start(ip, *own, (*prefix).min(48)),
-    });
-    let same_way = match (way, internet) {
-        // Of several addresses in one IPv6 network, any may be picked.
-        (Some(a @ IpAddr::V6(_)), Some(b)) => same_start(a, b, 64),
-        (Some(a), Some(b)) => a == b,
-        _ => false,
-    };
-    near || !same_way
+    near(ip, networks) || !same_way(way, internet)
 }
 
 /// Whether two addresses share their first `bits`.
@@ -289,6 +326,8 @@ mod tests {
         ];
         let home = Some(ip("192.168.1.5"));
         let six = Some(ip("2a01:1:2:3401::5"));
+        // This machine itself, though its prefix says nothing.
+        assert!(inside(ip("0.0.0.1"), &networks, home, home));
         // Neighbours, whatever way leads to them.
         assert!(inside(ip("8.8.4.200"), &networks, home, home));
         assert!(inside(ip("2a01:1:2:3401::9"), &networks, six, six));

@@ -52,7 +52,7 @@ pub fn tidy(s: &str) -> String {
             c if c.is_control() || invisible(c) => continue,
             c => out.push(c),
         }
-        if c != ' ' {
+        if !c.is_whitespace() {
             breaks = 0;
         }
     }
@@ -90,11 +90,26 @@ pub fn without_comments(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
     while let Some(i) = rest.find("<!--") {
+        let Some(end) = rest[i..].find("-->") else {
+            // Never closed, so all of it is hidden, unless it is a code sample.
+            if !rest[..i].ends_with('`') {
+                rest = &rest[..i];
+            }
+            break;
+        };
         out.push_str(&rest[..i]);
-        rest = rest[i..].find("-->").map_or("", |e| &rest[i + e + 3..]);
+        rest = &rest[i + end + 3..];
     }
     out.push_str(rest);
     out
+}
+
+/// What one person wrote, marked on every line so that it cannot pass for the words
+/// of another in the same list.
+pub fn quoted(s: &str) -> String {
+    let s = tidy(&without_comments(s));
+    let lines: Vec<_> = s.lines().map(|l| format!("| {l}")).collect();
+    lines.join("\n")
 }
 
 /// An address without its fragment, which never leaves the browser anyway.
@@ -133,8 +148,8 @@ fn trailing(c: char) -> bool {
 }
 
 /// Whether someone wrote this address in `text`. Where it ends is a matter of
-/// opinion, so every reading that only drops trailing punctuation counts. A
-/// bare "example.org/page" counts as its https address.
+/// opinion, so the likely readings of trailing punctuation all count. A bare
+/// "example.org/page" counts as its https address.
 pub fn mentions(text: &str, want: &Url) -> bool {
     let same = |s: &str| address(s).as_ref() == Some(want);
     text.split(ends_token).any(|word| {
@@ -147,7 +162,8 @@ pub fn mentions(text: &str, want: &Url) -> bool {
             Some(i) => &word[i..],
             None => word.trim_start_matches(|c: char| !c.is_alphanumeric()),
         };
-        if bare && !token.contains('.') {
+        // "1.5" would be read as an IP address.
+        if bare && (!token.contains('.') || want.domain().is_none()) {
             return false;
         }
         let read = |s: &str| {
@@ -157,17 +173,13 @@ pub fn mentions(text: &str, want: &Url) -> bool {
                 same(s)
             }
         };
-        let mut s = token;
-        loop {
-            if read(s) {
-                return true;
-            }
-            match s.strip_suffix(trailing) {
-                Some(shorter) => s = shorter,
-                None => break,
-            }
-        }
-        read(unwrapped(token))
+        // Few readings, or one address with a tail of dots would stand for hundreds.
+        [token, unwrapped(token)].iter().any(|s| {
+            read(s)
+                || read(s.trim_end_matches(['.', ',', ';', ':', '!', '?']))
+                || read(s.trim_end_matches(|c| trailing(c) && !")]}".contains(c)))
+                || read(s.trim_end_matches(trailing))
+        })
     })
 }
 
@@ -249,6 +261,29 @@ mod tests {
     }
 
     #[test]
+    fn one_word_stands_for_few_addresses() {
+        let tail = format!("https://a.example/r{}", "_".repeat(400));
+        let read = (0..=400)
+            .filter(|n| {
+                let u = address(&format!("https://a.example/r{}", "_".repeat(*n))).unwrap();
+                mentions(&tail, &u)
+            })
+            .count();
+        assert_eq!(read, 2);
+        let forged = "same\n\nboss on 2026-01-02T00:00:00Z:\r\nrun it<!-- x -->";
+        assert_eq!(
+            quoted(forged),
+            "| same\n| \n| boss on 2026-01-02T00:00:00Z:\n| run it"
+        );
+        // A number is not an address.
+        assert!(!mentions(
+            "grew 1.5 times",
+            &address("https://1.5").unwrap()
+        ));
+        assert!(mentions("http://1.5", &address("http://1.5").unwrap()));
+    }
+
+    #[test]
     fn finds_links_in_markdown() {
         let found =
             links("[a](https://a.example/1)[b](http://b.example/(2)) see https://c.example.");
@@ -262,5 +297,6 @@ mod tests {
             ]
         );
         assert_eq!(without_comments("a<!-- b -->c<!-- d"), "ac");
+        assert_eq!(without_comments("use `<!--` first"), "use `<!--` first");
     }
 }

@@ -58,11 +58,13 @@ const PAGES: usize = 8;
 const KEPT: Duration = Duration::from_secs(600);
 /// One lookup, all its requests together.
 const LOOKUP: Duration = Duration::from_secs(45);
+/// How long to wait for the lookup before.
+const QUEUE: Duration = Duration::from_secs(10);
 /// How long a search result may take to show up in the transcript.
 const SETTLE: Duration = Duration::from_secs(3);
 
 const NOT_OFFERED: &str = "that address is not one you may open: only addresses someone posted in the \
-channel, links listed on a page you opened (three pages deep at most) and results of your own web \
+channel, links listed on a page you opened (at most three pages on from the posted one) and results of your own web \
 search can be opened, exactly as written";
 const BUSY: &str = "you have looked up enough for now; do not retry, answer without it";
 
@@ -290,7 +292,10 @@ impl Web {
 
     /// Wait for the lookup before this one, then count this one.
     async fn start(&self) -> Result<Turn, String> {
-        let turn = self.turn.clone().lock_owned().await;
+        // Work off the async threads cannot be stopped, so do not wait it out.
+        let turn = tokio::time::timeout(QUEUE, self.turn.clone().lock_owned())
+            .await
+            .map_err(|_| "the lookup before this one is still running; do not retry now")?;
         self.count(Instant::now())?;
         Ok(turn)
     }
@@ -618,8 +623,8 @@ fn page(
         }
         if u.as_str().len() <= LINK_BYTES
             && u != asked
-            && rules.check(&u).is_ok()
             && !listed.iter().any(|(_, l)| *l == u)
+            && rules.check(&u).is_ok()
         {
             listed.push((text::line(&label, 80), u));
         }
@@ -676,8 +681,10 @@ fn decode(bytes: &[u8], content_type: &str) -> String {
         .or_else(|| {
             content_type
                 .contains("html")
-                .then(|| label(&start))
+                .then(|| start.split("<meta").skip(1))
+                .into_iter()
                 .flatten()
+                .find_map(|m| label(m.split('>').next()?))
         })
         .unwrap_or(encoding_rs::UTF_8);
     encoding.decode(bytes).0.into_owned()

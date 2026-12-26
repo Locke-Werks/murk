@@ -359,7 +359,7 @@ impl Api<'_> {
                 "\n{} on {}:\n{}",
                 s(&c["user"]["login"]),
                 s(&c["created_at"]),
-                text::without_comments(s(&c["body"]))
+                text::quoted(s(&c["body"]))
             );
         }
     }
@@ -404,7 +404,7 @@ fn head(v: &Value) -> String {
         s(&v["state"]),
         s(&v["user"]["login"]),
         s(&v["created_at"]),
-        text::without_comments(s(&v["body"]))
+        text::quoted(s(&v["body"]))
     )
 }
 

@@ -122,7 +122,9 @@ pub fn store_gif_key() -> Result<(), String> {
 /// The GIPHY key, or why there is none.
 pub fn load_gif_key(cfg: &Config) -> Result<String, String> {
     if cfg.is_loopback() {
-        return std::env::var(TEST_GIF_KEY_ENV).map_err(|_| NO_GIF_KEY.to_string());
+        return std::env::var(TEST_GIF_KEY_ENV).map_err(|_| {
+            "a loopback host is for tests, which never use the stored GIPHY key".into()
+        });
     }
     gif_entry()?.get_password().map_err(|e| match e {
         keyring::Error::NoEntry => NO_GIF_KEY.to_string(),
