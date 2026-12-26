@@ -57,6 +57,9 @@ murk.on("message", function(m)
 end)
 "#;
 
+/// What the log has in place of a message to a service that may hold a password.
+pub const NOT_LOGGED: &str = "(not logged, it may hold a password)";
+
 /// A message the user asked to be told about, see `NotifyLevel`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Alert {
@@ -1124,6 +1127,19 @@ impl App {
         }
     }
 
+    /// Whether this was said to a service and may hold a password. Also when it was not
+    /// typed here: the server repeats it, and replays it later.
+    fn holds_password(&self, line: &Line) -> bool {
+        let Some(target) = line.buffer.as_deref().filter(|_| line.is_chat()) else {
+            return false;
+        };
+        let from_service = line.sender.as_deref().is_some_and(|s| {
+            let name = target.split('@').next().unwrap_or(target);
+            s.eq_ignore_ascii_case(name)
+        });
+        !from_service && self.is_private(line.network, target, &line.text)
+    }
+
     fn add_line(&mut self, mut line: Line) {
         let net = self.net_name(line.network);
         if let Some(sender) = &line.sender
@@ -1147,8 +1163,14 @@ impl App {
                 .iter()
                 .any(|w| !w.is_empty() && contains_word(&lower, &w.to_lowercase()));
         }
+        let secret = self.holds_password(&line);
+        let masked = secret.then(|| Line {
+            text: NOT_LOGGED.to_string(),
+            ..line.clone()
+        });
+        let to_log = masked.as_ref().unwrap_or(&line);
         // Already logged means a replay of something we have seen.
-        self.adding = match self.store.as_ref().map(|s| s.insert(&net, &line)) {
+        self.adding = match self.store.as_ref().map(|s| s.insert(&net, to_log)) {
             Some(Ok(None)) => return,
             Some(Ok(id)) => id,
             _ => {
@@ -1209,6 +1231,7 @@ impl App {
             // Missed, and new to the log: for whoever wants to hear of it.
             let missed = self.options.count_missed
                 && !line.own
+                && !secret
                 && line.is_chat()
                 && !is_wrong_clock(line.time)
                 && self.buffers[idx].read_marker.is_none_or(|t| line.time > t);

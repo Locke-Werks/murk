@@ -177,16 +177,26 @@ impl Session {
             .tag("time")
             .and_then(crate::time::parse)
             .unwrap_or_else(SystemTime::now);
-        let own = sender.is_some_and(|s| self.state.is_me(s));
+        let batch = m.tag("batch").and_then(|b| self.batches.get(b));
+        let history = batch.is_some_and(|b| b.kind.ends_with("chathistory"));
+        // In the history of a private conversation, what went to the other one is ours,
+        // under whatever nick we had then.
+        let with = batch
+            .filter(|b| history && buffer.is_some() && !self.state.isupport.is_channel(&b.target))
+            .map(|b| b.target.as_str())
+            .filter(|with| {
+                let same = |a: &str| self.state.fold(a) == self.state.fold(with);
+                !self.state.is_me(with)
+                    && same(m.param(0).unwrap_or(""))
+                    && !sender.is_some_and(same)
+            });
+        let own = with.is_some() || sender.is_some_and(|s| self.state.is_me(s));
+        let buffer = with.map(str::to_string).or(buffer);
         let highlight =
             !own && matches!(
                 kind,
                 LineKind::Privmsg | LineKind::Notice | LineKind::Action
             ) && self.is_highlight(text);
-        let history = m
-            .tag("batch")
-            .and_then(|b| self.batches.get(b))
-            .is_some_and(|b| b.kind.ends_with("chathistory"));
         Line {
             network: self.id,
             buffer,

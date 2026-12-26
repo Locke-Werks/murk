@@ -599,3 +599,63 @@ async fn what_certainly_did_not_arrive_is_not_in_doubt() {
     assert!(!sent.iter().any(|l| l.contains("PRIVMSG")), "{sent:?}");
     assert_eq!(marks(&r), expected);
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_password_for_a_service_is_not_in_the_log() {
+    let log = Log::new("secret");
+    let mut r = Rig::new();
+    r.app.store = Some(log.open());
+    r.app.options.count_missed = true;
+    let id = r.app.connect("Test").unwrap();
+    let mut s = r
+        .accept_with("batch server-time message-tags echo-message draft/chathistory")
+        .await;
+    let ns = r.app.buffer_index(id, Some("NickServ"));
+    r.app.submit_to(ns, "identify hunter2");
+    r.app.submit_to(ns, "help");
+    // Our own line as the server repeats it, and as it comes from another client.
+    s.say("@msgid=m1 :murk!u@h PRIVMSG NickServ :identify hunter2")
+        .await;
+    s.say("@msgid=m2 :murk!u@h PRIVMSG NickServ :help").await;
+    s.say("@msgid=m3 :NickServ!s@services.example NOTICE murk :Your password is accepted")
+        .await;
+    // Replayed, also what we said under an earlier nick.
+    s.say(":srv BATCH +h chathistory NickServ").await;
+    for (id, who, text) in [
+        ("m1", "murk", "identify hunter2"),
+        ("m4", "old", "identify hunter2"),
+    ] {
+        s.say(&format!(
+            "@batch=h;msgid={id};time=2020-01-01T00:00:00.000Z :{who}!u@h PRIVMSG NickServ :{text}"
+        ))
+        .await;
+    }
+    s.say(":srv BATCH -h").await;
+    s.say(":amy!a@h PRIVMSG murk :my password is swordfish")
+        .await;
+    r.sync(&mut s).await;
+    let alerts = format!("{:?}", r.app.alerts);
+    assert!(alerts.contains("swordfish") && !alerts.contains("hunter2"));
+
+    // It stays on the screen.
+    assert!(
+        r.texts(ns).contains(&"identify hunter2"),
+        "{:?}",
+        r.texts(ns)
+    );
+    let store = r.app.store.as_ref().unwrap();
+    assert!(store.search("hunter2", None, None, 10).unwrap().is_empty());
+    let page = store.page("Test", "NickServ", None, 50).unwrap();
+    let texts: Vec<_> = page.iter().map(|l| l.text.as_str()).collect();
+    assert!(texts.contains(&murk_client::app::NOT_LOGGED), "{texts:?}");
+    assert!(texts.contains(&"help"), "{texts:?}");
+    assert!(texts.contains(&"Your password is accepted"), "{texts:?}");
+    let amy = store.page("Test", "amy", None, 50).unwrap();
+    assert_eq!(amy[0].text, "my password is swordfish");
+    drop(r);
+    // Nowhere in the files either.
+    for file in std::fs::read_dir(log.path().parent().unwrap()).unwrap() {
+        let bytes = std::fs::read(file.unwrap().path()).unwrap();
+        assert!(!bytes.windows(7).any(|w| w == b"hunter2"));
+    }
+}

@@ -13,7 +13,7 @@ const ADDRESSED: usize = 16;
 #[derive(Debug, Default)]
 pub(super) struct Batch {
     pub kind: String,
-    target: String,
+    pub target: String,
     label: Option<String>,
     parent: Option<String>,
     count: u32,
