@@ -48,11 +48,7 @@ Item {
             settle.restart()
             return
         }
-        // Folded lines have no height, and there is a margin above the first one.
-        let top = -1
-        for (let y = 1; y < list.height && top < 0; y += 8)
-            top = list.indexAt(10, list.contentY + y)
-        // By its lower edge: the day and the name above its text may go.
+        const top = topRow()
         const item = top >= 0 ? list.itemAtIndex(top) : null
         const offset = item ? item.y + item.height - list.contentY : 0
         wheel.glide.stop()
@@ -61,33 +57,72 @@ Item {
         if (root.placeIndex >= 0) {
             list.positionViewAtIndex(root.placeIndex, ListView.Beginning)
             list.forceLayout()
-            held.offset = offset
-            held.target = list.itemAtIndex(root.placeIndex)
+            // By its lower edge: the day and the name above its text may go, and it
+            // takes its new height only when the next frame is laid out.
+            held.hold(list.itemAtIndex(root.placeIndex), true, offset)
             held.apply()
-            letGo.restart()
+            resting.restart()
         }
         root.placeIndex = -1
     }
 
-    // A row takes its new height only when the next frame is laid out. Until then the
-    // lower edge of this one stays where it was.
+    // The first row in view. Folded lines have no height, and there is a margin above
+    // the first one.
+    function topRow() {
+        let top = -1
+        for (let y = 1; y < list.height && top < 0; y += 8)
+            top = list.indexAt(10, list.contentY + y)
+        return top
+    }
+
+    // Keeps one edge of a row where it is in the view while rows above it change
+    // height, such as when a picture there arrives.
     Connections {
         id: held
+        property bool lower: false
         property real offset: 0
+        property bool applying: false
         target: null
+        function hold(item, byLower, at) {
+            target = item
+            lower = byLower
+            offset = at
+        }
         function apply() {
-            if (target)
-                list.contentY = target.y + target.height - offset
+            if (!target)
+                return
+            applying = true
+            list.contentY = target.y + (lower ? target.height : 0) - offset
+            applying = false
+            Qt.callLater(refill)
+        }
+        // Rows change in the middle of the list's own layout, where a move does not
+        // make it create the rows that came into view. A move of its own does.
+        function refill() {
+            const at = list.contentY
+            applying = true
+            list.contentY = at + 1
+            list.contentY = at
+            applying = false
         }
         function onHeightChanged() { apply() }
         function onYChanged() { apply() }
     }
-    Timer { id: letGo; interval: 100; onTriggered: held.target = null }
+    // Once the view has come to rest away from the end, hold the first row in it.
+    Timer {
+        id: resting
+        interval: 100
+        onTriggered: {
+            const item = list.stick || list.moving ? null : list.itemAtIndex(root.topRow())
+            held.hold(item, false, item ? item.y - list.contentY : 0)
+        }
+    }
 
     Connections {
         target: Core.ctl
         function onLinesReset(lines) {
             list.clearSelection()
+            held.target = null
             model.clear()
             root.unreadIndex = -1
             root.unreadDigest = ""
@@ -262,26 +297,37 @@ Item {
                     // A page can fold to a few rows, which leave nothing to scroll.
                     onPushed: function (up) { if (up) Core.ctl.loadOlder() }
                     onScrolled: function (atEnd) {
-                        held.target = null
                         list.stick = atEnd
                         if (atEnd)
                             list.missed = 0
                     }
                 }
-                onMovementEnded: { stick = atYEnd; if (stick) missed = 0 }
+                onMovementEnded: { stick = atYEnd; if (stick) missed = 0; resting.restart() }
+                onContentYChanged: {
+                    if (held.applying)
+                        return
+                    held.target = null
+                    resting.restart()
+                }
                 // Previews and reactions grow lines after they land; stay pinned while that happens.
                 onContentHeightChanged: if (stick && !moving) Qt.callLater(positionViewAtEnd)
                 // It shrinks once a short conversation fills the view, after the above.
                 onTopMarginChanged: if (stick && !moving) settle.restart()
                 // While lines are put in above, the end is only passed by.
-                onAtYEndChanged: if (atYEnd && root.placeIndex < 0) { stick = true; missed = 0 }
+                onAtYEndChanged: if (atYEnd && root.placeIndex < 0 && !held.applying) { stick = true; missed = 0 }
                 function wantOlder() {
                     if (atYBeginning && count > 0 && !stick)
                         Qt.callLater(Core.ctl.loadOlder)
                 }
                 onAtYBeginningChanged: wantOlder()
                 // One movement from the end to the top gets there before `stick` is off.
-                onStickChanged: wantOlder()
+                onStickChanged: {
+                    if (stick)
+                        held.target = null
+                    else
+                        resting.restart()
+                    wantOlder()
+                }
                 ScrollBar.vertical: ScrollBar {
                     policy: ScrollBar.AsNeeded
                     width: 8
