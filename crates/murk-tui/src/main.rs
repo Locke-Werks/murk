@@ -215,6 +215,8 @@ async fn run(
             }
         }
         let _ = execute!(std::io::stdout(), EndSynchronizedUpdate);
+        // The terminal has the bell for this.
+        app.alerts.clear();
         if app.bell {
             app.bell = false;
             let mut out = std::io::stdout();

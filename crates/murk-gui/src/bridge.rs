@@ -265,7 +265,7 @@ use crate::model;
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::QString;
 use murk_client::App;
-use murk_core::{ConnState, Engine, Event, LineKind};
+use murk_core::{ConnState, Engine, Event};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::time::SystemTime;
@@ -745,42 +745,13 @@ impl qobject::Controller {
         let mut dirty = Vec::new();
         let mut whois: Vec<murk_core::Whois> = Vec::new();
         let mut listed: Option<Vec<serde_json::Value>> = None;
-        let mut alert = None;
+        let alert;
         {
             let Some(app) = self.as_mut().app_mut() else {
                 return;
             };
             for e in batch {
                 match &e {
-                    Event::Line(l)
-                        if !l.own
-                            && !l.history
-                            && matches!(
-                                l.kind,
-                                LineKind::Privmsg | LineKind::Action | LineKind::Notice
-                            ) =>
-                    {
-                        let query = l.buffer.as_deref().is_some_and(|b| {
-                            !b.starts_with(['#', '&', '!', '+'])
-                                && l.sender
-                                    .as_deref()
-                                    .is_some_and(|s| s.eq_ignore_ascii_case(b))
-                        });
-                        let idx = app.buffer_index(l.network, l.buffer.as_deref());
-                        if app.should_alert(idx, l.highlight, query) {
-                            let sender = l.sender.clone().unwrap_or_default();
-                            let title = match (&l.buffer, query) {
-                                (Some(b), false) => format!("{sender} in {b}"),
-                                _ => sender.clone(),
-                            };
-                            alert = Some((
-                                title,
-                                murk_proto::format::strip(&l.text),
-                                l.network,
-                                l.buffer.clone(),
-                            ));
-                        }
-                    }
                     Event::React { msgid, .. } => dirty.push(msgid.clone()),
                     Event::Whois { info, .. } => whois.push(info.clone()),
                     Event::ChannelList { channels, .. } => {
@@ -802,6 +773,8 @@ impl qobject::Controller {
                 app.handle_event(e);
             }
             app.bell = false;
+            // One notification a batch, for the newest message.
+            alert = app.alerts.drain(..).next_back();
         }
         self.as_mut().rust_mut().get_mut().dirty.extend(dirty);
         if let Some(l) = listed {
@@ -838,13 +811,13 @@ impl qobject::Controller {
             });
             self.as_mut().whois_ready(qs(&w.nick), json_str(&json));
         }
-        if let Some((title, text, net, buf)) = alert {
+        if let Some(a) = alert {
             let idx = self
                 .as_mut()
                 .app_mut()
-                .map(|a| a.buffer_index(net, buf.as_deref()) as i32)
-                .unwrap_or(-1);
-            self.as_mut().alert(qs(&title), qs(&text), idx);
+                .and_then(|app| app.find(a.network, a.buffer.as_deref()))
+                .map_or(-1, |i| i as i32);
+            self.as_mut().alert(qs(&a.title), qs(&a.text), idx);
         }
         self.as_mut().refresh();
         let done = self.app.as_ref().is_some_and(|app| {
@@ -1758,9 +1731,7 @@ impl qobject::Controller {
         let name = name.to_string();
         let path = self.path.clone();
         if let Some(app) = self.as_mut().app_mut() {
-            app.config
-                .networks
-                .retain(|n| !n.name.eq_ignore_ascii_case(&name));
+            app.remove_network(&name);
             let _ = app.config.save(&path);
         }
         self.refresh();

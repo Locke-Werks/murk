@@ -46,6 +46,17 @@ murk.on("message", function(m)
 end)
 "#;
 
+/// A message the user asked to be told about, see `NotifyLevel`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Alert {
+    pub network: NetworkId,
+    pub buffer: Option<String>,
+    /// "bob" for a private message, "bob in #rust" otherwise.
+    pub title: String,
+    /// The message without formatting codes.
+    pub text: String,
+}
+
 /// The message a draft answers, with enough of it to show above the draft.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reply {
@@ -262,6 +273,8 @@ pub struct App {
     pub status: Option<(String, Instant)>,
     pub quit: bool,
     pub bell: bool,
+    /// Messages to notify about. The frontend empties this after handling events.
+    pub alerts: Vec<Alert>,
     /// When the last incoming message arrived, for the TUI's activity flash.
     pub flash: Option<Instant>,
     /// The user hid the buffer list by hand.
@@ -328,6 +341,7 @@ impl App {
             sidebar_hidden: false,
             switcher: None,
             views: None,
+            alerts: Vec::new(),
             editing: None,
             last_typing_sent: None,
             pending_focus: Vec::new(),
@@ -477,6 +491,13 @@ impl App {
         self.active = idx;
         self.sync_draft();
         Ok(id)
+    }
+
+    /// Take a network out of the configuration. The caller saves it.
+    pub fn remove_network(&mut self, name: &str) {
+        self.config
+            .networks
+            .retain(|n| !n.name.eq_ignore_ascii_case(name));
     }
 
     /// Index of a buffer, creating it after the network's last buffer if missing.
@@ -794,6 +815,9 @@ impl App {
                 from,
                 offer,
             } => {
+                if self.ignored(&from) {
+                    return;
+                }
                 let size = offer.size.map(crate::dcc::human_size);
                 match self.transfers.offered(network, &from, offer) {
                     Ok(id) => {
@@ -902,11 +926,43 @@ impl App {
         }
     }
 
+    fn ignored(&self, sender: &str) -> bool {
+        self.config.ignore.iter().any(|m| mask_matches(m, sender))
+    }
+
+    /// Only for lines that are shown: not from ignored people, not hidden by a
+    /// script, and with highlight words already applied.
+    fn alert_for(&mut self, l: &Line) {
+        if l.own
+            || l.history
+            || !matches!(
+                l.kind,
+                LineKind::Privmsg | LineKind::Action | LineKind::Notice
+            )
+        {
+            return;
+        }
+        let sender = l.sender.clone().unwrap_or_default();
+        let query = l.buffer.as_deref().is_some_and(|b| {
+            !b.starts_with(['#', '&', '!', '+']) && sender.eq_ignore_ascii_case(b)
+        });
+        let idx = self.buffer_index(l.network, l.buffer.as_deref());
+        if self.should_alert(idx, l.highlight, query) {
+            self.alerts.push(Alert {
+                network: l.network,
+                buffer: l.buffer.clone(),
+                title: match &l.buffer {
+                    Some(b) if !query => format!("{sender} in {b}"),
+                    _ => sender,
+                },
+                text: murk_proto::format::strip(&l.text),
+            });
+        }
+    }
+
     fn add_line(&mut self, mut line: Line) {
         let net = self.net_name(line.network);
-        if let Some(sender) = &line.sender
-            && self.config.ignore.iter().any(|m| mask_matches(m, sender))
-        {
+        if line.sender.as_deref().is_some_and(|s| self.ignored(s)) {
             return;
         }
         // Highlight words count like the nick, and are logged as highlights for the mentions view.
@@ -970,6 +1026,7 @@ impl App {
                 return;
             }
         }
+        self.alert_for(&line);
         let idx = self.buffer_index(line.network, line.buffer.as_deref());
         let on_screen = self.viewed().contains(&idx);
         let counts = matches!(

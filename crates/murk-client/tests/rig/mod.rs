@@ -143,6 +143,15 @@ impl Rig {
         (id, self.accept().await)
     }
 
+    /// Connected and in #a, with the server buffer on screen.
+    pub async fn in_channel(&mut self) -> (NetworkId, Server) {
+        let (id, mut s) = self.connect().await;
+        s.say(":murk!u@h JOIN #a").await;
+        self.sync(&mut s).await;
+        self.app.switch(0);
+        (id, s)
+    }
+
     /// Take the next connection and register the client.
     pub async fn accept(&mut self) -> Server {
         let s = soon(self.incoming.recv()).await.unwrap();

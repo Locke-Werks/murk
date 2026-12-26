@@ -73,3 +73,23 @@ async fn each_conversation_keeps_its_own_draft() {
     assert_eq!(r.app.current().unwrap().name.as_deref(), Some("#b"));
     assert_eq!(r.app.editor.text(), "for b");
 }
+
+#[tokio::test]
+async fn ignored_people_raise_no_alert() {
+    let mut r = Rig::new();
+    r.app.config.ignore = vec!["bob".into()];
+    let (id, mut s) = r.in_channel().await;
+    s.say(":bob!b@h PRIVMSG #a :murk: hey").await;
+    s.say(":bob!b@h PRIVMSG murk :hey").await;
+    s.say(":bob!b@h PRIVMSG murk :\x01DCC SEND a.txt 16909060 5000 10\x01")
+        .await;
+    r.sync(&mut s).await;
+    assert_eq!(r.app.alerts, vec![]);
+    assert!(!r.app.bell);
+    assert_eq!(r.app.find(id, Some("bob")), None);
+
+    s.say(":amy!a@h PRIVMSG #a :murk: hey").await;
+    r.sync(&mut s).await;
+    assert_eq!(r.app.alerts.len(), 1);
+    assert_eq!(r.app.alerts[0].title, "amy in #a");
+}

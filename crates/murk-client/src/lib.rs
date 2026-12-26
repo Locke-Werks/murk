@@ -8,5 +8,5 @@ pub mod emoji;
 pub mod fold;
 pub mod switcher;
 
-pub use app::{App, Buffer, Host, Network, NotifyLevel, Reply};
+pub use app::{Alert, App, Buffer, Host, Network, NotifyLevel, Reply};
 pub use editor::Editor;
