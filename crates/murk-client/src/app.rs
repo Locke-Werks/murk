@@ -9,6 +9,7 @@ mod lifecycle;
 mod options;
 mod outbox;
 mod reading;
+use backlog::hides;
 pub use backlog::is_wrong_clock;
 pub use catchup::{CatchUp, Progress};
 pub use lifecycle::Invite;
@@ -364,6 +365,8 @@ pub struct App {
     last_typing_sent: Option<Instant>,
     /// Protocol traffic log, enabled with MURK_RAW_LOG=<path>.
     raw_log: Option<std::fs::File>,
+    /// The hidden words that what is loaded was chosen by.
+    hidden: Vec<String>,
     /// Channels the user asked to join, focused when the join lands.
     pending_focus: Vec<(NetworkId, String)>,
     /// Lua scripts from the config directory's `scripts` folder.
@@ -394,7 +397,12 @@ impl App {
     /// An App without scripts, passwords or a downloads folder, for tests and
     /// embedders that set `host` themselves.
     pub fn bare(engine: Engine, store: Option<Store>, config: Config) -> Self {
+        let hidden = config.ui.hidden_words.clone();
+        if let Some(s) = &store {
+            let _ = s.hide(&hidden);
+        }
         App {
+            hidden,
             host: Host::default(),
             options: Options::default(),
             sent: Vec::new(),
@@ -1123,20 +1131,6 @@ impl App {
         self.config.ignore.iter().any(|m| mask_matches(m, &sender))
     }
 
-    /// Such a message is treated like one from somebody ignored, so it is not logged
-    /// either. Our own are shown, and so is what the server says.
-    fn has_hidden_word(&self, line: &Line) -> bool {
-        let words = &self.config.ui.hidden_words;
-        if words.is_empty() || line.own || !line.is_chat() || line.buffer.is_none() {
-            return false;
-        }
-        let text = murk_proto::format::strip(&line.text).to_lowercase();
-        words
-            .iter()
-            .map(|w| w.trim().to_lowercase())
-            .any(|w| !w.is_empty() && contains_word(&text, &w))
-    }
-
     /// Only for lines that are shown: not from ignored people, not hidden by a
     /// script, and with highlight words already applied.
     fn alert_for(&mut self, l: &Line, missed: bool) {
@@ -1178,13 +1172,11 @@ impl App {
     }
 
     fn add_line(&mut self, mut line: Line) {
+        self.apply_hidden_words();
         let net = self.net_name(line.network);
         if let Some(sender) = &line.sender
             && self.ignored(sender, line.sender_host.as_deref())
         {
-            return;
-        }
-        if self.has_hidden_word(&line) {
             return;
         }
         // Highlight words count like the nick, and are logged as highlights for the mentions view.
@@ -1223,6 +1215,10 @@ impl App {
                 None
             }
         };
+        if hides(&self.hidden, &line) {
+            self.adding = None;
+            return;
+        }
         let logged = self.adding.map(|id| Position::new(line.time, id));
         // Script hooks see live chat only: replayed history must not wake up bots.
         if !line.history
@@ -1872,6 +1868,7 @@ impl App {
 
     pub fn tick(&mut self) {
         let now = Instant::now();
+        self.apply_hidden_words();
         self.expire_queued();
         self.show_waiting();
         self.tell_retry();

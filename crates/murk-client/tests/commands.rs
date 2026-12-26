@@ -261,3 +261,52 @@ async fn commands_without_a_connection_do_not_disappear() {
     let told = lines.filter(|l| l.text.starts_with("Not connected, so"));
     assert_eq!(told.count(), 1);
 }
+
+#[tokio::test]
+async fn hidden_messages_are_back_when_the_word_is_taken_out() {
+    let mut r = Rig::new();
+    r.app.config.ui.hidden_words = vec!["Goal".into()];
+    r.app.options.count_missed = true;
+    let (id, mut s) = r.in_channel().await;
+    for text in ["one", "a GOAL!", "two", "goals", "murk: goal", "three"] {
+        s.say(&format!(":bob!b@h PRIVMSG #a :{text}")).await;
+    }
+    r.sync(&mut s).await;
+    let a = r.app.find(id, Some("#a")).unwrap();
+    let said = |r: &Rig| -> Vec<String> {
+        let lines = r.app.buffers[a].lines.iter().filter(|l| l.is_chat());
+        lines.map(|l| l.text.clone()).collect()
+    };
+    let found = |r: &Rig, what: &str| {
+        let store = r.app.store.as_ref().unwrap();
+        store.search(what, None, None, 9).unwrap().len()
+    };
+    let mentions = |r: &Rig| r.app.store.as_ref().unwrap().mentions(9).unwrap().len();
+    let few = ["one", "two", "goals", "three"];
+    let all = ["one", "a GOAL!", "two", "goals", "murk: goal", "three"];
+    assert_eq!(said(&r), few);
+    assert_eq!((r.app.buffers[a].unread, r.app.buffers[a].mentions), (4, 0));
+    assert_eq!((found(&r, "goal"), mentions(&r)), (0, 0));
+    assert!(r.app.alerts.is_empty());
+
+    r.app.config.ui.hidden_words.clear();
+    r.app.tick();
+    assert_eq!(said(&r), all);
+    assert_eq!((r.app.buffers[a].unread, r.app.buffers[a].mentions), (6, 1));
+    assert_eq!((found(&r, "goal"), mentions(&r)), (2, 1));
+
+    // Added later, it hides what is on screen as well.
+    r.app.config.ui.hidden_words = vec!["goal".into()];
+    r.app.apply_hidden_words();
+    assert_eq!(said(&r), few);
+    assert_eq!(r.app.buffers[a].unread, 4);
+    r.app.config.ui.hidden_words = vec!["two".into()];
+    r.app.apply_hidden_words();
+    assert_eq!(said(&r), ["one", "a GOAL!", "goals", "murk: goal", "three"]);
+
+    let mut out = Vec::new();
+    let store = r.app.store.as_ref().unwrap();
+    let format = murk_store::Format::Text;
+    store.export(None, None, format, &mut out).unwrap();
+    assert!(String::from_utf8(out).unwrap().contains("two"));
+}

@@ -280,7 +280,9 @@ pub struct Ui {
     pub notify_sound: bool,
     /// Nicks watched with MONITOR on every network; they show in the sidebar when online.
     pub friends: Vec<String>,
-    /// Messages with one of these words are not shown and do not alert.
+    /// Messages from others with one of these words are not shown, counted or found and
+    /// do not alert. They are logged, and are back when the word is taken out. Whole
+    /// words, whatever the case.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub hidden_words: Vec<String>,
     /// The theme while the system is set to a light appearance; `theme` is for both

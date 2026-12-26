@@ -5,8 +5,9 @@
 //! place in the log, and a page brings only what is not shown already.
 
 use super::{App, Buffer};
+use murk_core::session::contains_any;
 use murk_core::{Command, Line, NetworkId};
-use murk_store::Position;
+use murk_store::{Position, Stored};
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
@@ -34,6 +35,23 @@ fn key(logged: Option<Position>) -> Key {
     Key {
         serial: NEXT.fetch_add(1, Ordering::Relaxed),
         logged,
+    }
+}
+
+fn logged_line(buf: &Buffer, s: Stored) -> Line {
+    Line {
+        network: buf.network,
+        buffer: buf.name.clone(),
+        kind: s.kind,
+        sender: s.sender,
+        sender_host: None,
+        text: s.text,
+        time: s.time,
+        msgid: s.msgid,
+        own: s.own,
+        highlight: s.highlight,
+        history: true,
+        reply_to: s.reply_to,
     }
 }
 
@@ -122,6 +140,29 @@ impl Buffer {
         self.backlog.keys.insert(at, key(logged));
     }
 
+    /// Show a line of the log among the ones loaded, at the place that fits most of
+    /// those that are in the log as well.
+    fn insert_logged(&mut self, line: Line, at: Position) {
+        self.sync_keys();
+        let places = self.backlog.keys.iter().map(|k| k.logged);
+        let later = |p: &Position| *p > at;
+        let mut misfits = places.clone().flatten().filter(later).count();
+        let (mut place, mut fewest) = (self.lines.len(), misfits);
+        for (i, p) in places.enumerate().rev() {
+            match p {
+                Some(p) if later(&p) => misfits -= 1,
+                Some(_) => misfits += 1,
+                None => {}
+            }
+            if misfits < fewest {
+                (place, fewest) = (i, misfits);
+            }
+        }
+        self.rev += 1;
+        self.lines.insert(place, line);
+        self.backlog.keys.insert(place, key(Some(at)));
+    }
+
     /// Whether a replayed line is shown already, for when there is no log to tell.
     pub(super) fn shows(&self, line: &Line) -> bool {
         self.lines.iter().any(|l| match (&l.msgid, &line.msgid) {
@@ -134,6 +175,19 @@ impl Buffer {
             }
             _ => false,
         })
+    }
+
+    fn drop_hidden(&mut self, words: &[String]) {
+        self.sync_keys();
+        let hidden: Vec<bool> = self.lines.iter().map(|l| hides(words, l)).collect();
+        if !hidden.contains(&true) {
+            return;
+        }
+        let mut at = hidden.iter();
+        self.lines.retain(|_| !at.next().unwrap());
+        let mut at = hidden.iter();
+        self.backlog.keys.retain(|_| !at.next().unwrap());
+        self.rev += 1;
     }
 
     /// Forget what was shown, so that paging starts at the newest line again.
@@ -197,7 +251,63 @@ impl Buffer {
     }
 }
 
+/// Whether a message is not to be shown. Like the log, it hides only what others
+/// wrote in a conversation.
+pub(super) fn hides(words: &[String], l: &Line) -> bool {
+    !l.own && l.is_chat() && l.buffer.is_some() && contains_any(&l.text, words)
+}
+
 impl App {
+    /// Take over `hidden_words` after the settings changed: messages with a new word go
+    /// from the conversations, and those of a word that was taken out come back from the
+    /// log. `tick` does it too, and so does the next message.
+    pub fn apply_hidden_words(&mut self) {
+        if self.hidden == self.config.ui.hidden_words {
+            return;
+        }
+        let words = self.config.ui.hidden_words.clone();
+        let before = std::mem::replace(&mut self.hidden, words);
+        if let Some(store) = &self.store {
+            let _ = store.hide(&self.hidden);
+        }
+        for i in 0..self.buffers.len() {
+            let mut b = self.buffers.remove(i);
+            b.drop_hidden(&self.hidden);
+            self.bring_back(&mut b, &before);
+            self.buffers.insert(i, b);
+            if self.options.count_missed {
+                self.recount(i);
+            }
+        }
+    }
+
+    /// Show the messages that only the words `before` kept out, as far up as is loaded.
+    fn bring_back(&self, buf: &mut Buffer, before: &[String]) {
+        let Some(store) = &self.store else { return };
+        // Without a bound there was nothing in the log yet to load.
+        let start = Position { time_ms: 0, id: 0 };
+        let bound = buf.backlog.bound.unwrap_or(start);
+        let Some(name) = buf.name.clone().filter(|_| !before.is_empty()) else {
+            return;
+        };
+        let net = self.net_name(buf.network);
+        let mut end = None;
+        while let Ok(page) = store.page_before(&net, &name, end, 500) {
+            let Some(first) = page.first() else { return };
+            end = Some(Position::new(first.time, first.id));
+            for s in page {
+                let at = Position::new(s.time, s.id);
+                let line = logged_line(buf, s);
+                if at >= bound && hides(before, &line) {
+                    buf.insert_logged(line, at);
+                }
+            }
+            if end < Some(bound) {
+                return;
+            }
+        }
+    }
+
     /// Bring the next page of the log into `buf`. Returns whether it had any lines.
     pub(super) fn load_history(&self, buf: &mut Buffer) -> bool {
         let Some(store) = &self.store else {
@@ -241,20 +351,8 @@ impl App {
             buf.rev += 1;
             let at = Position::new(s.time, s.id);
             buf.backlog.keys.push_front(key(Some(at)));
-            buf.lines.push_front(Line {
-                network: buf.network,
-                buffer: buf.name.clone(),
-                kind: s.kind,
-                sender: s.sender,
-                sender_host: None,
-                text: s.text,
-                time: s.time,
-                msgid: s.msgid,
-                own: s.own,
-                highlight: s.highlight,
-                history: true,
-                reply_to: s.reply_to,
-            });
+            let line = logged_line(buf, s);
+            buf.lines.push_front(line);
         }
         any
     }

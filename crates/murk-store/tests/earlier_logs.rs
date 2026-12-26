@@ -78,9 +78,11 @@ fn words(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// As they run while no words are hidden, when nothing stands in for the `{}`.
 fn current(sql: &str) {
+    let source = include_str!("../src/lib.rs").replace("{}", "");
     assert!(
-        words(include_str!("../src/lib.rs")).contains(&words(sql)),
+        words(&source).contains(&words(sql)),
         "the store no longer runs: {sql}"
     );
 }

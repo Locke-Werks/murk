@@ -1310,6 +1310,19 @@ pub fn contains_word(hay: &str, word: &str) -> bool {
     })
 }
 
+/// Whether one of `words` stands on its own in a message, whatever the case and the
+/// formatting.
+pub fn contains_any(text: &str, words: &[String]) -> bool {
+    if words.is_empty() {
+        return false;
+    }
+    let text = murk_proto::format::strip(text).to_lowercase();
+    words
+        .iter()
+        .map(|w| w.trim().to_lowercase())
+        .any(|w| !w.is_empty() && contains_word(&text, &w))
+}
+
 fn ctcp_reply(command: &str, args: &str) -> Option<String> {
     let body = match command {
         "VERSION" => format!("Murk {}", env!("CARGO_PKG_VERSION")),

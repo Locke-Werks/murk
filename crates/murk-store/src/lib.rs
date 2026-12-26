@@ -10,8 +10,11 @@ pub use export::Format;
 pub use schema::SCHEMA_VERSION;
 pub use upkeep::{Deleted, Limit, Size};
 
+use murk_core::session::contains_any;
 use murk_core::{Line, LineKind};
+use rusqlite::functions::FunctionFlags;
 use rusqlite::{Connection, OptionalExtension, params};
+use std::cell::Cell;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -82,7 +85,13 @@ impl Position {
 
 pub struct Store {
     conn: Connection,
+    /// Whether `hide` was given words. Without any, no query looks at the text.
+    hiding: Cell<bool>,
 }
+
+/// For the WHERE of a query. Only what others wrote in a conversation is hidden.
+const NOT_HIDDEN: &str = " AND (own = 1 OR buffer = '*server*'
+    OR kind NOT IN ('privmsg', 'notice', 'action') OR NOT has_hidden_word(text))";
 
 fn to_ms(t: SystemTime) -> i64 {
     t.duration_since(UNIX_EPOCH)
@@ -174,7 +183,36 @@ impl Store {
 
     fn init(conn: Connection) -> Result<Store> {
         schema::prepare(&conn)?;
-        Ok(Store { conn })
+        Ok(Store {
+            conn,
+            hiding: Cell::new(false),
+        })
+    }
+
+    /// Leave messages from others with one of these words out of pages, searches,
+    /// mentions and counts from now on. They stay in the log and in exports, and are
+    /// back once the word is not in the list any more.
+    pub fn hide(&self, words: &[String]) -> Result<()> {
+        let words: Vec<String> = words
+            .iter()
+            .filter(|w| !w.trim().is_empty())
+            .cloned()
+            .collect();
+        let hiding = !words.is_empty();
+        self.conn.create_scalar_function(
+            "has_hidden_word",
+            1,
+            FunctionFlags::SQLITE_UTF8
+                | FunctionFlags::SQLITE_DETERMINISTIC
+                | FunctionFlags::SQLITE_DIRECTONLY,
+            move |ctx| Ok(contains_any(ctx.get_raw(0).as_str()?, &words)),
+        )?;
+        self.hiding.set(hiding);
+        Ok(())
+    }
+
+    fn not_hidden(&self) -> &'static str {
+        if self.hiding.get() { NOT_HIDDEN } else { "" }
     }
 
     /// Store a line. Returns `None` when a line with the same msgid is already logged,
@@ -257,8 +295,9 @@ impl Store {
         // The index messages_buffer has these columns in this order.
         let sql = format!(
             "SELECT {COLUMNS} FROM messages
-             WHERE network = ?1 AND buffer = ?2 AND (time_ms, id) < (?3, ?4)
-             ORDER BY time_ms DESC, id DESC LIMIT ?5"
+             WHERE network = ?1 AND buffer = ?2 AND (time_ms, id) < (?3, ?4){}
+             ORDER BY time_ms DESC, id DESC LIMIT ?5",
+            self.not_hidden()
         );
         let before = before.unwrap_or(Position {
             time_ms: i64::MAX,
@@ -284,8 +323,9 @@ impl Store {
     /// Lines that highlighted us, newest first, across every network.
     pub fn mentions(&self, limit: u32) -> Result<Vec<Stored>> {
         let sql = format!(
-            "SELECT {COLUMNS} FROM messages WHERE highlight = 1 AND own = 0
-             ORDER BY time_ms DESC, id DESC LIMIT ?1"
+            "SELECT {COLUMNS} FROM messages WHERE highlight = 1 AND own = 0{}
+             ORDER BY time_ms DESC, id DESC LIMIT ?1",
+            self.not_hidden()
         );
         let mut stmt = self.conn.prepare_cached(&sql)?;
         stmt.query_map(params![limit], row)?.collect()
@@ -308,8 +348,9 @@ impl Store {
             "SELECT {cols} FROM messages_fts f JOIN messages m ON m.id = f.rowid
              WHERE messages_fts MATCH ?1
                AND (?2 IS NULL OR m.network = ?2)
-               AND (?3 IS NULL OR m.buffer = ?3)
-             ORDER BY m.time_ms DESC, m.id DESC LIMIT ?4"
+               AND (?3 IS NULL OR m.buffer = ?3){}
+             ORDER BY m.time_ms DESC, m.id DESC LIMIT ?4",
+            self.not_hidden().replace("(text)", "(m.text)")
         );
         let mut stmt = self.conn.prepare_cached(&sql)?;
         stmt.query_map(
@@ -405,12 +446,15 @@ impl Store {
 
     pub fn unread_count(&self, network: &str, buffer: &str) -> Result<u64> {
         let since = self.read_marker(network, buffer)?.map(to_ms).unwrap_or(0);
-        self.conn.query_row(
+        let sql = format!(
             "SELECT count(*) FROM messages WHERE network = ?1 AND buffer = ?2 AND time_ms > ?3
-               AND own = 0 AND kind IN ('privmsg', 'notice', 'action')",
-            params![network, buffer.to_lowercase(), since],
-            |r| r.get::<_, i64>(0).map(|n| n as u64),
-        )
+               AND own = 0 AND kind IN ('privmsg', 'notice', 'action'){}",
+            self.not_hidden()
+        );
+        self.conn
+            .query_row(&sql, params![network, buffer.to_lowercase(), since], |r| {
+                r.get::<_, i64>(0).map(|n| n as u64)
+            })
     }
 
     /// How many messages others sent after `after`, or at all, and how many of
@@ -421,17 +465,21 @@ impl Store {
         buffer: &str,
         after: Option<SystemTime>,
     ) -> Result<(u32, u32)> {
-        self.conn.query_row(
+        let sql = format!(
             "SELECT count(*), count(*) FILTER (WHERE highlight = 1) FROM messages
              WHERE network = ?1 AND buffer = ?2 AND time_ms > ?3
-               AND own = 0 AND kind IN ('privmsg', 'notice', 'action')",
+               AND own = 0 AND kind IN ('privmsg', 'notice', 'action'){}",
+            self.not_hidden()
+        );
+        self.conn.query_row(
+            &sql,
             params![network, buffer.to_lowercase(), after.map_or(0, to_ms)],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
     }
 
-    /// Time and msgid of the newest message, for asking the server what came
-    /// after it. One dated more than a day ahead is passed over: with a wrong
+    /// Time and msgid of the newest message, hidden or not, for asking the server what
+    /// came after it. One dated more than a day ahead is passed over: with a wrong
     /// clock behind it, nothing would ever come after it.
     pub fn newest_chat(
         &self,
