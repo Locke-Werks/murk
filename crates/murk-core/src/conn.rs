@@ -218,8 +218,9 @@ impl Priority {
 const PENALTY: Duration = Duration::from_millis(2000);
 const BURST: Duration = Duration::from_secs(10);
 /// The part of the burst that background lines leave alone, so that what somebody
-/// writes meanwhile can go out at once.
-const RESERVE: Duration = Duration::from_secs(4);
+/// writes meanwhile can go out at once. One line's worth: more would keep channels
+/// empty for longer after joining.
+const RESERVE: Duration = PENALTY;
 /// While somebody sends a lot, every this many lines one background line gets a turn.
 const TURN: u32 = 5;
 

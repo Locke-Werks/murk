@@ -103,7 +103,7 @@ async fn the_first_message_does_not_wait_for_history() {
             assert!(now <= 2002u128.saturating_sub(after.into()), "{now} ms");
             // The same lines at the same pace, only in another order. What stays
             // free for the person makes the last request later by that much.
-            assert!(all_now <= all_before + 6010, "{all_now} ms");
+            assert!(all_now <= all_before + 4010, "{all_now} ms");
         }
     }
 }
