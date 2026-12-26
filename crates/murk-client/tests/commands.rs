@@ -268,6 +268,8 @@ async fn hidden_messages_are_back_when_the_word_is_taken_out() {
     r.app.config.ui.hidden_words = vec!["Goal".into()];
     r.app.options.count_missed = true;
     let (id, mut s) = r.in_channel().await;
+    // What is said in the millisecond we join does not count as missed.
+    tokio::time::sleep(Duration::from_millis(5)).await;
     for text in ["one", "a GOAL!", "two", "goals", "murk: goal", "three"] {
         s.say(&format!(":bob!b@h PRIVMSG #a :{text}")).await;
     }

@@ -236,7 +236,9 @@ async fn run(
                     {
                         match events.recv().await {
                             Ok(e) => app.handle_event(e),
-                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                catch_up(app, &mut events);
+                            }
                             Err(_) => break,
                         }
                     }
@@ -256,6 +258,7 @@ async fn run(
                     }
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                    catch_up(app, &mut events);
                     app.set_status(format!("UI fell behind, {n} events dropped"));
                 }
                 Err(_) => return Ok(()),
@@ -533,4 +536,17 @@ fn handle_key(app: &mut App, media: &mut media::Media, k: KeyEvent) {
     if edited {
         app.typing_changed();
     }
+}
+
+/// After missing events: handle those that are left, then ask what the others were.
+fn catch_up(app: &mut App, events: &mut tokio::sync::broadcast::Receiver<murk_core::Event>) {
+    use tokio::sync::broadcast::error::TryRecvError;
+    loop {
+        match events.try_recv() {
+            Ok(e) => app.handle_event(e),
+            Err(TryRecvError::Lagged(_)) => {}
+            Err(_) => break,
+        }
+    }
+    app.events_lost();
 }

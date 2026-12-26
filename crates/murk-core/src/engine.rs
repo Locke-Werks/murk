@@ -34,6 +34,7 @@ const LAST_MARGIN: Duration = Duration::from_secs(1);
 
 #[derive(Clone)]
 pub struct Engine {
+    fates: Fates,
     events: broadcast::Sender<Event>,
     networks: Arc<RwLock<HashMap<NetworkId, Handle>>>,
     next_id: Arc<AtomicU32>,
@@ -80,6 +81,38 @@ impl Default for Engine {
     }
 }
 
+/// How many of the last answers about messages are kept, see `Engine::fate`.
+const FATES: usize = 1000;
+
+/// Tells about `Written` and `Unwritten`, and remembers it for a receiver that is too
+/// slow for the channel.
+#[derive(Clone)]
+struct Fates {
+    events: broadcast::Sender<Event>,
+    kept: Arc<Mutex<VecDeque<Event>>>,
+}
+
+fn is_fate_of(ev: &Event, n: NetworkId, message: u64) -> bool {
+    match ev {
+        Event::Written { network, id, .. } => (*network, *id) == (n, message),
+        Event::Unwritten { network, id, .. } => (*network, *id) == (n, Some(message)),
+        _ => false,
+    }
+}
+
+impl Fates {
+    fn tell(&self, ev: Event) {
+        if !matches!(ev, Event::Unwritten { id: None, .. }) {
+            let mut kept = self.kept.lock().unwrap();
+            if kept.len() >= FATES {
+                kept.pop_front();
+            }
+            kept.push_back(ev.clone());
+        }
+        let _ = self.events.send(ev);
+    }
+}
+
 impl Engine {
     /// An engine that opens its own sockets.
     #[cfg(feature = "sockets")]
@@ -91,6 +124,10 @@ impl Engine {
     pub fn with_transport(transport: Arc<dyn Transport>) -> Self {
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
         Engine {
+            fates: Fates {
+                events: events.clone(),
+                kept: Arc::default(),
+            },
             events,
             networks: Arc::default(),
             next_id: Arc::new(AtomicU32::new(1)),
@@ -132,6 +169,7 @@ impl Engine {
             early: Vec::new(),
             shared: state,
             events: self.events.clone(),
+            fates: self.fates.clone(),
             transport: self.transport.clone(),
             backoff: config.pacing.first,
             pacing: config.pacing.clone(),
@@ -153,7 +191,20 @@ impl Engine {
         }
     }
 
+    /// The `Event::Written` or `Event::Unwritten` for a message sent with
+    /// `Command::Typed`, if it came already. For a receiver that missed events.
+    pub fn fate(&self, network: NetworkId, id: u64) -> Option<Event> {
+        let kept = self.fates.kept.lock().unwrap();
+        let mut newest = kept.iter().rev();
+        newest.find(|e| is_fate_of(e, network, id)).cloned()
+    }
+
     pub fn send(&self, network: NetworkId, cmd: Command) -> bool {
+        if let Command::Typed { id, .. } = &cmd {
+            // Sent once more under the same id, so the old answer is not about it.
+            let mut kept = self.fates.kept.lock().unwrap();
+            kept.retain(|e| !is_fate_of(e, network, *id));
+        }
         self.networks
             .read()
             .unwrap()
@@ -327,6 +378,7 @@ struct Runner {
     rx: mpsc::UnboundedReceiver<Msg>,
     /// Commands that arrived while connecting, handled once the stream is open.
     early: Vec<Command>,
+    fates: Fates,
     shared: Arc<RwLock<NetworkState>>,
     events: broadcast::Sender<Event>,
     transport: Arc<dyn Transport>,
@@ -515,6 +567,8 @@ impl Runner {
     }
 
     async fn wait(&mut self, mut until: Until, session: &mut Session) -> Next {
+        // Sent by somebody who could not know yet that there is no connection.
+        let mut unaware = self.rx.len();
         loop {
             *self.retry_at.lock().unwrap() = match until {
                 Until::Time(t) | Until::Penalty(t) => Some(t),
@@ -535,6 +589,8 @@ impl Runner {
                 },
             };
             let Some(msg) = msg else { return Next::Gone };
+            let could_not_know = unaware > 0;
+            unaware = unaware.saturating_sub(1);
             match msg {
                 Msg::Command(cmd @ (Command::Connect | Command::ConnectWithoutAccount)) => {
                     session.visit = false;
@@ -547,7 +603,11 @@ impl Runner {
                     until = Until::Asked;
                 }
                 Msg::Command(cmd) => {
-                    self.give_back(cmd);
+                    if let Some(cmd) = self.give_back(cmd)
+                        && could_not_know
+                    {
+                        self.not_sent(&cmd);
+                    }
                     if matches!(until, Until::Time(_)) {
                         return Next::Go;
                     }
@@ -620,7 +680,9 @@ impl Runner {
                 res = &mut dial => match res {
                     Ok(s) => break s,
                     Err(e) => {
-                        self.early.clear();
+                        for cmd in std::mem::take(&mut self.early) {
+                            self.not_sent(&cmd);
+                        }
                         return ended_by(&e);
                     }
                 },
@@ -655,13 +717,26 @@ impl Runner {
         self.connection(session, stream).await
     }
 
+    /// Tell about a command that is dropped.
+    fn not_sent(&self, cmd: &Command) {
+        if let Some(rest) = name_of(cmd) {
+            let _ = self.events.send(Event::Unwritten {
+                network: self.id,
+                id: None,
+                started: false,
+                torn: None,
+                rest,
+            });
+        }
+    }
+
     /// A message that came while nobody could send it goes back. Other commands are
     /// returned.
     fn give_back(&self, cmd: Command) -> Option<Command> {
         let Command::Typed { id, command } = cmd else {
             return Some(cmd);
         };
-        let _ = self.events.send(Event::Unwritten {
+        self.fates.tell(Event::Unwritten {
             network: self.id,
             id: Some(id),
             started: false,
@@ -677,7 +752,7 @@ impl Runner {
         let mut writer_task = Writer(writer_task);
         let mut ledger = Ledger {
             network: self.id,
-            events: self.events.clone(),
+            fates: self.fates.clone(),
             next: 0,
             lines: VecDeque::new(),
         };
@@ -863,6 +938,13 @@ impl Runner {
                             ask_at = Some(Instant::now() + self.pacing.settle);
                             continue;
                         }
+                        // A server may take its time before it welcomes us, and signing in
+                        // has a limit of its own.
+                        Msg::Control(Control::ReconnectNow { asked: false })
+                            if !session.state.registered =>
+                        {
+                            continue;
+                        }
                         Msg::Control(Control::ReconnectNow { .. }) => {
                             ask_at = Some(Instant::now());
                             continue;
@@ -960,6 +1042,27 @@ fn take_copies(out: &mut Output) -> Vec<Event> {
     copies
 }
 
+/// What to call a command that was not sent. None for what nobody typed.
+fn name_of(cmd: &Command) -> Option<String> {
+    let name = match cmd {
+        Command::Labeled { command, .. } | Command::Typed { command, .. } => {
+            return name_of(command);
+        }
+        Command::Raw(line) => {
+            let line = line.trim_start();
+            return Message::parse(line).ok().map(|m| m.command);
+        }
+        Command::Join { .. } => "JOIN",
+        Command::Part { .. } => "PART",
+        Command::Nick(_) => "NICK",
+        Command::Notice { .. } => "NOTICE",
+        Command::Say { .. } | Command::Reply { .. } => "PRIVMSG",
+        Command::React { .. } => "TAGMSG",
+        _ => return None,
+    };
+    Some(name.to_string())
+}
+
 fn text_of(cmd: &Command) -> String {
     match cmd {
         Command::Labeled { command, .. } | Command::Typed { command, .. } => text_of(command),
@@ -975,6 +1078,8 @@ struct Pending {
     id: Option<u64>,
     first: bool,
     begun: bool,
+    /// How many lines the message has.
+    lines: u32,
     text: String,
     copy: Option<Event>,
 }
@@ -982,7 +1087,7 @@ struct Pending {
 /// What the person sent and the writer has not written yet, in its order.
 struct Ledger {
     network: NetworkId,
-    events: broadcast::Sender<Event>,
+    fates: Fates,
     next: u64,
     lines: VecDeque<Pending>,
 }
@@ -996,6 +1101,7 @@ impl Ledger {
     ) -> Vec<(Message, u64)> {
         let mut copies = copies.into_iter();
         let mut keyed = Vec::new();
+        let lines = sending.len() as u32;
         for (i, m) in sending.into_iter().enumerate() {
             self.next += 1;
             let text = match id {
@@ -1013,6 +1119,7 @@ impl Ledger {
                 id,
                 first: i == 0,
                 begun: false,
+                lines,
                 text,
                 copy: copies.next(),
             });
@@ -1022,7 +1129,7 @@ impl Ledger {
             && let Some(id) = id
         {
             let network = self.network;
-            let _ = self.events.send(Event::Written { network, id });
+            self.fates.tell(Event::Written { network, id, lines });
         }
         keyed
     }
@@ -1042,13 +1149,13 @@ impl Ledger {
         if let Some(Event::Line(mut l)) = done.copy {
             // It may have waited for its turn.
             l.time = SystemTime::now();
-            let _ = self.events.send(Event::Line(l));
+            let _ = self.fates.events.send(Event::Line(l));
         }
         if let Some(id) = done.id
             && !self.lines.iter().any(|l| l.id == done.id)
         {
-            let network = self.network;
-            let _ = self.events.send(Event::Written { network, id });
+            let (network, lines) = (self.network, done.lines);
+            self.fates.tell(Event::Written { network, id, lines });
         }
     }
 
@@ -1066,7 +1173,7 @@ impl Ledger {
             }
             let id = torn.as_ref().or(parts.first()).and_then(|p| p.id);
             let rest: Vec<String> = parts.into_iter().map(|p| p.text).collect();
-            let _ = self.events.send(Event::Unwritten {
+            self.fates.tell(Event::Unwritten {
                 network: self.network,
                 id,
                 started,

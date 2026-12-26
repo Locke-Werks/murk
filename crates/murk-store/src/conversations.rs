@@ -2,8 +2,8 @@
 //! open, and text that has not been sent.
 
 use crate::{Result, Store, from_ms, to_ms};
-use rusqlite::{OptionalExtension, Row, params};
-use std::time::SystemTime;
+use rusqlite::{OptionalExtension, Row, Transaction, TransactionBehavior, params};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GapReason {
@@ -165,11 +165,17 @@ impl Store {
             .collect()
     }
 
-    /// Returns the id it is kept under; the one in `unsent` is ignored.
+    /// Returns the id it is kept under; the one in `unsent` is ignored. Ids are not
+    /// given out again, so that whoever still has one of a removed message does not
+    /// change another.
     pub fn add_unsent(&self, network: &str, unsent: &Unsent) -> Result<i64> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_micros() as i64);
+        self.last_unsent.set(now.max(self.last_unsent.get() + 1));
         self.conn.execute(
-            "INSERT INTO unsent (network, buffer, target, text, action, reply_to, time_ms, held)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO unsent (id, network, buffer, target, text, action, reply_to, time_ms, held)
+             SELECT max(?9, coalesce(max(id), 0) + 1), ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8 FROM unsent",
             params![
                 network,
                 unsent.target.to_lowercase(),
@@ -178,18 +184,35 @@ impl Store {
                 unsent.action,
                 unsent.reply_to,
                 to_ms(unsent.time),
-                held_as(unsent.held, unsent.in_doubt)
+                held_as(unsent.held, unsent.in_doubt),
+                self.last_unsent.get()
             ],
         )?;
-        Ok(self.conn.last_insert_rowid())
+        let id = self.conn.last_insert_rowid();
+        self.last_unsent.set(id);
+        Ok(id)
     }
 
-    pub fn update_unsent(&self, id: i64, text: &str, held: bool, in_doubt: bool) -> Result<()> {
-        self.conn.execute(
+    /// False when it is not there any more.
+    pub fn update_unsent(&self, id: i64, text: &str, held: bool, in_doubt: bool) -> Result<bool> {
+        let n = self.conn.execute(
             "UPDATE unsent SET text = ?2, held = ?3 WHERE id = ?1",
             params![id, text, held_as(held, in_doubt)],
         )?;
-        Ok(())
+        Ok(n > 0)
+    }
+
+    /// `unsent` for the program that is going to send them. Whoever asks after it, also
+    /// from another program, gets them as held and in doubt.
+    pub fn claim_unsent(&self, network: &str) -> Result<Vec<Unsent>> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let found = self.unsent(network)?;
+        tx.execute(
+            "UPDATE unsent SET held = ?2 WHERE network = ?1 AND held = 0",
+            params![network, IN_DOUBT],
+        )?;
+        tx.commit()?;
+        Ok(found)
     }
 
     pub fn remove_unsent(&self, id: i64) -> Result<()> {

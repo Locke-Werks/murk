@@ -20,7 +20,8 @@ pub struct Options {
     pub quiet_outbox: bool,
     /// Keep waiting messages and drafts in the log at any time, for programs that
     /// may be stopped without notice. That includes messages on their way out, which
-    /// come back as ones that may have arrived. Messages still waiting when the
+    /// come back as ones that may have arrived. Only for a program that has the log to
+    /// itself, as another one would send what waits here too. Messages still waiting when the
     /// program is closed are kept in any case.
     pub keep_unsent: bool,
     /// Keep in the log which conversations are open, for `App::restore`.

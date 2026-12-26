@@ -40,6 +40,8 @@ pub struct Queued {
     pub private: bool,
     /// Its row in the log, with `Options::keep_unsent`.
     stored: Option<i64>,
+    /// Its place among the waiting ones, the id of what was typed.
+    order: u64,
     /// Typed before the program was last started.
     earlier: bool,
 }
@@ -70,6 +72,17 @@ pub(super) struct Sent {
     ticks: u8,
     at: SystemTime,
     delivery: Delivery,
+    /// How many lines it was sent as. Each of them may be refused.
+    lines: u32,
+}
+
+/// Refusals still to come for the other lines of a message that is back already.
+#[derive(Debug)]
+pub(super) struct MoreRefusals {
+    network: NetworkId,
+    target: String,
+    lines: u32,
+    since: SystemTime,
 }
 
 impl Sent {
@@ -104,7 +117,15 @@ const SERVICES: [&str; 18] = [
     "x",
 ];
 /// What services take besides the words `mentions_login` knows.
-const SHORT_LOGINS: [&str; 5] = ["id", "resetpass", "setpass", "sidentify", "sregister"];
+const SHORT_LOGINS: [&str; 7] = [
+    "drop",
+    "group",
+    "id",
+    "resetpass",
+    "setpass",
+    "sidentify",
+    "sregister",
+];
 
 /// What `/ctcp` sends is framed in characters that cannot be shown.
 fn readable(text: &str) -> Cow<'_, str> {
@@ -202,6 +223,7 @@ impl App {
             in_doubt: false,
             refused: None,
             stored: None,
+            order: id,
             earlier: false,
         };
         self.dispatch(message, track);
@@ -297,9 +319,11 @@ impl App {
             return;
         }
         let Some(store) = &self.store else { return };
-        if let Some(row) = q.stored {
-            let _ = store.update_unsent(row, &q.text, held, in_doubt);
-        } else {
+        // Another program that shares the log may have removed it.
+        let there = q
+            .stored
+            .is_some_and(|row| store.update_unsent(row, &q.text, held, in_doubt) != Ok(false));
+        if !there {
             let row = Unsent {
                 id: 0,
                 target: q.target.clone(),
@@ -353,17 +377,35 @@ impl App {
 
     /// Put back what was on its way, in the order it was typed.
     fn put_back(&mut self, q: Queued) {
-        let id = q.id;
+        let order = q.order;
         self.enqueue(q);
-        if let Some(at) = self.outbox.iter().position(|o| o.id > id) {
+        if let Some(at) = self.outbox.iter().position(|o| o.order > order) {
             self.outbox[at..].rotate_right(1);
         }
     }
 
-    pub(super) fn written(&mut self, network: NetworkId, id: u64) {
+    /// Call this when the receiver of the engine's events reports that it missed some,
+    /// after handling the ones it still had. Finds out what became of messages that
+    /// were on their way.
+    pub fn events_lost(&mut self) {
+        let open: Vec<_> = self
+            .sent
+            .iter()
+            .filter(|s| !s.written)
+            .map(|s| (s.message.network, s.message.id))
+            .collect();
+        for (network, id) in open {
+            if let Some(ev) = self.engine.fate(network, id) {
+                self.handle_event(ev);
+            }
+        }
+    }
+
+    pub(super) fn written(&mut self, network: NetworkId, id: u64, lines: u32) {
         let mine = |s: &&mut Sent| s.is_for(network) && s.message.id == id;
         if let Some(s) = self.sent.iter_mut().find(mine) {
             s.written = true;
+            s.lines = lines;
             s.at = SystemTime::now();
             if !s.confirms {
                 let mut done = s.message.clone();
@@ -455,7 +497,10 @@ impl App {
     /// What waited for this network when the program last ran.
     pub(super) fn load_unsent(&mut self, network: NetworkId) {
         let Some(store) = &self.store else { return };
-        let mut kept = store.unsent(&self.net_name(network)).unwrap_or_default();
+        // Another program with this log must not send them as well.
+        let mut kept = store
+            .claim_unsent(&self.net_name(network))
+            .unwrap_or_default();
         kept.sort_by_key(|u| u.time);
         for u in kept {
             self.next_queued += 1;
@@ -483,6 +528,7 @@ impl App {
                 in_doubt: u.in_doubt,
                 refused: None,
                 stored: Some(u.id),
+                order: self.next_queued,
                 earlier: true,
             };
             if private {
@@ -492,6 +538,9 @@ impl App {
             }
             if q.expired && !self.options.quiet_outbox {
                 self.forget_stored(&mut q);
+            }
+            if !q.expired && self.options.keep_unsent {
+                self.keep(&mut q, false, false);
             }
             self.outbox.push(q);
         }
@@ -535,6 +584,9 @@ impl App {
             self.engine.send(network, cmd);
             return;
         }
+        // A refusal from now on may be about this one.
+        self.more_refusals
+            .retain(|m| m.network != network || !m.target.eq_ignore_ascii_case(&q.target));
         // Until it is written, a program that is killed leaves it in the log as a
         // message that may have arrived.
         if self.options.keep_unsent || q.stored.is_some() {
@@ -570,6 +622,7 @@ impl App {
             ticks: 0,
             at: SystemTime::now(),
             delivery: Delivery::Sent,
+            lines: 1,
         });
     }
 
@@ -590,6 +643,18 @@ impl App {
         name: Option<&str>,
         refusal: Refusal,
     ) {
+        if name.is_none() {
+            self.more_refusals
+                .retain(|m| m.lines > 0 && m.since.elapsed().is_ok_and(|d| d < JUST_NOW));
+            let more = self
+                .more_refusals
+                .iter_mut()
+                .find(|m| m.network == network && m.target.eq_ignore_ascii_case(target));
+            if let Some(m) = more {
+                m.lines -= 1;
+                return;
+            }
+        }
         let at = self.sent.iter().rposition(|s| {
             s.tracked
                 && s.message.network == network
@@ -604,7 +669,16 @@ impl App {
                 }
         });
         if let Some(i) = at {
-            let mut q = self.sent.remove(i).message;
+            let sent = self.sent.remove(i);
+            let mut q = sent.message;
+            if name.is_none() && sent.lines > 1 {
+                self.more_refusals.push(MoreRefusals {
+                    network,
+                    target: q.target.clone(),
+                    lines: sent.lines - 1,
+                    since: SystemTime::now(),
+                });
+            }
             q.expired = true;
             q.refused = Some(refusal);
             self.enqueue(q);
@@ -708,6 +782,8 @@ impl App {
             q.expired = false;
             q.in_doubt = false;
             q.refused = None;
+            self.next_queued += 1;
+            q.order = self.next_queued;
             self.dispatch(q, self.options.quiet_outbox);
         }
     }
@@ -727,12 +803,18 @@ impl App {
         q.private = private;
         q.expired = private || q.expired && q.refused.is_some();
         q.in_doubt = false;
-        let (network, stored, held) = (q.network, q.stored, q.expired);
-        if let (Some(store), Some(row)) = (&self.store, stored) {
-            let _ = match private {
-                true => store.remove_unsent(row),
-                false => store.update_unsent(row, text, held, false),
-            };
+        let network = q.network;
+        let mut now = q.clone();
+        match private {
+            true => self.forget_stored(&mut now),
+            false if self.options.keep_unsent || now.stored.is_some() => {
+                let held = now.expired;
+                self.keep(&mut now, held, false);
+            }
+            false => {}
+        }
+        if let Some(q) = self.outbox.iter_mut().find(|q| q.id == id) {
+            q.stored = now.stored;
         }
         if self.registered(network) {
             self.flush_outbox(network, None);

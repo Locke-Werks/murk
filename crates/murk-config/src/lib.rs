@@ -326,12 +326,18 @@ pub struct LogSettings {
 }
 
 impl LogSettings {
+    /// What applies to a network. A limit of 0 is none, or it would empty the log.
     pub fn limit_for(&self, network: &str) -> LogLimit {
         let own = |(n, _): &(&String, &LogLimit)| n.eq_ignore_ascii_case(network);
-        self.network
+        let set = self
+            .network
             .iter()
             .find(own)
-            .map_or(self.limit, |(_, l)| *l)
+            .map_or(self.limit, |(_, l)| *l);
+        LogLimit {
+            max_days: set.max_days.filter(|n| *n > 0),
+            max_mb: set.max_mb.filter(|n| *n > 0),
+        }
     }
 }
 
@@ -996,5 +1002,16 @@ j = "/join $1"
         assert!(!c.update.check);
         assert_eq!(c.update.skip.as_deref(), Some("0.4.0"));
         assert_eq!(c.update.last_check, None);
+    }
+
+    #[test]
+    fn a_limit_of_zero_is_none() {
+        let set: LogSettings = toml::from_str(
+            "[limit]\nmax_days = 0\nmax_mb = 5\n[network.Own]\nmax_days = 7\nmax_mb = 0",
+        )
+        .unwrap();
+        let of = |n| (set.limit_for(n).max_days, set.limit_for(n).max_mb);
+        assert_eq!(of("any"), (None, Some(5)));
+        assert_eq!(of("own"), (Some(7), None));
     }
 }

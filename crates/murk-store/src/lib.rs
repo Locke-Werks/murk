@@ -87,6 +87,8 @@ pub struct Store {
     conn: Connection,
     /// Whether `hide` was given words. Without any, no query looks at the text.
     hiding: Cell<bool>,
+    /// The last id given to an unsent message.
+    last_unsent: Cell<i64>,
 }
 
 /// For the WHERE of a query. Only what others wrote in a conversation is hidden.
@@ -186,6 +188,7 @@ impl Store {
         Ok(Store {
             conn,
             hiding: Cell::new(false),
+            last_unsent: Cell::new(0),
         })
     }
 

@@ -367,6 +367,7 @@ pub struct App {
     raw_log: Option<std::fs::File>,
     /// The hidden words that what is loaded was chosen by.
     hidden: Vec<String>,
+    more_refusals: Vec<outbox::MoreRefusals>,
     /// Channels the user asked to join, focused when the join lands.
     pending_focus: Vec<(NetworkId, String)>,
     /// Lua scripts from the config directory's `scripts` folder.
@@ -403,6 +404,7 @@ impl App {
         }
         App {
             hidden,
+            more_refusals: Vec::new(),
             host: Host::default(),
             options: Options::default(),
             sent: Vec::new(),
@@ -909,7 +911,7 @@ impl App {
                 label,
                 refusal,
             } => self.send_refused(network, &target, label.as_deref(), refusal),
-            Event::Written { network, id } => self.written(network, id),
+            Event::Written { network, id, lines } => self.written(network, id, lines),
             Event::Unwritten {
                 network,
                 id,
@@ -1200,6 +1202,15 @@ impl App {
             text: NOT_LOGGED.to_string(),
             ..line.clone()
         });
+        // From an answer that was on its way when the conversation was deleted.
+        if line.history
+            && self
+                .find(line.network, line.buffer.as_deref())
+                .and_then(|i| self.buffers[i].deleted())
+                .is_some_and(|t| line.time <= t)
+        {
+            return;
+        }
         let to_log = masked.as_ref().unwrap_or(&line);
         // Already logged means a replay of something we have seen.
         self.adding = match self.store.as_ref().map(|s| s.insert(&net, to_log)) {

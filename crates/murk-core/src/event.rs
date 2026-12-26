@@ -114,6 +114,8 @@ pub enum Event {
     Written {
         network: NetworkId,
         id: u64,
+        /// How many lines it took.
+        lines: u32,
     },
     /// The connection ended first. Comes before the event that says so, in the order
     /// the messages were sent.

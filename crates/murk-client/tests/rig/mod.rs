@@ -138,6 +138,11 @@ impl Rig {
         }
     }
 
+    /// Lose every event that is already waiting.
+    pub fn miss(&mut self) {
+        self.events = self.app.engine.subscribe();
+    }
+
     /// How many bytes the next connections take before the server reads them.
     pub fn room(&self, bytes: usize) {
         self.room.store(bytes, Ordering::SeqCst);

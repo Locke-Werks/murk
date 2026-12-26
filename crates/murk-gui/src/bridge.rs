@@ -638,19 +638,32 @@ impl qobject::Controller {
         let rt = crate::runtime();
         std::thread::spawn(move || {
             rt.block_on(async move {
-                use tokio::sync::broadcast::error::RecvError;
+                use tokio::sync::broadcast::error::{RecvError, TryRecvError};
                 loop {
-                    let first = match events.recv().await {
-                        Ok(e) => e,
-                        Err(RecvError::Lagged(_)) => continue,
+                    let mut lost = false;
+                    let mut batch = match events.recv().await {
+                        Ok(e) => vec![e],
+                        Err(RecvError::Lagged(_)) => {
+                            lost = true;
+                            Vec::new()
+                        }
                         Err(RecvError::Closed) => return,
                     };
-                    let mut batch = vec![first];
                     tokio::time::sleep(std::time::Duration::from_millis(15)).await;
-                    while let Ok(e) = events.try_recv() {
-                        batch.push(e);
+                    loop {
+                        match events.try_recv() {
+                            Ok(e) => batch.push(e),
+                            Err(TryRecvError::Lagged(_)) => lost = true,
+                            Err(_) => break,
+                        }
                     }
-                    if qt.queue(move |mut c| c.as_mut().apply(batch)).is_err() {
+                    let apply = move |mut c: Pin<&mut qobject::Controller>| {
+                        c.as_mut().apply(batch);
+                        if lost && let Some(a) = c.as_mut().app_mut() {
+                            a.events_lost();
+                        }
+                    };
+                    if qt.queue(apply).is_err() {
                         return;
                     }
                 }
