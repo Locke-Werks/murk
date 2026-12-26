@@ -38,11 +38,19 @@ fn main() {
     let mut files: Vec<QmlFile> = COMPONENTS.iter().map(|f| QmlFile::from(*f)).collect();
     files.push(QmlFile::from("qml/Theme.qml").singleton(true));
     files.push(QmlFile::from("qml/Core.qml").singleton(true));
-    CxxQtBuilder::new_qml_module(QmlModule::new("Murk").qml_files(files))
+    let builder = CxxQtBuilder::new_qml_module(QmlModule::new("Murk").qml_files(files))
         .qt_module("Quick")
         .qt_module("QuickControls2")
-        .files(["src/bridge.rs"])
-        .build();
+        .files(["src/bridge.rs"]);
+    // qmlcachegen writes the QML's strings into C++ as UTF-8. MSVC reads a file without
+    // a byte order mark in the system code page, which garbles every sign beyond ASCII.
+    // SAFETY: only adds a compiler flag.
+    let builder = unsafe {
+        builder.cc_builder(|cc| {
+            cc.flag_if_supported("/utf-8");
+        })
+    };
+    builder.build();
     windows_resources("Murk desktop client", "murk-gui");
 }
 /// Icon and version resource. The .rc is a template so the version comes from Cargo.

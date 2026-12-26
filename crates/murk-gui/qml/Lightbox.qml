@@ -3,9 +3,9 @@ import QtQuick.Controls.Basic
 import QtMultimedia
 import Murk
 
-// Full-window viewer for images and video. Wheel zooms around the pointer, drag
-// pans, double-click flips between fit and actual size. Esc, the close button or
-// a click on the backdrop dismisses it.
+// Viewer for images and video, over all of the window but its title bar. Wheel
+// zooms around the pointer, drag pans, double-click flips between fit and actual
+// size. Esc, the close button or a click on the backdrop dismisses it.
 Popup {
     id: root
     property string url: ""
@@ -23,24 +23,26 @@ Popup {
         open()
     }
 
+    // Height of the title bar, which stays in reach above the viewer.
+    property real titleHeight: 0
+
     parent: Overlay.overlay
     x: 0
-    y: 0
+    y: titleHeight
     width: parent ? parent.width : 0
-    height: parent ? parent.height : 0
-    modal: true
+    height: parent ? parent.height - titleHeight : 0
+    // Not modal: that would block the title bar as well. Main disables what lies underneath.
+    modal: false
     focus: true
     padding: 0
     closePolicy: Popup.CloseOnEscape
-    onAboutToHide: { modal = false; player.stop() }
-    onAboutToShow: modal = true
+    onAboutToHide: player.stop()
     onOpened: { fit(); if (kind === "movie") player.play() }
 
     enter: Transition { NumberAnimation { property: "opacity"; from: 0; to: 1; duration: Theme.med } }
     exit: Transition { NumberAnimation { property: "opacity"; from: 1; to: 0; duration: Theme.fast } }
 
     background: Rectangle { color: Qt.rgba(0, 0, 0, 0.88) }
-    Overlay.modal: Item {}
 
     readonly property string fileName: decodeURIComponent(url.split(/[?#]/)[0].split("/").pop())
 

@@ -129,6 +129,9 @@ ApplicationWindow {
         anchors.fill: parent
         anchors.topMargin: titleBar.height
         spacing: 0
+        // Tap handlers hear a click through a popup, so a click in the viewer would
+        // also press whatever lies under it.
+        enabled: !lightbox.visible
 
         Sidebar {
             Layout.fillHeight: true
@@ -287,7 +290,12 @@ ApplicationWindow {
     Shortcut { sequence: "Ctrl+J"; onActivated: browser.open() }
     CheatSheet { id: cheats; parent: Overlay.overlay }
     Shortcut { sequences: ["Ctrl+/", "F1"]; onActivated: cheats.open() }
-    Lightbox { id: lightbox }
+    Lightbox {
+        id: lightbox
+        titleHeight: titleBar.height
+        // Disabled underneath, the composer cannot get the focus back by itself.
+        onClosed: Qt.callLater(chat.composer.focusInput)
+    }
     Connections {
         target: Core
         function onMediaRequested(url, kind, image) { lightbox.show(url, kind, image) }
