@@ -369,3 +369,172 @@ async fn two_downloads_of_one_name_get_a_file_each() {
     }
     assert_ne!(to[0], to[1]);
 }
+
+/// Bob offers `name` passively, and we accept. Returns the transfer and where
+/// it is to be saved.
+async fn accept_passive(
+    r: &mut Rig,
+    s: &mut Server,
+    dir: &Dir,
+    name: &str,
+    size: usize,
+    token: u32,
+) -> (u32, PathBuf) {
+    let offer = format!("SEND {name} {HOME} 0 {size} {token}");
+    says(r, s, "bob", &offer).await;
+    let id = r.app.transfers.list.last().unwrap().id;
+    let engine = r.app.engine.clone();
+    let to = r.app.transfers.accept(id, &dir.0, &engine).unwrap();
+    (id, to)
+}
+
+fn failed(t: &Transfer) -> bool {
+    matches!(t.state, State::Failed(_))
+}
+
+/// Connect to `port` from 127.0.0.2. macOS has only 127.0.0.1 unless told.
+#[cfg(not(target_os = "macos"))]
+async fn stranger(port: u16) -> TcpStream {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind(([127, 0, 0, 2], 0).into()).unwrap();
+    socket.connect(([127, 0, 0, 1], port).into()).await.unwrap()
+}
+
+#[cfg(not(target_os = "macos"))]
+#[tokio::test]
+async fn a_stranger_who_calls_first_is_not_the_sender() {
+    let dir = Dir::new("stranger");
+    let body = data(5000);
+    let mut r = Rig::new();
+    let (_, mut s) = r.in_channel().await;
+    let (id, to) = accept_passive(&mut r, &mut s, &dir, "a.bin", body.len(), 7).await;
+    let port = sent_offer(&mut s).await.port;
+
+    let mut c = stranger(port).await;
+    let _ = c.write_all(&[0xee; 5000]).await;
+    closed(&mut c).await;
+    r.app.transfers.poll();
+    let t = transfer(&r, id);
+    assert!(!t.connected && t.state == State::Active, "{:?}", t.state);
+    assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 0);
+
+    let mut c = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+        .await
+        .unwrap();
+    c.write_all(&body).await.unwrap();
+    until(&mut r, id, |t| t.state == State::Done).await;
+    assert_eq!(std::fs::read(to).unwrap(), body);
+}
+
+#[cfg(not(target_os = "macos"))]
+#[tokio::test]
+async fn a_wait_that_only_strangers_answered_says_so() {
+    let dir = Dir::new("strangers");
+    let mut r = Rig::new();
+    let (_, mut s) = r.in_channel().await;
+    r.app.transfers.timeouts.accept = Duration::from_millis(500);
+    let (id, _) = accept_passive(&mut r, &mut s, &dir, "a.bin", 9, 7).await;
+    let port = sent_offer(&mut s).await.port;
+    let mut c = stranger(port).await;
+    closed(&mut c).await;
+    until(&mut r, id, |t| t.finished()).await;
+    let State::Failed(why) = &transfer(&r, id).state else {
+        panic!("not failed");
+    };
+    assert!(why.contains("another address"), "{why}");
+    // Somebody got through, so being out of reach was not the trouble.
+    assert_eq!(transfer(&r, id).unreachable, None);
+}
+
+#[tokio::test]
+async fn a_restarted_download_does_not_write_through_a_link() {
+    let dir = Dir::new("restart-link");
+    let body = data(500);
+    dir.file("a.bin.part", &body[..100]);
+    let (gone, at) = (dir.0.join("gone"), dir.0.join("a (1).bin.part"));
+    #[cfg(unix)]
+    let made = std::os::unix::fs::symlink(&gone, at);
+    #[cfg(windows)]
+    let made = std::os::windows::fs::symlink_file(&gone, at);
+    if let Err(e) = made {
+        return eprintln!("skipped, no link: {e}");
+    }
+    let mut r = Rig::new();
+    let (_, mut s) = r.in_channel().await;
+    r.app.transfers.timeouts.resume = SHORT;
+    let (id, _) = accept_passive(&mut r, &mut s, &dir, "a.bin", 500, 7).await;
+    assert!(dcc(&mut s).await.starts_with("RESUME"));
+    let port = sent_offer(&mut s).await.port;
+    until(&mut r, id, |t| {
+        t.path.as_deref() != Some(&dir.0.join("a.bin"))
+    })
+    .await;
+    assert_eq!(transfer(&r, id).path, Some(dir.0.join("a (2).bin")));
+    let mut c = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+        .await
+        .unwrap();
+    c.write_all(&body).await.unwrap();
+    until(&mut r, id, |t| t.state == State::Done).await;
+    assert!(!gone.exists());
+    assert_eq!(std::fs::read(dir.0.join("a (2).bin")).unwrap(), body);
+}
+
+#[tokio::test]
+async fn a_restarted_download_avoids_names_given_out_since() {
+    let dir = Dir::new("restart-name");
+    dir.file("a.bin.part", &data(100));
+    let mut r = Rig::new();
+    let (_, mut s) = r.in_channel().await;
+    r.app.transfers.timeouts.resume = SHORT;
+    let (first, whole) = accept_passive(&mut r, &mut s, &dir, "a.bin", 500, 1).await;
+    let (_, second) = accept_passive(&mut r, &mut s, &dir, "a.bin", 500, 2).await;
+    assert_eq!(second, dir.0.join("a (1).bin"));
+    until(&mut r, first, |t| t.path.as_ref() != Some(&whole)).await;
+    assert_ne!(transfer(&r, first).path, Some(second));
+}
+
+#[tokio::test]
+async fn another_spelling_does_not_resume_into_a_running_download() {
+    let dir = Dir::new("spelling");
+    dir.file("a.bin.part", &data(100));
+    let mut r = Rig::new();
+    let (_, mut s) = r.in_channel().await;
+    let (first, _) = accept_passive(&mut r, &mut s, &dir, "a.bin", 500, 1).await;
+    // Accepting it once more is refused, and must not give its path away.
+    let engine = r.app.engine.clone();
+    assert!(r.app.transfers.accept(first, &dir.0, &engine).is_err());
+    let (_, to) = accept_passive(&mut r, &mut s, &dir, "A.BIN", 500, 2).await;
+    assert_eq!(to, dir.0.join("A (1).BIN"));
+}
+
+#[tokio::test]
+async fn a_download_is_never_saved_as_a_partial() {
+    let dir = Dir::new("part-name");
+    let mut r = Rig::new();
+    let (_, mut s) = r.in_channel().await;
+    for (token, name) in [(1, "a.bin.part"), (2, "b.PART")] {
+        let (_, to) = accept_passive(&mut r, &mut s, &dir, name, 9, token).await;
+        let to = to.to_string_lossy().to_lowercase();
+        assert!(!to.ends_with(".part"), "{to}");
+    }
+}
+
+#[tokio::test]
+async fn a_sender_that_starts_over_does_not_cost_us_the_partial() {
+    let dir = Dir::new("accept-zero");
+    let body = data(500);
+    let part = dir.file("a.bin.part", &body[..100]);
+    let mut r = Rig::new();
+    let (_, mut s) = r.in_channel().await;
+    let (id, _) = accept_passive(&mut r, &mut s, &dir, "a.bin", 500, 7).await;
+    assert_eq!(dcc(&mut s).await, "RESUME a.bin 0 100 7");
+    says(&mut r, &mut s, "bob", "ACCEPT a.bin 0 0 7").await;
+    let port = sent_offer(&mut s).await.port;
+    let mut c = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+        .await
+        .unwrap();
+    c.write_all(&[9; 10]).await.unwrap();
+    drop(c);
+    until(&mut r, id, failed).await;
+    assert_eq!(std::fs::read(part).unwrap(), body[..100]);
+}

@@ -7,11 +7,10 @@ use murk_dcc::{TcpListener, TcpStream};
 use murk_proto::dcc::{DccControl, DccControlKind, DccKind, DccOffer};
 use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasher, Hasher};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 use tokio::task::AbortHandle;
@@ -103,6 +102,8 @@ pub struct Transfer {
     /// Bytes done at recent moments, oldest first.
     samples: VecDeque<(Instant, u64)>,
     offer: Option<DccOffer>,
+    /// Where the sender of an offer is known to be.
+    known: Vec<IpAddr>,
     sending: Option<Arc<Outgoing>>,
 }
 
@@ -141,12 +142,7 @@ impl Transfer {
             && path
                 .file_name()
                 .is_some_and(|n| n == self.filename.as_str())
-            && resume_point(
-                file_len(path),
-                file_len(&murk_dcc::part_path(path)),
-                self.size,
-            )
-            .is_some()
+            && resume_from(path, self.size).is_some()
     }
 
     /// Whether [`Transfers::retry`] applies: a send that failed or was cancelled.
@@ -176,20 +172,120 @@ impl From<std::io::Error> for Failure {
     }
 }
 
-/// Wait on `listener` for the peer we told to connect to it.
-async fn await_peer(listener: TcpListener, within: Duration) -> Result<TcpStream, Failure> {
-    murk_dcc::accept_within(listener, within)
-        .await
-        .map_err(|e| {
-            if e.kind() != std::io::ErrorKind::TimedOut {
-                return e.into();
-            }
-            Failure {
-                text: "nobody connected to us: this machine is probably not reachable from outside"
+/// Whether `ip` can only be one machine, wherever it is seen from.
+fn is_public(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(ip) => {
+            let [a, b, c, _] = ip.octets();
+            !(ip.is_private()
+                || ip.is_loopback()
+                || ip.is_link_local()
+                || ip.is_documentation()
+                || a == 0
+                || a >= 224
+                // Shared by the customers of a provider, and by some VPNs.
+                || (a == 100 && b & 0xc0 == 64)
+                // Protocol assignments and benchmarks.
+                || (a, b, c) == (192, 0, 0)
+                || (a == 198 && b & 0xfe == 18))
+        }
+        IpAddr::V6(ip) => {
+            // Only 2000::/3 is given out, and 2001:db8::/32 is for examples.
+            let s = ip.segments();
+            s[0] & 0xe000 == 0x2000 && (s[0], s[1]) != (0x2001, 0xdb8)
+        }
+    }
+}
+
+/// Whether a caller may be the sender whose offer we answered, going by the
+/// addresses `known` of them. A public one settles it, for callers of its own
+/// kind: somebody on IRC over IPv6 still calls us over IPv4. Private ones say
+/// that the sender is behind NAT, so any public address may be theirs, but
+/// another private one belongs to somebody on a network of ours.
+fn may_be_sender(caller: IpAddr, known: &[IpAddr]) -> bool {
+    let caller = caller.to_canonical();
+    let mut known = known.iter().map(|k| k.to_canonical());
+    let settles = |k: IpAddr| is_public(k) && k.is_ipv4() == caller.is_ipv4();
+    known.clone().any(|k| k == caller) || (is_public(caller) && !known.any(settles))
+}
+
+/// Wait on `listener` for the peer we told to connect to it. `known` is where
+/// they are, as for [`may_be_sender`]; `None` lets anyone in.
+async fn await_peer(
+    listener: TcpListener,
+    within: Duration,
+    known: Option<Vec<IpAddr>>,
+) -> Result<TcpStream, Failure> {
+    let mut refused = false;
+    let admit = |from: SocketAddr| {
+        let ok = known.as_ref().is_none_or(|k| may_be_sender(from.ip(), k));
+        refused |= !ok;
+        ok
+    };
+    let got = murk_dcc::accept_where(listener, within, admit).await;
+    got.map_err(|e| {
+        if e.kind() != std::io::ErrorKind::TimedOut {
+            return e.into();
+        }
+        if refused {
+            // Somebody did reach us, so that is not what went wrong.
+            return Failure {
+                text: "the sender did not connect to us: a call came from another address than \
+                       the offer's and was refused"
                     .into(),
-                unreachable: Some(Unreachable::Us),
-            }
-        })
+                unreachable: None,
+            };
+        }
+        Failure {
+            text: "nobody connected to us: this machine is probably not reachable from outside"
+                .into(),
+            unreachable: Some(Unreachable::Us),
+        }
+    })
+}
+
+/// Where running downloads save, by transfer.
+type Paths = Arc<Mutex<HashMap<u32, PathBuf>>>;
+
+/// Keeps other downloads off a path for as long as the task writing there
+/// lives, which after a cancel can be a moment longer than its transfer.
+struct Held {
+    paths: Paths,
+    id: u32,
+}
+
+impl Held {
+    /// Choose a path for `name` that no other download has, and hold it. Both
+    /// under one lock, so that two downloads cannot choose the same.
+    fn fresh(&self, dir: &Path, name: &str) -> PathBuf {
+        let mut paths = self.paths.lock().unwrap();
+        let taken: Vec<PathBuf> = paths
+            .iter()
+            .filter(|(id, _)| **id != self.id)
+            .map(|(_, p)| p.clone())
+            .collect();
+        let path = murk_dcc::unique_path_except(dir, name, &taken);
+        paths.insert(self.id, path.clone());
+        path
+    }
+
+    /// Hold `path` itself. False when another download has it.
+    fn exactly(&self, path: &Path) -> bool {
+        let mut paths = self.paths.lock().unwrap();
+        let free = !paths
+            .iter()
+            .any(|(id, p)| *id != self.id && murk_dcc::paths_clash(p, path));
+        if free {
+            paths.insert(self.id, path.to_path_buf());
+        }
+        free
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.paths.lock().unwrap().remove(&self.id);
+    }
 }
 
 async fn reach_peer(addr: SocketAddr, within: Duration) -> Result<TcpStream, Failure> {
@@ -230,6 +326,7 @@ pub struct Transfers {
     /// Passive offers of ours that wait to hear where to connect.
     answers: HashMap<u32, oneshot::Sender<SocketAddr>>,
     running: HashMap<u32, AbortHandle>,
+    saving: Paths,
     /// Bumped on any change, so views can skip identical redraws.
     pub rev: u64,
     /// Offer our files passively: the peer listens and we connect to them. For
@@ -251,6 +348,7 @@ impl Default for Transfers {
             resumes: HashMap::new(),
             answers: HashMap::new(),
             running: HashMap::new(),
+            saving: Paths::default(),
             rev: 0,
             passive: false,
             timeouts: Timeouts::default(),
@@ -295,11 +393,33 @@ fn resume_point(whole: Option<u64>, part: Option<u64>, size: Option<u64>) -> Opt
     }
 }
 
-fn file_len(p: &Path) -> Option<u64> {
-    std::fs::metadata(p)
-        .ok()
-        .filter(|m| m.is_file())
-        .map(|m| m.len())
+/// [`resume_point`] for a download to `whole`, from what is on the disk. Links
+/// are not followed: a partial that is one is not ours, and a final name that
+/// is one is taken.
+fn resume_from(whole: &Path, size: Option<u64>) -> Option<(u64, bool)> {
+    let whole_len = match std::fs::symlink_metadata(whole) {
+        Ok(m) => Some(m.len()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return None,
+    };
+    let part = std::fs::symlink_metadata(murk_dcc::part_path(whole)).ok()?;
+    resume_point(whole_len, part.is_file().then_some(part.len()), size)
+}
+
+/// The name an offered file is saved under. Not one ending in `.part`: once
+/// received it would pass for our partial of another file, and the next offer
+/// of that file would write into it.
+fn saved_name(offered: &str) -> String {
+    let name = murk_proto::dcc::safe_filename(offered);
+    // Windows drops these from the end of a name.
+    let name = name.trim_end_matches(['.', ' ']);
+    let stem = name.len().saturating_sub(".part".len());
+    match name.get(stem..) {
+        Some(end) if end.eq_ignore_ascii_case(".part") => {
+            format!("{}_{}", &name[..stem], &end[1..])
+        }
+        _ => name.to_string(),
+    }
 }
 
 /// Whether a RESUME or ACCEPT names this transfer: by token when passive
@@ -400,6 +520,19 @@ impl Transfers {
         from: &str,
         offer: DccOffer,
     ) -> Result<u32, String> {
+        self.offered_from(network, from, None, offer)
+    }
+
+    /// Like [`Transfers::offered`], with the sender's IRC host, alone or as
+    /// `user@host`. When that is an address, it helps to tell the sender of a
+    /// passive offer from a stranger who connects first.
+    pub fn offered_from(
+        &mut self,
+        network: NetworkId,
+        from: &str,
+        host: Option<&str>,
+        offer: DccOffer,
+    ) -> Result<u32, String> {
         if offer.kind == DccKind::Chat {
             return Err(format!(
                 "{from} offered a DCC chat, which Murk does not support yet"
@@ -410,11 +543,13 @@ impl Transfers {
         }
         let id = self.next;
         self.next += 1;
+        let host = host.and_then(|h| h.rsplit('@').next()?.parse().ok());
         Ok(self.push(Transfer {
             id,
             network,
             peer: from.to_string(),
-            filename: murk_proto::dcc::safe_filename(&offer.filename),
+            known: host.into_iter().chain([offer.ip]).collect(),
+            filename: saved_name(&offer.filename),
             size: offer.size,
             done: 0,
             state: State::Offered,
@@ -436,32 +571,29 @@ impl Transfers {
     pub fn accept(&mut self, id: u32, dir: &Path, engine: &Engine) -> Result<PathBuf, String> {
         let reporter = self.reporter(id);
         let tx = self.tx.clone();
-        // A path another live transfer is writing must not be resumed into:
-        // two writers on one `.part` corrupt it.
-        let busy: Vec<PathBuf> = self
-            .list
-            .iter()
-            .filter(|t| t.id != id && matches!(t.state, State::Active | State::Offered))
-            .filter_map(|t| t.path.clone())
-            .collect();
         let t = self
             .list
             .iter_mut()
             .find(|t| t.id == id && t.state == State::Offered)
             .ok_or("No such pending offer")?;
         let offer = t.offer.clone().ok_or("No offer")?;
+        // Not before the checks: dropping it would give away the path of a
+        // download that already runs.
+        let held = Held {
+            paths: self.saving.clone(),
+            id,
+        };
         let dir = dir.to_path_buf();
         let whole = dir.join(&t.filename);
         let part = murk_dcc::part_path(&whole);
-        let resume = if busy.contains(&whole) {
-            None
-        } else {
-            resume_point(file_len(&whole), file_len(&part), offer.size)
-        };
+        // A path another live transfer is writing must not be resumed into:
+        // two writers on one `.part` corrupt it.
+        let resume = resume_from(&whole, offer.size).filter(|_| held.exactly(&whole));
         let dest = match resume {
             Some(_) => whole.clone(),
-            None => murk_dcc::unique_path_except(&dir, &t.filename, &busy),
+            None => held.fresh(&dir, &t.filename),
         };
+        let known = t.known.clone();
         t.path = Some(dest.clone());
         t.state = State::Active;
         t.started = Some(Instant::now());
@@ -509,14 +641,16 @@ impl Transfers {
             let mut offset = 0;
             if let (Some((ours, adopt)), Some(rx)) = (resume, accepted) {
                 match tokio::time::timeout(timeouts.resume, rx).await {
-                    Ok(Ok(pos)) if pos <= ours => {
+                    // Agreeing to byte zero is no resume. It must not cost us
+                    // the partial, so it goes the way of no answer.
+                    Ok(Ok(pos)) if pos > 0 && pos <= ours => {
                         if adopt {
                             std::fs::rename(&whole, &part)?;
                         }
                         offset = pos;
                         let _ = tx.send((id, Update::Resumed(pos)));
                     }
-                    Ok(Ok(pos)) => {
+                    Ok(Ok(pos)) if pos > ours => {
                         return Err(Failure {
                             text: format!(
                                 "sender wants to resume at byte {pos}, but only {ours} are here"
@@ -527,7 +661,7 @@ impl Transfers {
                     // No ACCEPT: the sender does not resume. Take the whole file
                     // under a fresh name so the partial survives for another try.
                     _ => {
-                        dest = murk_dcc::unique_path_except(&dir, &local_name, &busy);
+                        dest = held.fresh(&dir, &local_name);
                         let _ = tx.send((id, Update::Restarted(dest.clone())));
                     }
                 }
@@ -543,7 +677,7 @@ impl Transfers {
                     offer.token.as_deref(),
                 );
                 ctcp_dcc(&engine, net, &peer, &body);
-                await_peer(listener, timeouts.accept).await?
+                await_peer(listener, timeouts.accept, Some(known)).await?
             } else {
                 reach_peer(SocketAddr::new(offer.ip, offer.port), timeouts.connect).await?
             };
@@ -680,7 +814,9 @@ impl Transfers {
                     shared2.port.store(port as u32, Ordering::SeqCst);
                     let body = murk_proto::dcc::encode_send(&name2, ip, port, size, token);
                     ctcp_dcc(&engine, network, &nick2, &body);
-                    await_peer(listener, timeouts.accept).await?
+                    // Nothing says where the peer will call from, so the first
+                    // caller gets the file.
+                    await_peer(listener, timeouts.accept, None).await?
                 }
             };
             let offset = shared2.offset.swap(STARTED, Ordering::SeqCst);
@@ -704,6 +840,7 @@ impl Transfers {
             started: Some(Instant::now()),
             samples: VecDeque::new(),
             offer: None,
+            known: Vec::new(),
             sending: Some(shared),
         }))
     }
@@ -906,6 +1043,83 @@ mod tests {
             resume_point(None, Some(big), Some(6 << 30)),
             Some((big, false))
         );
+    }
+
+    #[test]
+    fn who_may_be_the_sender() {
+        for (caller, known, ok) in [
+            // A public address settles it, whichever of the two it is.
+            ("93.184.216.34", "93.184.216.34", true),
+            ("::ffff:93.184.216.34", "93.184.216.34", true),
+            ("93.184.216.34", "::ffff:93.184.216.34", true),
+            ("93.184.216.35", "93.184.216.34", false),
+            ("192.168.1.5", "93.184.216.34", false),
+            ("192.168.1.5", "93.184.216.34 192.168.1.5", true),
+            ("8.8.8.8", "93.184.216.34 192.168.1.5", false),
+            ("2606:4700::1", "2606:4700::1", true),
+            ("2606:4700::2", "2606:4700::1", false),
+            // An address of the other kind says nothing about where they call from.
+            ("8.8.8.8", "2606:4700::1", true),
+            ("8.8.8.8", "2606:4700::1 93.184.216.34", false),
+            ("192.168.1.5", "2606:4700::1", false),
+            // Behind NAT: from outside anyone, from inside only that machine.
+            ("192.168.1.5", "192.168.1.5", true),
+            ("8.8.8.8", "192.168.1.5", true),
+            ("2606:4700::2", "192.168.1.5", true),
+            ("192.168.1.6", "192.168.1.5", false),
+            ("10.0.0.1", "192.168.1.5", false),
+            ("100.64.0.1", "192.168.1.5", false),
+            ("169.254.0.1", "192.168.1.5", false),
+            ("127.0.0.1", "192.168.1.5", false),
+            ("::ffff:127.0.0.1", "192.168.1.5", false),
+            ("::1", "192.168.1.5", false),
+            ("fd00::1", "192.168.1.5", false),
+            ("fe80::1", "192.168.1.5", false),
+            ("127.0.0.2", "127.0.0.1", false),
+            // Addresses that mean nothing count as private ones.
+            ("8.8.8.8", "0.0.0.0", true),
+            ("192.168.1.6", "0.0.0.0", false),
+            ("8.8.8.8", "255.255.255.255", true),
+            ("8.8.8.8", "::", true),
+            ("8.8.8.8", "", true),
+            ("10.0.0.1", "", false),
+        ] {
+            let list: Vec<IpAddr> = known
+                .split_whitespace()
+                .map(|k| k.parse().unwrap())
+                .collect();
+            let got = may_be_sender(caller.parse().unwrap(), &list);
+            assert_eq!(got, ok, "{caller} for {known}");
+        }
+    }
+
+    #[test]
+    fn the_host_counts_when_it_is_an_address() {
+        let mut t = Transfers::default();
+        let offer = murk_proto::dcc::parse("SEND a.bin 192.168.1.5 0 9 7").unwrap();
+        let lan: IpAddr = "192.168.1.5".parse().unwrap();
+        let out: IpAddr = "93.184.216.34".parse().unwrap();
+        for (host, known) in [
+            (None, vec![lan]),
+            (Some("user.example.org"), vec![lan]),
+            (Some("93.184.216.34"), vec![out, lan]),
+            (Some("a@b@93.184.216.34"), vec![out, lan]),
+        ] {
+            t.offered_from(1, "bob", host, offer.clone()).unwrap();
+            assert_eq!(t.list.last().unwrap().known, known, "{host:?}");
+        }
+    }
+
+    #[test]
+    fn saved_names() {
+        assert_eq!(saved_name("a.bin"), "a.bin");
+        assert_eq!(saved_name("a.bin.part"), "a.bin_part");
+        assert_eq!(saved_name("a.PART. "), "a_PART");
+        assert_eq!(saved_name("part"), "part");
+        assert_eq!(saved_name("añpart"), "añpart");
+        // Cutting a long name can bring the ending about.
+        let long = format!("{}.part.zip", "x".repeat(195));
+        assert_eq!(saved_name(&long), format!("{}_part", "x".repeat(195)));
     }
 
     #[test]

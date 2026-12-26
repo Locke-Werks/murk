@@ -57,22 +57,49 @@ pub fn unique_path(dir: &Path, name: &str) -> PathBuf {
     unique_path_except(dir, name, &[])
 }
 
+/// Whether downloads to `a` and to `b` would write to one file, be it the file
+/// itself or the partial of either. Case is ignored on every system, as the
+/// disk may ignore it too.
+pub fn paths_clash(a: &Path, b: &Path) -> bool {
+    let key = |p: &Path| p.to_string_lossy().to_lowercase();
+    let (a, b, a_part, b_part) = (key(a), key(b), key(&part_path(a)), key(&part_path(b)));
+    a == b || a == b_part || a_part == b
+}
+
 /// Like [`unique_path`], also avoiding `taken`: paths promised to transfers
 /// that have not created their file yet.
 pub fn unique_path_except(dir: &Path, name: &str, taken: &[PathBuf]) -> PathBuf {
-    let free = |p: &Path| !taken.iter().any(|t| t == p) && !p.exists() && !part_path(p).exists();
-    let p = dir.join(name);
-    if free(&p) {
-        return p;
-    }
+    // Without following links: one that leads nowhere is still in the way, and
+    // creating a file through it would write wherever it points.
+    let vacant = |p: &Path| match std::fs::symlink_metadata(p) {
+        Ok(_) => Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(e) => Err(e),
+    };
+    let free = |p: &Path| {
+        if taken.iter().any(|t| paths_clash(t, p)) {
+            return Ok(false);
+        }
+        Ok::<_, io::Error>(vacant(p)? && vacant(&part_path(p))?)
+    };
     let (stem, ext) = match name.rsplit_once('.') {
         Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
         _ => (name.to_string(), String::new()),
     };
-    (1..)
-        .map(|n| dir.join(format!("{stem} ({n}){ext}")))
-        .find(|p| free(p))
-        .unwrap()
+    // A name too long, or a folder closed to us, is refused under any number.
+    // Creating the file then fails with the reason, and never overwrites.
+    let mut refusals = 0;
+    let mut p = dir.join(name);
+    for n in 1u64.. {
+        match free(&p) {
+            Ok(true) => break,
+            Ok(false) => {}
+            Err(_) if refusals == 20 => break,
+            Err(_) => refusals += 1,
+        }
+        p = dir.join(format!("{stem} ({n}){ext}"));
+    }
+    p
 }
 
 /// Connect to a peer that listens. Apart from the transfer itself, so that a
@@ -100,6 +127,7 @@ pub async fn receive(
 
 /// The `.part` of a running download. One with data in it is worth keeping for
 /// a resume; an empty one is clutter, also when the download is dropped midway.
+/// Only made once the file is open, so it never removes somebody else's.
 struct Partial {
     path: PathBuf,
     total: u64,
@@ -113,8 +141,42 @@ impl Drop for Partial {
     }
 }
 
+fn in_the_way(path: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!("{} exists already", path.display()),
+    )
+}
+
+/// Create `path`, which must not be there, not even as a link.
+fn create_new(path: &Path) -> io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| match e.kind() {
+            io::ErrorKind::AlreadyExists => in_the_way(path),
+            _ => e,
+        })
+}
+
+/// Give a complete `part` its final name, unless something has taken that.
+/// A plain rename would replace it, so an empty file claims the name first.
+fn publish(part: &Path, dest: &Path) -> io::Result<()> {
+    drop(create_new(dest).map_err(|e| {
+        let kept = part.display();
+        io::Error::new(e.kind(), format!("{e}; the download is kept as {kept}"))
+    })?);
+    std::fs::rename(part, dest).inspect_err(|_| {
+        let _ = std::fs::remove_file(dest);
+    })
+}
+
 /// Receive over an already connected stream (used for passive offers, where we
 /// listened). Never keeps more than `size` bytes, whatever the sender sends.
+/// Never writes over a file or through a link: when `dest`, or for a fresh
+/// download its `.part`, has appeared since it was chosen, this fails with
+/// `AlreadyExists`. A complete `.part` is then kept.
 pub async fn receive_on(
     mut stream: TcpStream,
     size: Option<u64>,
@@ -124,12 +186,26 @@ pub async fn receive_on(
 ) -> io::Result<u64> {
     stream.set_nodelay(true)?;
     let part = part_path(dest);
+    // Created without an await in between: a download dropped there would leave
+    // an empty partial behind.
+    let fresh = match offset {
+        0 => Some(create_new(&part)?),
+        _ => None,
+    };
     // Declared before the file, so that the file is closed by the time this drops.
     let mut partial = Partial {
         path: part.clone(),
         total: offset,
     };
-    let mut file = if offset > 0 {
+    let mut file = if let Some(f) = fresh {
+        File::from_std(f)
+    } else {
+        if !tokio::fs::symlink_metadata(&part).await?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{} is not a regular file", part.display()),
+            ));
+        }
         let mut f = OpenOptions::new().write(true).open(&part).await?;
         let have = f.metadata().await?.len();
         if have < offset {
@@ -142,8 +218,6 @@ pub async fn receive_on(
         f.set_len(offset).await?;
         f.seek(io::SeekFrom::Start(offset)).await?;
         f
-    } else {
-        File::create(&part).await?
     };
     let mut buf = vec![0u8; CHUNK];
     let total = &mut partial.total;
@@ -181,7 +255,11 @@ pub async fn receive_on(
             ),
         ));
     }
-    tokio::fs::rename(&part, dest).await?;
+    // On its own thread, where being dropped cannot stop it halfway.
+    let dest = dest.to_path_buf();
+    tokio::task::spawn_blocking(move || publish(&part, &dest))
+        .await
+        .map_err(io::Error::other)??;
     Ok(total)
 }
 
@@ -200,10 +278,36 @@ pub async fn accept_peer(listener: TcpListener) -> io::Result<TcpStream> {
 /// Wait for the peer on `listener`, giving up after `within`. The error kind is
 /// `TimedOut` when nobody came.
 pub async fn accept_within(listener: TcpListener, within: Duration) -> io::Result<TcpStream> {
-    let (stream, _) = tokio::time::timeout(within, listener.accept())
+    accept_where(listener, within, |_| true).await
+}
+
+/// Wait on `listener` for a caller that `admit` lets in, hanging up on everyone
+/// else. `within` covers the whole wait, however many call. The error kind is
+/// `TimedOut` when nobody was let in.
+pub async fn accept_where(
+    listener: TcpListener,
+    within: Duration,
+    mut admit: impl FnMut(SocketAddr) -> bool,
+) -> io::Result<TcpStream> {
+    let admitted = async {
+        loop {
+            match listener.accept().await {
+                Ok((stream, from)) if admit(from) => return Ok(stream),
+                Ok(_) => {}
+                // A caller that hung up before we got to it, which must not
+                // end the wait for the right one.
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset
+                    ) => {}
+                Err(e) => return Err(e),
+            }
+        }
+    };
+    tokio::time::timeout(within, admitted)
         .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "nobody connected"))??;
-    Ok(stream)
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "nobody connected"))?
 }
 
 /// Wait for the peer on `listener`, then stream `path` to it from the start.
@@ -407,5 +511,168 @@ mod tests {
         assert_eq!(std::fs::read(&dest).unwrap(), data);
         assert!(!part_path(&dest).exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct Dir(PathBuf);
+
+    impl Dir {
+        fn new(name: &str) -> Dir {
+            let d = std::env::temp_dir().join(format!("murk-dcc-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&d);
+            std::fs::create_dir_all(&d).unwrap();
+            Dir(d)
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// False where this account may not create links, which skips the test.
+    fn link(target: &Path, at: &Path) -> bool {
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(target, at);
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_file(target, at);
+        if let Err(e) = &made {
+            eprintln!("skipped, no link: {e}");
+        }
+        made.is_ok()
+    }
+
+    fn is_link(p: &Path) -> bool {
+        std::fs::symlink_metadata(p).is_ok_and(|m| m.is_symlink())
+    }
+
+    /// A sender with `bytes` for the first who connects.
+    async fn sender_of(bytes: &'static [u8]) -> SocketAddr {
+        let (listener, port) = listen().await.unwrap();
+        tokio::spawn(async move {
+            let mut s = accept_peer(listener).await.unwrap();
+            let _ = s.write_all(bytes).await;
+            let mut acks = Vec::new();
+            let _ = s.read_to_end(&mut acks).await;
+        });
+        SocketAddr::from(([127, 0, 0, 1], port))
+    }
+
+    #[tokio::test]
+    async fn refused_callers_do_not_extend_the_wait() {
+        let (listener, port) = listen().await.unwrap();
+        let callers = tokio::spawn(async move {
+            loop {
+                let _ = TcpStream::connect(("127.0.0.1", port)).await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+        let mut refused = 0;
+        let wait = accept_where(listener, Duration::from_millis(400), |_| {
+            refused += 1;
+            false
+        });
+        let got = tokio::time::timeout(Duration::from_secs(5), wait).await;
+        callers.abort();
+        let e = got.expect("the limit covers every caller").unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+        assert!(refused > 1, "{refused}");
+    }
+
+    #[test]
+    fn a_dangling_link_takes_its_name() {
+        let dir = Dir::new("dangling");
+        let gone = dir.0.join("gone");
+        if !link(&gone, &dir.0.join("a.bin")) || !link(&gone, &dir.0.join("b.bin.part")) {
+            return;
+        }
+        assert_eq!(unique_path(&dir.0, "a.bin"), dir.0.join("a (1).bin"));
+        assert_eq!(unique_path(&dir.0, "b.bin"), dir.0.join("b (1).bin"));
+    }
+
+    #[test]
+    fn taken_names_cover_their_partials_and_other_spellings() {
+        let dir = Dir::new("taken");
+        let taken = [dir.0.join("a.bin")];
+        // Its partial will be called that.
+        assert_eq!(
+            unique_path_except(&dir.0, "a.bin.part", &taken),
+            dir.0.join("a.bin (1).part")
+        );
+        // The same file on Windows and macOS.
+        assert_eq!(
+            unique_path_except(&dir.0, "A.BIN", &taken),
+            dir.0.join("A (1).BIN")
+        );
+    }
+
+    #[test]
+    fn a_name_the_disk_refuses_does_not_search_forever() {
+        let dir = Dir::new("long");
+        unique_path(&dir.0, &"x".repeat(400));
+    }
+
+    #[tokio::test]
+    async fn a_fresh_download_does_not_write_through_a_link() {
+        let dir = Dir::new("fresh-link");
+        let dest = dir.0.join("out.bin");
+        let elsewhere = dir.0.join("elsewhere");
+        if !link(&elsewhere, &part_path(&dest)) {
+            return;
+        }
+        let addr = sender_of(b"hello").await;
+        let got = receive(addr, Some(5), &dest, 0, Box::new(|_| {})).await;
+        assert!(!elsewhere.exists() && !dest.exists(), "{got:?}");
+        assert!(got.is_err());
+        assert!(is_link(&part_path(&dest)), "not ours to delete");
+    }
+
+    #[tokio::test]
+    async fn a_fresh_download_leaves_an_existing_partial_alone() {
+        let dir = Dir::new("fresh-part");
+        let dest = dir.0.join("out.bin");
+        std::fs::write(part_path(&dest), b"another's").unwrap();
+        let addr = sender_of(b"").await;
+        let got = receive(addr, Some(5), &dest, 0, Box::new(|_| {})).await;
+        assert!(got.is_err());
+        let kept = std::fs::read(part_path(&dest)).ok();
+        assert_eq!(kept.as_deref(), Some(&b"another's"[..]));
+    }
+
+    #[tokio::test]
+    async fn a_resume_does_not_write_through_a_link() {
+        let dir = Dir::new("resume-link");
+        let dest = dir.0.join("out.bin");
+        let victim = dir.0.join("victim");
+        std::fs::write(&victim, b"0123456789").unwrap();
+        if !link(&victim, &part_path(&dest)) {
+            return;
+        }
+        let addr = sender_of(b"evil!").await;
+        let got = receive(addr, Some(10), &dest, 5, Box::new(|_| {})).await;
+        assert_eq!(std::fs::read(&victim).unwrap(), b"0123456789");
+        assert!(got.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_file_that_appeared_meanwhile_is_not_replaced() {
+        let dir = Dir::new("appeared");
+        let dest = dir.0.join("out.bin");
+        let (listener, port) = listen().await.unwrap();
+        let appears = dest.clone();
+        let sender = tokio::spawn(async move {
+            let mut s = accept_peer(listener).await.unwrap();
+            s.write_all(b"he").await.unwrap();
+            // Its acknowledgement says that the download is under way.
+            s.read_exact(&mut [0; 4]).await.unwrap();
+            std::fs::write(appears, b"the user's").unwrap();
+            s.write_all(b"llo").await.unwrap();
+        });
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let got = receive(addr, Some(5), &dest, 0, Box::new(|_| {})).await;
+        sender.await.unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"the user's");
+        assert_eq!(got.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(part_path(&dest)).unwrap(), b"hello");
     }
 }
