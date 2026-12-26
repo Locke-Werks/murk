@@ -1006,7 +1006,7 @@ impl Session {
             } => {
                 if self.state.has_cap("chathistory") || self.state.has_cap("draft/chathistory") {
                     let anchor = match before {
-                        Some(b) if b.contains('T') => format!("timestamp={b}"),
+                        Some(b) if crate::time::parse(&b).is_some() => format!("timestamp={b}"),
                         Some(b) => format!("msgid={b}"),
                         None => "*".to_string(),
                     };

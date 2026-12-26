@@ -20,3 +20,5 @@ pub use state::{Channel, Member, NetworkState};
 mod link_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod writer_tests;

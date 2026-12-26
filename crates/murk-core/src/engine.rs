@@ -1,7 +1,7 @@
 //! The async engine: one task per network, a command channel in and an event bus out.
 
 use crate::config::{NetworkConfig, Pacing};
-use crate::conn::{self, Endpoint, SocketTransport, Transport};
+use crate::conn::{self, Endpoint, Priority, SocketTransport, Transport};
 use crate::event::{Command, ConnState, Event, NetworkId};
 use crate::session::{Output, Session};
 use crate::state::NetworkState;
@@ -444,7 +444,7 @@ impl Runner {
         let (shared, events) = (self.shared.clone(), self.events.clone());
 
         // Publish state and events, then queue outgoing lines.
-        let flush = |out: Output, session: &Session| {
+        let flush = |out: Output, session: &Session, prio: &dyn Fn(&Message) -> Priority| {
             *shared.write().unwrap() = session.state.clone();
             for e in out.events {
                 let _ = events.send(e);
@@ -455,11 +455,11 @@ impl Runner {
                     msg: m.clone(),
                     outgoing: true,
                 });
-                let _ = queue.send((conn::Priority::of(&m), m.to_wire()));
+                let _ = queue.send((prio(&m), m.to_wire()));
             }
         };
 
-        flush(session.start(), session);
+        flush(session.start(), session, &Priority::of);
 
         let mut early: VecDeque<Command> = std::mem::take(&mut self.early).into();
         let mut pinged = false;
@@ -494,7 +494,7 @@ impl Runner {
                     if ask_at.is_some_and(|t| t <= due) {
                         ask_at = None;
                         answer_by = Some(Instant::now() + self.pacing.probe);
-                        flush(ping("murk"), session);
+                        flush(ping("murk"), session, &Priority::of);
                         continue;
                     }
                     if pinged {
@@ -502,7 +502,7 @@ impl Runner {
                     }
                     pinged = true;
                     heard = Instant::now();
-                    flush(ping("murk"), session);
+                    flush(ping("murk"), session, &Priority::of);
                 }
                 line = reader.next_line() => {
                     let line = match line {
@@ -516,7 +516,7 @@ impl Runner {
                     let Ok(msg) = Message::parse(&line) else { continue };
                     let mut out = session.handle(&msg);
                     let fatal = out.fatal.take();
-                    flush(out, session);
+                    flush(out, session, &|m| Priority::of_answer(m, &msg));
                     if let Some(why) = fatal {
                         return Exit::Refused(why);
                     }
@@ -539,8 +539,11 @@ impl Runner {
                         }
                     };
                     let quitting = matches!(cmd, Command::Disconnect { .. });
+                    let history = matches!(cmd, Command::History { .. });
                     let out = session.command(cmd);
-                    flush(out, session);
+                    flush(out, session, &|m| {
+                        if history { Priority::Background } else { Priority::of(m) }
+                    });
                     if quitting {
                         // Close the queue so the writer exits once QUIT is on the wire, then
                         // give the server a moment to close. Both waits are bounded.

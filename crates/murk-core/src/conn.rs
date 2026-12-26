@@ -1,13 +1,16 @@
 //! Transport: TCP or TLS, line framing, and outgoing flood control.
 
+use std::collections::VecDeque;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::io::{
     AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadHalf, WriteHalf,
 };
 use tokio::net::TcpStream;
+use tokio::sync::mpsc::error::TryRecvError;
+use tokio::time::Instant;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::{self, ClientConfig, RootCertStore};
 
@@ -186,6 +189,9 @@ pub enum Priority {
     Normal,
     /// Dropped when anything else is waiting: typing notifications.
     Low,
+    /// What Murk asks or answers on its own, such as history. It waits for what the
+    /// person sends, and is dropped when the connection is closed on purpose.
+    Background,
 }
 
 impl Priority {
@@ -196,67 +202,141 @@ impl Priority {
             _ => Priority::Normal,
         }
     }
+
+    /// The same for a line the session sends in answer to `to`, which nobody typed.
+    pub fn of_answer(m: &murk_proto::Message, to: &murk_proto::Message) -> Priority {
+        match m.command.as_str() {
+            // The configured commands go out after registration, in their order.
+            _ if to.command == "001" => Priority::of(m),
+            "CHATHISTORY" | "NOTICE" => Priority::Background,
+            _ => Priority::of(m),
+        }
+    }
 }
 
 /// Each throttled line costs `PENALTY`; the send clock may run at most `BURST` ahead of real time.
 const PENALTY: Duration = Duration::from_millis(2000);
 const BURST: Duration = Duration::from_secs(10);
+/// The part of the burst that background lines leave alone, so that what somebody
+/// writes meanwhile can go out at once.
+const RESERVE: Duration = Duration::from_secs(4);
+/// While somebody sends a lot, every this many lines one background line gets a turn.
+const TURN: u32 = 5;
 
 pub type WriteQueue = tokio::sync::mpsc::UnboundedSender<(Priority, String)>;
+
+/// Lines waiting to be written, each kind in the order it came.
+#[derive(Default)]
+struct Waiting {
+    urgent: VecDeque<String>,
+    /// Normal and low ones.
+    typed: VecDeque<(Priority, String)>,
+    background: VecDeque<String>,
+    /// Lines sent while background waited for its turn.
+    passed: u32,
+}
+
+impl Waiting {
+    fn add(&mut self, (prio, line): (Priority, String)) {
+        match prio {
+            Priority::Urgent => self.urgent.push_back(line),
+            Priority::Normal | Priority::Low => self.typed.push_back((prio, line)),
+            Priority::Background => self.background.push_back(line),
+        }
+    }
+
+    /// What goes next, if anything waits.
+    fn next(&mut self) -> Option<Priority> {
+        while matches!(self.typed.front(), Some((Priority::Low, _)))
+            && self.urgent.len() + self.typed.len() + self.background.len() > 1
+        {
+            self.typed.pop_front();
+        }
+        let turn = self.passed >= TURN && !self.background.is_empty();
+        if !self.urgent.is_empty() {
+            Some(Priority::Urgent)
+        } else if !self.typed.is_empty() && !turn {
+            Some(Priority::Normal)
+        } else if !self.background.is_empty() {
+            Some(Priority::Background)
+        } else {
+            None
+        }
+    }
+
+    /// How far ahead the send clock may run for the line that goes next.
+    fn burst(&self) -> Duration {
+        if self.typed.is_empty() {
+            BURST - RESERVE
+        } else {
+            BURST
+        }
+    }
+
+    fn take(&mut self, prio: Priority) -> Option<String> {
+        match prio {
+            Priority::Urgent => self.urgent.pop_front(),
+            Priority::Background => {
+                self.passed = 0;
+                self.background.pop_front()
+            }
+            Priority::Normal | Priority::Low => {
+                self.passed = if self.background.is_empty() {
+                    0
+                } else {
+                    self.passed + 1
+                };
+                self.typed.pop_front().map(|(_, line)| line)
+            }
+        }
+    }
+}
 
 /// Run the writer on its own task so reading never waits on the throttle.
 /// The task ends when every sender is dropped, or with the first write error.
 pub fn spawn_writer(mut w: LineWriter) -> (WriteQueue, tokio::task::JoinHandle<io::Result<()>>) {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(Priority, String)>();
     let task = tokio::spawn(async move {
-        let mut queue: std::collections::VecDeque<(Priority, String)> = Default::default();
+        let mut waiting = Waiting::default();
         let mut clock = Instant::now();
-        let enqueue = |q: &mut std::collections::VecDeque<(Priority, String)>,
-                       item: (Priority, String)| {
-            if item.0 == Priority::Urgent {
-                let pos = q
-                    .iter()
-                    .position(|(p, _)| *p != Priority::Urgent)
-                    .unwrap_or(q.len());
-                q.insert(pos, item);
-            } else {
-                q.push_back(item);
-            }
-        };
+        let mut open = true;
         loop {
-            while let Ok(item) = rx.try_recv() {
-                enqueue(&mut queue, item);
+            while open {
+                match rx.try_recv() {
+                    Ok(item) => waiting.add(item),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => open = false,
+                }
             }
-            let Some((prio, line)) = queue.pop_front() else {
+            if !open {
+                // We are leaving; nobody will read the answers.
+                waiting.background.clear();
+            }
+            let Some(prio) = waiting.next() else {
                 match rx.recv().await {
-                    Some(item) => enqueue(&mut queue, item),
+                    Some(item) => waiting.add(item),
                     None => return Ok(()),
                 }
                 continue;
             };
-            if prio == Priority::Low && !queue.is_empty() {
-                continue;
-            }
             let now = Instant::now();
             clock = clock.max(now);
-            if prio != Priority::Urgent && clock > now + BURST {
-                let wait = clock - now - BURST;
+            let wait = (clock - now).saturating_sub(waiting.burst());
+            if prio != Priority::Urgent && !wait.is_zero() {
+                // Then choose again: something more important may have come.
                 tokio::select! {
                     _ = tokio::time::sleep(wait) => {}
-                    item = rx.recv() => {
-                        if let Some(item) = item {
-                            // Re-evaluate: the new item may be urgent.
-                            queue.push_front((prio, line));
-                            enqueue(&mut queue, item);
-                            continue;
-                        }
-                        // All senders gone: drain the rest at the normal pace.
-                        tokio::time::sleep(wait).await;
-                    }
+                    item = rx.recv(), if open => match item {
+                        Some(item) => waiting.add(item),
+                        None => open = false,
+                    },
                 }
+                continue;
             }
-            clock += PENALTY;
-            w.write_line(&line).await?;
+            if let Some(line) = waiting.take(prio) {
+                clock += PENALTY;
+                w.write_line(&line).await?;
+            }
         }
     });
     (tx, task)
