@@ -1,6 +1,7 @@
 //! Transport: TCP or TLS, line framing, and outgoing flood control.
 
 use std::io;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{
@@ -15,7 +16,42 @@ impl<T: AsyncRead + AsyncWrite + Send + Unpin> Stream for T {}
 
 pub type BoxStream = Box<dyn Stream>;
 
-pub async fn connect(host: &str, port: u16, tls: bool, insecure: bool) -> io::Result<BoxStream> {
+/// Where one connection goes, as configured.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Endpoint {
+    /// The network's name, for a transport that keeps settings per network.
+    pub network: String,
+    pub host: String,
+    pub port: u16,
+    pub tls: bool,
+    /// Accept invalid certificates. Only for self-signed test servers.
+    pub tls_insecure: bool,
+}
+
+pub type Connecting = Pin<Box<dyn Future<Output = io::Result<BoxStream>> + Send>>;
+
+/// Opens the byte stream a session runs over, so a frontend can bring its own
+/// TCP and TLS. The stream carries plain IRC: when `tls` is set, the transport
+/// has done the handshake and checked the certificate before it returns.
+///
+/// Dropping the future gives up the attempt, and dropping the stream closes the
+/// connection. A read of zero bytes means the other side closed it. The text of
+/// an error is shown to the user.
+pub trait Transport: Send + Sync {
+    fn connect(&self, to: Endpoint) -> Connecting;
+}
+
+/// TCP sockets of our own and rustls, trusting the system's root certificates.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SocketTransport;
+
+impl Transport for SocketTransport {
+    fn connect(&self, to: Endpoint) -> Connecting {
+        Box::pin(async move { connect(&to.host, to.port, to.tls, to.tls_insecure).await })
+    }
+}
+
+async fn connect(host: &str, port: u16, tls: bool, insecure: bool) -> io::Result<BoxStream> {
     let tcp = TcpStream::connect((host, port)).await?;
     tcp.set_nodelay(true)?;
     if !tls {
@@ -105,9 +141,10 @@ impl LineReader {
     /// Next line, decoded as UTF-8 with a Latin-1 fallback for legacy networks.
     pub async fn next_line(&mut self) -> io::Result<Option<String>> {
         loop {
-            self.buf.clear();
+            // The caller may drop this future halfway through a line, so what has
+            // been read stays in the buffer for the next call.
             let n = self.inner.read_until(b'\n', &mut self.buf).await?;
-            if n == 0 {
+            if n == 0 && self.buf.is_empty() {
                 return Ok(None);
             }
             while matches!(self.buf.last(), Some(b'\n' | b'\r')) {
@@ -120,6 +157,7 @@ impl LineReader {
                 Ok(s) => s.to_string(),
                 Err(_) => self.buf.iter().map(|&b| b as char).collect(),
             };
+            self.buf.clear();
             return Ok(Some(line));
         }
     }
