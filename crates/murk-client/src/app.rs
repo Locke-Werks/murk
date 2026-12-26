@@ -486,6 +486,10 @@ impl App {
         }
         let mut buf = Buffer::new(network, name.map(str::to_string));
         self.load_history(&mut buf);
+        buf.read_marker = self.store.as_ref().and_then(|s| {
+            let name = name.unwrap_or(murk_store::SERVER_BUFFER);
+            s.read_marker(&self.net_name(network), name).ok().flatten()
+        });
         let pos = match name {
             None => {
                 // Server buffers go after every existing network's group.
@@ -1636,8 +1640,8 @@ impl App {
         if let Some(b) = self.buffers.get_mut(idx) {
             b.unread = 0;
             b.highlighted = false;
-            b.read_marker = b.lines.back().map(|l| l.time);
         }
+        self.mark_place(idx);
     }
 
     /// Switch to a buffer named the way the store names it. False if the network is not running.

@@ -4,6 +4,42 @@ mod rig;
 use rig::*;
 
 #[tokio::test]
+async fn the_read_place_survives_a_restart() {
+    let mut r = Rig::new();
+    let (id, mut s) = r.connect().await;
+    for c in ["#a", "#b"] {
+        s.say(&format!(":murk!u@h JOIN {c}")).await;
+        s.say(&format!(
+            "@time=2026-01-01T00:00:01.000Z :bob!b@h PRIVMSG {c} :old"
+        ))
+        .await;
+    }
+    r.sync(&mut s).await;
+    let (a, b) = (
+        r.app.find(id, Some("#a")).unwrap(),
+        r.app.find(id, Some("#b")).unwrap(),
+    );
+    r.app.switch(a);
+    // One place is kept by leaving the channel, the other by "mark as read".
+    r.app.switch(0);
+    r.app.mark_read_at(b);
+    let places = [a, b].map(|i| r.app.buffers[i].read_marker);
+    assert!(places.iter().all(Option::is_some));
+    s.say("@time=2026-01-01T00:00:02.000Z :bob!b@h PRIVMSG #a :new")
+        .await;
+    r.sync(&mut s).await;
+
+    let config = r.app.config.clone();
+    let mut again = Rig::with(config, r.app.store.take());
+    let (id, _s) = again.connect().await;
+    let kept = ["#a", "#b"].map(|c| {
+        let i = again.app.buffer_index(id, Some(c));
+        again.app.buffers[i].read_marker
+    });
+    assert_eq!(kept, places);
+}
+
+#[tokio::test]
 async fn each_conversation_keeps_its_own_draft() {
     let mut r = Rig::new();
     let (id, mut s) = r.connect().await;
