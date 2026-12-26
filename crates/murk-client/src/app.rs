@@ -284,6 +284,9 @@ pub struct App {
     next_queued: u64,
     /// A script is running a line as if typed.
     running_script: bool,
+    /// Store id of the line being added. A conversation opened meanwhile loads only
+    /// what was logged before it, or the line would show twice.
+    adding: Option<i64>,
     /// When the last incoming message arrived, for the TUI's activity flash.
     pub flash: Option<Instant>,
     /// The user hid the buffer list by hand.
@@ -354,6 +357,7 @@ impl App {
             outbox: Vec::new(),
             next_queued: 0,
             running_script: false,
+            adding: None,
             editing: None,
             last_typing_sent: None,
             pending_focus: Vec::new(),
@@ -585,7 +589,8 @@ impl App {
         let Some(store) = &self.store else { return };
         let net = self.net_name(buf.network);
         let name = buf.name.as_deref().unwrap_or(murk_store::SERVER_BUFFER);
-        let Ok(page) = store.page(&net, name, buf.oldest_id, self.config.ui.scrollback_page) else {
+        let before = buf.oldest_id.or(self.adding);
+        let Ok(page) = store.page(&net, name, before, self.config.ui.scrollback_page) else {
             return;
         };
         if (page.len() as u32) < self.config.ui.scrollback_page {
@@ -1044,11 +1049,11 @@ impl App {
                 .any(|w| !w.is_empty() && contains_word(&lower, &w.to_lowercase()));
         }
         // Already logged means a replay of something we have seen.
-        if let Some(store) = &self.store
-            && let Ok(None) = store.insert(&net, &line)
-        {
-            return;
-        }
+        self.adding = match self.store.as_ref().map(|s| s.insert(&net, &line)) {
+            Some(Ok(None)) => return,
+            Some(Ok(id)) => id,
+            _ => None,
+        };
         // Script hooks see live chat only: replayed history must not wake up bots.
         if !line.history
             && self.scripts.is_some()
@@ -1085,11 +1090,13 @@ impl App {
             };
             self.run_script_actions();
             if !keep {
+                self.adding = None;
                 return;
             }
         }
         self.alert_for(&line);
         let idx = self.buffer_index(line.network, line.buffer.as_deref());
+        self.adding = None;
         let on_screen = self.viewed().contains(&idx);
         let counts = matches!(
             line.kind,
