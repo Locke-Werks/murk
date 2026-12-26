@@ -37,13 +37,13 @@ impl Transport for Pipes {
     }
 }
 
-struct Server {
+pub(crate) struct Server {
     lines: tokio::io::Lines<BufReader<tokio::io::ReadHalf<DuplexStream>>>,
     write: WriteHalf<DuplexStream>,
 }
 
 impl Server {
-    async fn say(&mut self, line: &str) {
+    pub(crate) async fn say(&mut self, line: &str) {
         self.write
             .write_all(format!("{line}\r\n").as_bytes())
             .await
@@ -51,7 +51,7 @@ impl Server {
     }
 
     /// Read until a line starts with `prefix`; `None` when the client hung up.
-    async fn until(&mut self, prefix: &str) -> Option<String> {
+    pub(crate) async fn until(&mut self, prefix: &str) -> Option<String> {
         loop {
             let l = self.lines.next_line().await.ok()??;
             if l.starts_with(prefix) {
@@ -61,16 +61,16 @@ impl Server {
     }
 }
 
-struct Rig {
-    engine: Engine,
+pub(crate) struct Rig {
+    pub(crate) engine: Engine,
     events: broadcast::Receiver<Event>,
-    incoming: mpsc::UnboundedReceiver<DuplexStream>,
+    pub(crate) incoming: mpsc::UnboundedReceiver<DuplexStream>,
     asked: Arc<Mutex<Vec<Endpoint>>>,
     refuse: Arc<Mutex<bool>>,
-    id: NetworkId,
+    pub(crate) id: NetworkId,
 }
 
-fn quick() -> Pacing {
+pub(crate) fn quick() -> Pacing {
     Pacing {
         first: Duration::from_secs(60),
         settle: Duration::from_millis(20),
@@ -79,14 +79,14 @@ fn quick() -> Pacing {
     }
 }
 
-fn config(pacing: Pacing) -> NetworkConfig {
+pub(crate) fn config(pacing: Pacing) -> NetworkConfig {
     let mut cfg = NetworkConfig::new("Test", "irc.example", "murk");
     cfg.pacing = pacing;
     cfg
 }
 
 impl Rig {
-    fn new(pacing: Pacing) -> Rig {
+    pub(crate) fn new(pacing: Pacing) -> Rig {
         Rig::with(config(pacing), Engine::add_network)
     }
 
@@ -111,7 +111,7 @@ impl Rig {
     }
 
     /// Accept the next connection, up to the client's side of the registration.
-    async fn open(&mut self) -> Server {
+    pub(crate) async fn open(&mut self) -> Server {
         let s = soon(self.incoming.recv()).await.unwrap();
         let (r, write) = tokio::io::split(s);
         let mut s = Server {
@@ -123,14 +123,14 @@ impl Rig {
     }
 
     /// Accept the next connection and register the client.
-    async fn accept(&mut self) -> Server {
+    pub(crate) async fn accept(&mut self) -> Server {
         let mut s = self.open().await;
         s.say(":srv 001 murk :Welcome").await;
         self.state(ConnState::Connected).await;
         s
     }
 
-    async fn state(&mut self, want: ConnState) -> Option<String> {
+    pub(crate) async fn state(&mut self, want: ConnState) -> Option<String> {
         soon(async {
             loop {
                 if let Event::State { state, detail, .. } = self.events.recv().await.unwrap()
@@ -143,13 +143,13 @@ impl Rig {
         .await
     }
 
-    async fn no_connection_for(&mut self, ms: u64) {
+    pub(crate) async fn no_connection_for(&mut self, ms: u64) {
         let got = tokio::time::timeout(Duration::from_millis(ms), self.incoming.recv()).await;
         assert!(got.is_err(), "connected when it should not");
     }
 }
 
-async fn soon<T>(f: impl Future<Output = T>) -> T {
+pub(crate) async fn soon<T>(f: impl Future<Output = T>) -> T {
     tokio::time::timeout(Duration::from_secs(5), f)
         .await
         .expect("timed out")

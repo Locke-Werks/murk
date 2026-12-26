@@ -42,6 +42,9 @@ const SASL_CHUNK: usize = 400;
 /// Start of the disconnect detail when `sasl_required` ended the connection.
 pub const SASL_REQUIRED: &str = "SASL login did not succeed";
 
+/// How many nicks of our own making are tried when those in the settings are refused.
+const MORE_NICKS: usize = 6;
+
 /// Marks a `WHO <channel> %tnfa,<token>` query whose replies fill in the
 /// member list instead of being shown.
 pub const WHO_TOKEN: &str = "627";
@@ -62,6 +65,23 @@ enum CapPhase {
     Done,
 }
 
+/// What the server said against the way we introduced ourselves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Refused {
+    what: &'static str,
+    words: String,
+    /// It will not let us in on this connection, though it may take a while to say so.
+    pub hopeless: bool,
+    /// Another attempt may go better without anybody changing something.
+    pub passes: bool,
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "The server refused the {}: {}", self.what, self.words)
+    }
+}
+
 #[derive(Debug)]
 pub struct Session {
     pub id: NetworkId,
@@ -70,6 +90,8 @@ pub struct Session {
     cap_phase: CapPhase,
     offered: HashMap<String, Option<String>>,
     nick_attempt: usize,
+    /// Until we are let in.
+    pub(crate) refused: Option<Refused>,
     /// The server confirmed our SASL login on this connection.
     authenticated: bool,
     /// What the server said against it.
@@ -111,6 +133,7 @@ impl Session {
             cap_phase: CapPhase::Listing,
             offered: HashMap::new(),
             nick_attempt: 0,
+            refused: None,
             authenticated: false,
             sign_in_error: None,
             without_account: false,
@@ -144,18 +167,29 @@ impl Session {
         self.addressed.clear();
         self.fallback_nick = false;
         self.nick_attempt = 0;
+        self.refused = None;
         self.authenticated = false;
         self.sign_in_error = None;
 
         let mut out = Output::default();
         out.send.push(msg("CAP", &["LS", "302"]));
-        if let Some(pass) = &self.config.password {
+        // Servers refuse what is there and empty, some only after a minute.
+        let or_nick = |s: &str| match s.trim() {
+            "" => nick.clone(),
+            _ => s.to_string(),
+        };
+        if let Some(pass) = self.config.password.as_ref().filter(|p| !p.is_empty()) {
             out.send.push(msg("PASS", &[pass]));
         }
         out.send.push(msg("NICK", &[&nick]));
         out.send.push(msg(
             "USER",
-            &[&self.config.username, "0", "*", &self.config.realname],
+            &[
+                &or_nick(&self.config.username),
+                "0",
+                "*",
+                &or_nick(&self.config.realname),
+            ],
         ));
         out.events.push(Event::State {
             network: self.id,
@@ -230,6 +264,29 @@ impl Session {
         out.events.push(Event::Line(l));
     }
 
+    fn refuse(&mut self, what: &'static str, m: &Message, hopeless: bool) {
+        let words = m.params.last().map_or("", String::as_str);
+        self.refused = Some(Refused {
+            what,
+            words: murk_proto::format::strip(words).trim().to_string(),
+            hopeless,
+            // Whoever has the nick may leave.
+            passes: m.command == "433",
+        });
+    }
+
+    /// Remember what the server has against the way we introduced ourselves.
+    fn note_unwelcome(&mut self, m: &Message) {
+        let about = m.param(1).unwrap_or("");
+        match (m.command.as_str(), about) {
+            ("461", "USER") | ("468", _) => self.refuse("user name or real name", m, true),
+            ("461", "NICK") | ("431", _) => self.refuse("nickname", m, true),
+            // Bouncers ask for the password this way, and wait for it.
+            ("461", "PASS") | ("464", _) => self.refuse("password", m, false),
+            _ => {}
+        }
+    }
+
     pub fn handle(&mut self, m: &Message) -> Output {
         let mut out = Output::default();
         out.events.push(Event::Raw {
@@ -240,6 +297,9 @@ impl Session {
         let p = |i: usize| m.param(i).unwrap_or("");
         let src = m.source_nick().unwrap_or("").to_string();
         self.count_in_batch(m);
+        if !self.state.registered {
+            self.note_unwelcome(m);
+        }
         self.note_account(m, &src);
         self.settle_label(m, &mut out);
         self.note_refusal(m, &mut out);
@@ -314,6 +374,11 @@ impl Session {
             }
             "433" | "432" if !self.state.registered => {
                 self.nick_attempt += 1;
+                let hopeless = self.nick_attempt > self.config.alt_nicks.len() + MORE_NICKS;
+                self.refuse("nickname", m, hopeless);
+                if hopeless {
+                    return out;
+                }
                 self.fallback_nick = true;
                 let next = self
                     .config

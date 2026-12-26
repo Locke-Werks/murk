@@ -5,7 +5,7 @@ use crate::config::{NetworkConfig, Pacing};
 use crate::conn::SocketTransport;
 use crate::conn::{self, CertificateError, Endpoint, Item, Priority, Transport, Wrote};
 use crate::event::{Command, ConnState, Event, NetworkId, SignInFailure};
-use crate::session::{Output, Session};
+use crate::session::{Output, Refused, Session};
 use crate::state::NetworkState;
 use murk_proto::Message;
 use std::collections::{HashMap, VecDeque};
@@ -343,6 +343,8 @@ enum Exit {
     Stop,
     /// The sign-in the settings require did not succeed.
     SignIn(SignInFailure),
+    /// The server did not let us in the way we introduced ourselves.
+    Refused(Refused),
     /// The server's certificate is not good enough.
     Certificate(CertificateError),
     /// Connection dropped; reconnect if configured.
@@ -478,11 +480,15 @@ impl Runner {
                 return;
             }
             self.publish(ConnState::Connecting, None);
-            let exit = self.attempt(&mut session).await;
+            let exit = match (self.attempt(&mut session).await, session.refused.take()) {
+                (Exit::Lost(_), Some(refused)) => Exit::Refused(refused),
+                (exit, _) => exit,
+            };
             let detail = match &exit {
                 Exit::Stop => None,
                 Exit::Lost(e) => Some(e.clone()),
                 Exit::SignIn(cause) => Some(cause.to_string()),
+                Exit::Refused(refused) => Some(refused.to_string()),
                 Exit::Certificate(problem) => Some(problem.to_string()),
                 Exit::Reconfigured => Some("the settings changed".into()),
                 Exit::Replace(_) => Some("the network changed".into()),
@@ -511,6 +517,7 @@ impl Runner {
                     Until::Asked
                 }
                 Exit::SignIn(SignInFailure::Refused(_)) => Until::Settings,
+                Exit::Refused(Refused { passes: false, .. }) => Until::Settings,
                 Exit::Certificate(_)
                     if session.config.hold_untrusted || session.config.pin.is_some() =>
                 {
@@ -525,12 +532,12 @@ impl Runner {
                     drop(done);
                     Until::Resume
                 }
-                Exit::Lost(_) | Exit::Certificate(_) | Exit::SignIn(_)
+                Exit::Lost(_) | Exit::Certificate(_) | Exit::SignIn(_) | Exit::Refused(_)
                     if !session.config.reconnect =>
                 {
                     Until::Asked
                 }
-                Exit::Lost(_) | Exit::Certificate(_) | Exit::SignIn(_) => {
+                Exit::Lost(_) | Exit::Certificate(_) | Exit::SignIn(_) | Exit::Refused(_) => {
                     waited = true;
                     let extra = if self.pacing.spread {
                         roll() / 2.0
@@ -902,6 +909,10 @@ impl Runner {
                     // then closes it, and must not be asked again at the first pace.
                     if session.state.registered {
                         self.backoff = self.pacing.first;
+                        session.refused = None;
+                    }
+                    if session.refused.as_ref().is_some_and(|r| r.hopeless) {
+                        return Exit::Lost(String::new());
                     }
                 }
                 msg = next_msg(&mut early, &mut self.rx) => {

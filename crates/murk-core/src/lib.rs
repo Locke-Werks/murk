@@ -27,6 +27,8 @@ mod answers_tests;
 #[cfg(test)]
 mod link_tests;
 #[cfg(test)]
+mod refused_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod writer_tests;
