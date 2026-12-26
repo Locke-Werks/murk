@@ -7,7 +7,7 @@ set -eu
 cd "$(dirname "$0")/.."
 
 crates="murk-proto murk-core murk-config murk-store murk-script murk-dcc murk-client
-murk-shared murk-files murk-media murk-update murk-desktop murk-tui murk-mcp"
+murk-shared murk-files murk-push murk-media murk-update murk-desktop murk-tui murk-mcp"
 known="$crates murk-gui"
 
 case "${1:-}" in
