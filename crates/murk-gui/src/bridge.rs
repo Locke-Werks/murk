@@ -44,14 +44,17 @@ pub mod qobject {
         #[qsignal]
         fn lines_appended(self: Pin<&mut Controller>, lines: QString);
 
-        /// Lines that belong above ones already shown, from the top down: a JSON array
-        /// of `[index, [line, ...]]`.
+        /// Lines above ones already shown came or went. In this order: `dropped` lines
+        /// are gone from the top; `inserted` are new, from the top down, a JSON array of
+        /// `[index, [line, ...]]`; `changed` look different now, `[index, line]` each.
+        /// One signal, so that the view can keep its place across all of it.
         #[qsignal]
-        fn lines_inserted(self: Pin<&mut Controller>, blocks: QString);
-
-        /// This many lines are gone from the top of the active buffer.
-        #[qsignal]
-        fn lines_dropped(self: Pin<&mut Controller>, count: i32);
+        fn lines_moved(
+            self: Pin<&mut Controller>,
+            dropped: i32,
+            inserted: QString,
+            changed: QString,
+        );
 
         /// One line of the active buffer changed in place (reactions).
         #[qsignal]
@@ -814,19 +817,21 @@ impl qobject::Controller {
         if let Some(r) = changes.reset {
             this.as_mut().lines_reset(json_str(&r.into()));
         }
-        if changes.dropped > 0 {
-            this.as_mut().lines_dropped(changes.dropped as i32);
-        }
-        if !changes.inserted.is_empty() {
-            let v = serde_json::json!(changes.inserted);
-            this.as_mut().lines_inserted(json_str(&v));
+        let mut changed = changes.changed;
+        if changes.dropped > 0 || !changes.inserted.is_empty() {
+            // Only rows above the appended ones change, so their indexes hold already.
+            this.as_mut().lines_moved(
+                changes.dropped as i32,
+                json_str(&serde_json::json!(changes.inserted)),
+                json_str(&serde_json::json!(std::mem::take(&mut changed))),
+            );
         }
         if let Some(a) = changes.appended
             && !a.is_empty()
         {
             this.as_mut().lines_appended(json_str(&a.into()));
         }
-        for (i, l) in changes.changed {
+        for (i, l) in changed {
             this.as_mut().line_changed(i, json_str(&l));
         }
     }

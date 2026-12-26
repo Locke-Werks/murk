@@ -100,7 +100,7 @@ impl Screen {
     }
 
     /// Up to the first line of the log, with nothing left to load.
-    fn to_the_top(&mut self) -> Vec<String> {
+    fn scroll_to_top(&mut self) -> Vec<String> {
         for _ in 0..10_000 {
             let before = self.lines();
             let rows = self.scroll_up(1_000);
@@ -198,7 +198,7 @@ fn stays_while(size: Size, show_joins: bool, lines: impl Iterator<Item = Line>) 
 #[track_caller]
 fn stays_at_the_top(size: Size) {
     let mut s = screen(1000..1100, size, 200);
-    let before = s.to_the_top();
+    let before = s.scroll_to_top();
     assert!(before[0].contains("m1000."), "{before:?}");
     for n in 900..920 {
         s.app.handle_event(Event::Line(said(n, size, true)));
@@ -288,7 +288,7 @@ fn first(rows: &[String]) -> u64 {
 #[test]
 fn lines_dropped_at_the_cap_are_reached_again_in_order() {
     let mut s = screen(10_000..15_000, Short, 5000);
-    assert_eq!(first(&s.to_the_top()), 10_000);
+    assert_eq!(first(&s.scroll_to_top()), 10_000);
     let a = s.app.active;
     s.app.buffers[a].scroll = 0;
     s.draw();
@@ -297,7 +297,7 @@ fn lines_dropped_at_the_cap_are_reached_again_in_order() {
     }
     assert_eq!(s.lines(), 5000);
     s.draw();
-    assert_eq!(first(&s.to_the_top()), 10_000);
+    assert_eq!(first(&s.scroll_to_top()), 10_000);
     let shown: Vec<String> = s.app.buffers[a]
         .lines
         .iter()
@@ -313,7 +313,7 @@ fn lines_dropped_at_the_cap_are_reached_again_in_order() {
 #[test]
 fn the_cap_does_not_move_a_reader_at_the_top() {
     let mut s = screen(10_000..15_000, Short, 5000);
-    let before = s.to_the_top();
+    let before = s.scroll_to_top();
     for n in 20_000..20_030 {
         s.app.handle_event(Event::Line(said(n, Short, false)));
     }
@@ -383,7 +383,7 @@ async fn scrolling_against_the_top_asks_the_server_once() {
     for _ in 0..5 {
         s.scroll_up(10);
     }
-    s.to_the_top();
+    s.scroll_to_top();
     for _ in 0..5 {
         s.scroll_up(10);
     }

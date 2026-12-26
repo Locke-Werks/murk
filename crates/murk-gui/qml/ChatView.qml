@@ -51,20 +51,36 @@ Item {
         let top = -1
         for (let y = 1; y < list.height && top < 0; y += 8)
             top = list.indexAt(10, list.contentY + y)
+        // By its lower edge: the day and the name above its text may go.
         const item = top >= 0 ? list.itemAtIndex(top) : null
-        const offset = item ? item.y - list.contentY : 0
+        const offset = item ? item.y + item.height - list.contentY : 0
         wheel.glide.stop()
         root.placeIndex = top
         change()
         if (root.placeIndex >= 0) {
             list.positionViewAtIndex(root.placeIndex, ListView.Beginning)
             list.forceLayout()
-            const now = list.itemAtIndex(root.placeIndex)
-            if (now)
-                list.contentY = now.y - offset
+            held.offset = offset
+            held.target = list.itemAtIndex(root.placeIndex)
+            held.apply()
+            letGo.restart()
         }
         root.placeIndex = -1
     }
+
+    // A row takes its new height only when the next frame is laid out. Until then the
+    // lower edge of this one stays where it was.
+    Connections {
+        id: held
+        property real offset: 0
+        target: null
+        function apply() {
+            if (target)
+                list.contentY = target.y + target.height - offset
+        }
+        function onHeightChanged() { apply() }
+    }
+    Timer { id: letGo; interval: 100; onTriggered: held.target = null }
 
     Connections {
         target: Core.ctl
@@ -99,9 +115,13 @@ Item {
             if (party)
                 root.celebrate()
         }
-        function onLinesInserted(blocks) {
+        function onLinesMoved(dropped, inserted, changed) {
             root.keepPlace(function () {
-                for (const [at, lines] of JSON.parse(blocks)) {
+                if (dropped > 0) {
+                    root.shift(0, -dropped)
+                    model.remove(0, dropped)
+                }
+                for (const [at, lines] of JSON.parse(inserted)) {
                     root.shift(at, lines.length)
                     model.insert(at, lines.map(l => ({ j: JSON.stringify(l) })))
                     const i = lines.findIndex(l => l.unread)
@@ -110,12 +130,8 @@ Item {
                         root.unreadDigest = lines[i].digest
                     }
                 }
-            })
-        }
-        function onLinesDropped(count) {
-            root.keepPlace(function () {
-                root.shift(0, -count)
-                model.remove(0, count)
+                for (const [i, line] of JSON.parse(changed))
+                    onLineChanged(i, JSON.stringify(line))
             })
         }
         function onLineChanged(index, line) {
@@ -238,6 +254,7 @@ Item {
                     id: wheel
                     flick: list
                     onScrolled: function (atEnd) {
+                        held.target = null
                         list.stick = atEnd
                         if (atEnd)
                             list.missed = 0
