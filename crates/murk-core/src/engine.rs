@@ -4,7 +4,7 @@ use crate::config::{NetworkConfig, Pacing};
 #[cfg(feature = "sockets")]
 use crate::conn::SocketTransport;
 use crate::conn::{self, CertificateError, Endpoint, Item, Priority, Transport, Wrote};
-use crate::event::{Command, ConnState, Event, NetworkId};
+use crate::event::{Command, ConnState, Event, NetworkId, SignInFailure};
 use crate::session::{Output, Session};
 use crate::state::NetworkState;
 use murk_proto::Message;
@@ -20,6 +20,8 @@ use tokio::time::Instant;
 const EVENT_CAPACITY: usize = 4096;
 /// Silence after which we PING the server, and then give up.
 const PING_IDLE: Duration = Duration::from_secs(120);
+/// How long a server may take over a sign-in that is required.
+const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(30);
 const PING_TIMEOUT: Duration = Duration::from_secs(60);
 /// How often to ask for the configured nick while another one is in use.
 const REGAIN: Duration = Duration::from_secs(60);
@@ -285,9 +287,9 @@ impl Engine {
 enum Exit {
     /// The user asked to disconnect, or the engine went away.
     Stop,
-    /// The session refused to go on; reconnecting would only repeat it.
-    Refused(String),
-    /// The same for the server's certificate.
+    /// The sign-in the settings require did not succeed.
+    SignIn(SignInFailure),
+    /// The server's certificate is not good enough.
     Certificate(CertificateError),
     /// Connection dropped; reconnect if configured.
     Lost(String),
@@ -391,9 +393,15 @@ impl Runner {
 
     /// Take over new settings. True when they need a new connection.
     fn adopt(&mut self, session: &mut Session, config: NetworkConfig) -> bool {
-        let same = same_connection(&session.config, &config);
+        let mut same = same_connection(&session.config, &config);
+        same &= match (session.config.sasl_required, config.sasl_required) {
+            (false, true) => session.signed_in(),
+            (true, false) => session.state.registered,
+            _ => true,
+        };
         self.pacing = config.pacing.clone();
         if !same {
+            session.without_account = false;
             self.backoff = self.pacing.first;
         }
         session.config = config;
@@ -418,7 +426,8 @@ impl Runner {
             let exit = self.attempt(&mut session).await;
             let detail = match &exit {
                 Exit::Stop => None,
-                Exit::Lost(e) | Exit::Refused(e) => Some(e.clone()),
+                Exit::Lost(e) => Some(e.clone()),
+                Exit::SignIn(cause) => Some(cause.to_string()),
                 Exit::Certificate(problem) => Some(problem.to_string()),
                 Exit::Reconfigured => Some("the settings changed".into()),
                 Exit::Replace(_) => Some("the network changed".into()),
@@ -432,12 +441,21 @@ impl Runner {
                     problem: problem.clone(),
                 });
             }
+            if let Exit::SignIn(cause) = &exit {
+                let _ = self.events.send(Event::SignInFailed {
+                    network: self.id,
+                    cause: cause.clone(),
+                });
+            }
             self.publish(ConnState::Disconnected, detail);
 
             let mut waited = false;
             let until = match exit {
-                Exit::Stop => Until::Asked,
-                Exit::Refused(_) => Until::Settings,
+                Exit::Stop => {
+                    session.without_account = false;
+                    Until::Asked
+                }
+                Exit::SignIn(SignInFailure::Refused(_)) => Until::Settings,
                 Exit::Certificate(_)
                     if session.config.hold_untrusted || session.config.pin.is_some() =>
                 {
@@ -452,8 +470,12 @@ impl Runner {
                     drop(done);
                     Until::Resume
                 }
-                Exit::Lost(_) | Exit::Certificate(_) if !session.config.reconnect => Until::Asked,
-                Exit::Lost(_) | Exit::Certificate(_) => {
+                Exit::Lost(_) | Exit::Certificate(_) | Exit::SignIn(_)
+                    if !session.config.reconnect =>
+                {
+                    Until::Asked
+                }
+                Exit::Lost(_) | Exit::Certificate(_) | Exit::SignIn(_) => {
                     waited = true;
                     let extra = if self.pacing.spread {
                         roll() / 2.0
@@ -514,12 +536,16 @@ impl Runner {
             };
             let Some(msg) = msg else { return Next::Gone };
             match msg {
-                Msg::Command(Command::Connect) => {
+                Msg::Command(cmd @ (Command::Connect | Command::ConnectWithoutAccount)) => {
                     session.visit = false;
+                    session.without_account = matches!(cmd, Command::ConnectWithoutAccount);
                     return Next::Asked;
                 }
                 // Stay down until an explicit Connect.
-                Msg::Command(Command::Disconnect { .. }) => until = Until::Asked,
+                Msg::Command(Command::Disconnect { .. }) => {
+                    session.without_account = false;
+                    until = Until::Asked;
+                }
                 Msg::Command(cmd) => {
                     self.give_back(cmd);
                     if matches!(until, Until::Time(_)) {
@@ -600,6 +626,9 @@ impl Runner {
                 },
                 msg = self.rx.recv() => match msg {
                     None | Some(Msg::Command(Command::Disconnect { .. })) => return Exit::Stop,
+                    Some(Msg::Command(Command::ConnectWithoutAccount)) => {
+                        session.without_account = true;
+                    }
                     Some(Msg::Command(cmd)) => self.early.extend(self.give_back(cmd)),
                     Some(Msg::Control(Control::Suspend { done, .. })) => return Exit::Suspended(done),
                     // The attempt went out over a path that is gone.
@@ -716,14 +745,24 @@ impl Runner {
         let mut ask_at: Option<Instant> = None;
         let mut answer_by: Option<Instant> = None;
         let mut regain = Instant::now() + REGAIN;
+        let mut sign_in_by: Option<Instant> = None;
         loop {
             let silence = if pinged { PING_TIMEOUT } else { PING_IDLE };
             let regain_at = session.config.regain_nick.then_some(regain);
-            let due = [Some(heard + silence), ask_at, answer_by, regain_at]
-                .into_iter()
-                .flatten()
-                .min()
-                .expect("the silence deadline is always set");
+            sign_in_by = session
+                .awaits_sign_in()
+                .then(|| sign_in_by.unwrap_or_else(|| Instant::now() + SIGN_IN_TIMEOUT));
+            let due = [
+                Some(heard + silence),
+                ask_at,
+                answer_by,
+                regain_at,
+                sign_in_by,
+            ]
+            .into_iter()
+            .flatten()
+            .min()
+            .expect("the silence deadline is always set");
             tokio::select! {
                 res = &mut writer_task.0 => {
                     let detail = match res {
@@ -734,6 +773,9 @@ impl Runner {
                 }
                 Some(w) = wrote.recv() => ledger.note(w),
                 _ = tokio::time::sleep_until(due) => {
+                    if sign_in_by.is_some_and(|t| t <= due) {
+                        return Exit::SignIn(SignInFailure::NoAnswer);
+                    }
                     if answer_by.is_some_and(|t| t <= due) {
                         return Exit::Replace(Duration::ZERO);
                     }
@@ -761,6 +803,9 @@ impl Runner {
                 }
                 line = reader.next_line() => {
                     let line = match line {
+                        Ok(None) if session.awaits_sign_in() => {
+                            return Exit::SignIn(SignInFailure::NoAnswer);
+                        }
                         Ok(Some(l)) => l,
                         Ok(None) => return Exit::Lost("connection closed".into()),
                         Err(e) => return ended_by(&e),
@@ -773,7 +818,7 @@ impl Runner {
                     let fatal = out.fatal.take();
                     flush(out, session, &|m| Priority::of_answer(m, &msg));
                     if let Some(why) = fatal {
-                        return Exit::Refused(why);
+                        return Exit::SignIn(why);
                     }
                     // Not before: a server that is full takes the connection and
                     // then closes it, and must not be asked again at the first pace.
@@ -784,7 +829,13 @@ impl Runner {
                 msg = next_msg(&mut early, &mut self.rx) => {
                     let Some(msg) = msg else { return Exit::Stop };
                     let (cmd, leaving) = match msg {
-                        Msg::Command(Command::Connect) => continue,
+                        Msg::Command(Command::ConnectWithoutAccount)
+                            if !session.state.registered && !session.without_account =>
+                        {
+                            session.without_account = true;
+                            return Exit::Reconfigured;
+                        }
+                        Msg::Command(Command::Connect | Command::ConnectWithoutAccount) => continue,
                         Msg::Command(cmd) if !session.state.registered => {
                             match self.give_back(cmd) {
                                 Some(cmd) => (cmd, None),

@@ -35,7 +35,7 @@ pub struct NetworkConfig {
     /// Raw lines sent after registration, before autojoin.
     pub perform: Vec<String>,
     pub reconnect: bool,
-    /// Drop the connection, and do not reconnect, unless SASL succeeds. Without
+    /// Drop the connection unless SASL succeeds, see `Event::SignInFailed`. Without
     /// this a failed login carries on unauthenticated.
     pub sasl_required: bool,
     /// Answer CTCP VERSION, PING, TIME and CLIENTINFO queries.

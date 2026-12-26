@@ -1,7 +1,7 @@
 //! Protocol state machine for one network. No I/O: messages in, lines and events out.
 
 use crate::config::{NetworkConfig, Sasl};
-use crate::event::{Command, ConnState, Event, Line, LineKind, NetworkId};
+use crate::event::{Command, ConnState, Event, Line, LineKind, NetworkId, SignInFailure};
 use crate::history::{self, HistoryQuery};
 use crate::state::{Channel, Member, NetworkState};
 use base64::Engine as _;
@@ -51,7 +51,7 @@ pub struct Output {
     pub send: Vec<Message>,
     pub events: Vec<Event>,
     /// Set when the connection must be closed and not retried.
-    pub fatal: Option<String>,
+    pub fatal: Option<SignInFailure>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,6 +72,10 @@ pub struct Session {
     nick_attempt: usize,
     /// The server confirmed our SASL login on this connection.
     authenticated: bool,
+    /// What the server said against it.
+    sign_in_error: Option<SignInFailure>,
+    /// See `Command::ConnectWithoutAccount`.
+    pub without_account: bool,
     /// Open batches by reference tag.
     batches: HashMap<String, Batch>,
     /// Questions about history the server has not answered yet, oldest first.
@@ -108,6 +112,8 @@ impl Session {
             offered: HashMap::new(),
             nick_attempt: 0,
             authenticated: false,
+            sign_in_error: None,
+            without_account: false,
             batches: HashMap::new(),
             asked: VecDeque::new(),
             labels: HashMap::new(),
@@ -139,6 +145,7 @@ impl Session {
         self.fallback_nick = false;
         self.nick_attempt = 0;
         self.authenticated = false;
+        self.sign_in_error = None;
 
         let mut out = Output::default();
         out.send.push(msg("CAP", &["LS", "302"]));
@@ -234,6 +241,12 @@ impl Session {
             "900" => self.server_line(&mut out, m, m.params.last().cloned().unwrap_or_default()),
             "903" | "904" | "905" | "906" | "907" | "908" => {
                 if m.command != "903" {
+                    let text = m.params.last().cloned().unwrap_or_default();
+                    self.sign_in_error = Some(match m.command.as_str() {
+                        "906" => SignInFailure::NoAnswer,
+                        "908" => SignInFailure::NotOffered,
+                        _ => SignInFailure::Refused(text),
+                    });
                     self.server_line(
                         &mut out,
                         m,
@@ -245,10 +258,12 @@ impl Session {
                     self.end_cap(&mut out);
                 }
             }
-            "902" if self.config.sasl_required => self.sasl_missing(&mut out),
-            "001" if self.config.sasl_required && !self.authenticated => {
-                self.sasl_missing(&mut out)
+            "902" if self.must_sign_in() => {
+                let text = m.params.last().cloned().unwrap_or_default();
+                self.sign_in_error = Some(SignInFailure::Refused(text));
+                self.sasl_missing(&mut out);
             }
+            "001" if self.must_sign_in() && !self.authenticated => self.sasl_missing(&mut out),
             "001" => {
                 self.state.nick = p(0).to_string();
                 self.state.registered = true;
@@ -950,7 +965,7 @@ impl Session {
     }
 
     fn sasl_usable(&self) -> bool {
-        let Some(sasl) = &self.config.sasl else {
+        let Some(sasl) = self.sasl() else {
             return false;
         };
         let mech = match sasl {
@@ -970,9 +985,9 @@ impl Session {
                 self.cap_phase = CapPhase::Requesting(n - 1);
                 return;
             }
-            if self.state.has_cap("sasl") && self.config.sasl.is_some() {
+            if self.state.has_cap("sasl") && self.sasl().is_some() {
                 self.cap_phase = CapPhase::Authenticating;
-                let mech = match self.config.sasl {
+                let mech = match self.sasl() {
                     Some(Sasl::External) => "EXTERNAL",
                     _ => "PLAIN",
                 };
@@ -987,7 +1002,7 @@ impl Session {
         if m.param(0) != Some("+") || self.cap_phase != CapPhase::Authenticating {
             return;
         }
-        let payload = match &self.config.sasl {
+        let payload = match self.sasl() {
             Some(Sasl::Plain { username, password }) => {
                 format!("{username}\0{username}\0{password}")
             }
@@ -1001,7 +1016,7 @@ impl Session {
     fn end_cap(&mut self, out: &mut Output) {
         if self.cap_phase != CapPhase::Done {
             self.cap_phase = CapPhase::Done;
-            if self.config.sasl_required && !self.authenticated {
+            if self.must_sign_in() && !self.authenticated {
                 self.sasl_missing(out);
             } else {
                 out.send.push(msg("CAP", &["END"]));
@@ -1009,13 +1024,37 @@ impl Session {
         }
     }
 
-    fn sasl_missing(&self, out: &mut Output) {
-        let why = if self.state.has_cap("sasl") {
-            "the server rejected the login"
-        } else {
-            "the server did not accept a SASL login"
+    fn sasl_missing(&mut self, out: &mut Output) {
+        let cause = match self.sign_in_error.take() {
+            Some(cause) => cause,
+            None if self.config.sasl.is_none() => {
+                SignInFailure::Refused("No account is set".to_string())
+            }
+            // Asked, and let in without a word about it.
+            None if self.state.has_cap("sasl") => SignInFailure::NoAnswer,
+            None => SignInFailure::NotOffered,
         };
-        out.fatal = Some(format!("{SASL_REQUIRED}: {why}"));
+        out.fatal = Some(cause);
+    }
+
+    fn sasl(&self) -> Option<&Sasl> {
+        match self.without_account {
+            true => None,
+            false => self.config.sasl.as_ref(),
+        }
+    }
+
+    fn must_sign_in(&self) -> bool {
+        self.config.sasl_required && !self.without_account
+    }
+
+    /// The server has been asked for a sign-in we cannot do without.
+    pub fn awaits_sign_in(&self) -> bool {
+        self.must_sign_in() && self.cap_phase == CapPhase::Authenticating
+    }
+
+    pub fn signed_in(&self) -> bool {
+        self.authenticated
     }
 
     /// Translate a frontend command into protocol lines and local events.
@@ -1133,7 +1172,7 @@ impl Session {
                     .unwrap_or_else(|| "Murk".into());
                 out.send.push(msg("QUIT", &[&r]));
             }
-            Command::Connect => {}
+            Command::Connect | Command::ConnectWithoutAccount => {}
             Command::React {
                 target,
                 msgid,

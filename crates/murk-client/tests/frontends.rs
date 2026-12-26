@@ -141,3 +141,141 @@ async fn only_a_username_somebody_chose_needs_a_new_connection() {
         s = r.accept().await;
     }
 }
+
+/// A network that requires its account, with something to do once connected.
+fn with_account() -> Rig {
+    let mut r = Rig::new();
+    let net = &mut r.app.config.networks[0];
+    net.sasl_required = true;
+    net.sasl = Some(murk_config::SaslConfig::Plain {
+        username: "murk".into(),
+        password: murk_config::Secret::Inline("wrong".into()),
+    });
+    net.autojoin = vec!["#a".into()];
+    net.perform = vec!["PRIVMSG amy :hi".into()];
+    r
+}
+
+enum End {
+    Refused,
+    NotOffered,
+    /// It does not know capabilities either and lets us in.
+    Old,
+    Silent,
+    HungUp,
+}
+
+/// Let the server fail the next connection's sign-in and return all it was sent.
+async fn fail(r: &mut Rig, end: &End) -> Vec<String> {
+    let mut s = r.open().await;
+    let mut got = Vec::new();
+    match end {
+        End::Old => s.say(":srv 001 murk :Welcome").await,
+        End::NotOffered => {
+            s.say(":srv CAP * LS :batch").await;
+            got.push(s.until("CAP REQ").await.unwrap());
+            s.say(":srv CAP * ACK :batch").await;
+        }
+        _ => {
+            s.say(":srv CAP * LS :sasl=PLAIN").await;
+            got.push(s.until("CAP REQ").await.unwrap());
+            s.say(":srv CAP * ACK :sasl").await;
+            got.push(s.until("AUTHENTICATE PLAIN").await.unwrap());
+        }
+    }
+    match end {
+        End::Refused => s.say(":srv 904 murk :Invalid password").await,
+        End::HungUp => {
+            drop(s);
+            r.pump(|a| {
+                a.networks
+                    .values()
+                    .all(|n| n.state == murk_core::ConnState::Disconnected)
+            })
+            .await;
+            return got;
+        }
+        _ => {}
+    }
+    // Longer than the time the server gets for its answer.
+    tokio::time::sleep(std::time::Duration::from_secs(31)).await;
+    while let Some(l) = s.until("").await {
+        got.push(l);
+    }
+    r.pump(|a| {
+        a.networks
+            .values()
+            .all(|n| n.state == murk_core::ConnState::Disconnected)
+    })
+    .await;
+    got
+}
+
+#[tokio::test(start_paused = true)]
+async fn without_the_required_account_nothing_is_sent() {
+    for end in [
+        End::Refused,
+        End::NotOffered,
+        End::Old,
+        End::Silent,
+        End::HungUp,
+    ] {
+        let mut r = with_account();
+        let id = r.app.connect("Test").unwrap();
+        let ann = r.app.buffer_index(id, Some("ann"));
+        r.app.submit_to(ann, "waiting");
+        // The retry is no different from the first attempt.
+        for _ in 0..2 {
+            let sent = fail(&mut r, &end).await;
+            for l in &sent {
+                let word = l.split(' ').next().unwrap();
+                // A PING only asks whether the connection still answers.
+                let registration = ["CAP", "NICK", "USER", "AUTHENTICATE", "PING", "QUIT"];
+                assert!(registration.contains(&word), "{sent:?}");
+            }
+            assert!(!sent.iter().any(|l| l == "CAP END"), "{sent:?}");
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            r.app.tick();
+            r.app.tick();
+            let page = r.app.find(id, None).unwrap();
+            let texts = r.texts(page).join("\n");
+            let why = match end {
+                End::Refused => "the login was refused: Invalid password",
+                End::NotOffered | End::Old => "the server did not accept a SASL login",
+                End::Silent | End::HungUp => "the server did not answer in time",
+            };
+            assert!(texts.contains(why), "{texts}");
+            let next = match end {
+                End::Refused => "Not trying again by itself",
+                _ => "Trying again in ",
+            };
+            let told = texts.lines().filter(|l| l.starts_with(next)).count();
+            let failed = texts.lines().filter(|l| l.contains(why)).count();
+            assert_eq!(told, failed, "{texts}");
+            assert!(texts.contains("/connect Test"), "{texts}");
+            // "Try now", long before the pause is over.
+            r.app.submit_to(page, "/connect Test");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_network_that_requires_its_account_says_why_it_is_away() {
+    let mut r = with_account();
+    let id = r.app.connect("Test").unwrap();
+    let mut s = r.open().await;
+    s.say(":srv CAP * LS :sasl=PLAIN").await;
+    s.until("CAP REQ").await.unwrap();
+    s.say(":srv CAP * ACK :sasl").await;
+    s.until("AUTHENTICATE PLAIN").await.unwrap();
+    s.say(":srv 904 murk :Invalid password").await;
+    r.pump(|a| a.sign_in_failed.contains_key(&id)).await;
+    let refused = murk_core::SignInFailure::Refused("Invalid password".into());
+    assert_eq!(r.app.sign_in_failed[&id], refused);
+
+    r.app.connect_without_account(id);
+    let mut s = r.open().await;
+    s.say(":srv 001 murk :Welcome").await;
+    r.pump(|a| a.sign_in_failed.is_empty()).await;
+    assert!(r.app.config.networks[0].sasl_required);
+}

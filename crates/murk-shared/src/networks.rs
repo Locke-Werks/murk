@@ -98,6 +98,8 @@ pub struct Form {
     pub autoconnect: bool,
     pub client_cert: Option<String>,
     pub pin: Option<String>,
+    /// Do not connect without the account of `login`.
+    pub sasl_required: bool,
     pub regain_nick: bool,
     /// A server password is stored. Told by `form`, ignored by `save`.
     pub has_password: bool,
@@ -124,6 +126,7 @@ impl Default for Form {
             autoconnect: true,
             client_cert: None,
             pin: None,
+            sasl_required: false,
             regain_nick: false,
             has_password: false,
             has_login_password: false,
@@ -229,6 +232,7 @@ pub fn form(config: &Config, name: &str) -> Option<Form> {
         autoconnect: n.autoconnect,
         client_cert: n.client_cert.clone(),
         pin: n.pin.clone(),
+        sasl_required: n.sasl_required,
         regain_nick: n.regain_nick,
         has_password: n.password.is_some(),
         has_login_password: has_plain(n),
@@ -569,6 +573,7 @@ pub fn save(config: &mut Config, secrets: &dyn Secrets, form: Form) -> Result<Sa
     net.autoconnect = form.autoconnect;
     net.client_cert = form.client_cert;
     net.pin = form.pin;
+    net.sasl_required = form.sasl_required;
     net.regain_nick = form.regain_nick;
 
     let mut others: Vec<String> = config

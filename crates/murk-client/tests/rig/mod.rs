@@ -181,9 +181,8 @@ impl Rig {
         s
     }
 
-    /// Take the next connection and register the client with these capabilities, as
-    /// servers do it, up to the end of the message of the day.
-    pub async fn accept_with(&mut self, caps: &str) -> Server {
+    /// Accept the next connection, up to the client's side of the registration.
+    pub async fn open(&mut self) -> Server {
         let s = soon(self.incoming.recv()).await.unwrap();
         let (r, write) = tokio::io::split(s);
         let mut s = Server {
@@ -191,6 +190,13 @@ impl Rig {
             write,
         };
         s.until("USER").await.unwrap();
+        s
+    }
+
+    /// Take the next connection and register the client with these capabilities, as
+    /// servers do it, up to the end of the message of the day.
+    pub async fn accept_with(&mut self, caps: &str) -> Server {
+        let mut s = self.open().await;
         s.say(&format!(":srv CAP * LS :{caps}")).await;
         s.until("CAP REQ").await.unwrap();
         s.say(&format!(":srv CAP * ACK :{caps}")).await;

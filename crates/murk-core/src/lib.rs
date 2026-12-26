@@ -15,7 +15,9 @@ pub use config::{NetworkConfig, Pacing, Sasl, SessionLimit};
 pub use conn::SocketTransport;
 pub use conn::{BoxStream, CertificateError, Connecting, Endpoint, Transport};
 pub use engine::Engine;
-pub use event::{Command, ConnState, Event, Line, LineKind, ListedChannel, NetworkId, Whois};
+pub use event::{
+    Command, ConnState, Event, Line, LineKind, ListedChannel, NetworkId, SignInFailure, Whois,
+};
 pub use history::{Anchor, HistoryPage, HistoryQuery, Reason, Refusal};
 pub use murk_proto as proto;
 pub use state::{Channel, Member, NetworkState};

@@ -102,6 +102,14 @@ pub enum ConnState {
 
 #[derive(Debug, Clone)]
 pub enum Event {
+    /// The connection was given up because the account sign-in it requires did not
+    /// succeed. After `Refused` there is no further attempt until other settings,
+    /// `Command::Connect` or `Command::ConnectWithoutAccount`. The other causes pass,
+    /// so those are tried again like a lost connection.
+    SignInFailed {
+        network: NetworkId,
+        cause: SignInFailure,
+    },
     /// All of a message sent with `Command::Typed` has been written.
     Written {
         network: NetworkId,
@@ -282,6 +290,7 @@ impl Event {
             | Event::SendRefused { network, .. }
             | Event::Delivered { network, .. }
             | Event::Certificate { network, .. }
+            | Event::SignInFailed { network, .. }
             | Event::Written { network, .. }
             | Event::Unwritten { network, .. }
             | Event::Raw { network, .. } => *network,
@@ -291,6 +300,11 @@ impl Event {
 
 #[derive(Debug, Clone)]
 pub enum Command {
+    /// Connect without the account of the settings, also when they require it. Only
+    /// for a person who asks for exactly that, never as a fallback. Holds
+    /// over lost connections and `Engine::suspend`, until `Connect`, `Disconnect` or
+    /// other settings. Ignored once registered.
+    ConnectWithoutAccount,
     /// A message to be told about, see `Event::Written` and `Event::Unwritten`. Our own
     /// copy of it comes when it is written, not before.
     Typed {
@@ -361,4 +375,33 @@ pub enum Command {
         label: String,
         command: Box<Command>,
     },
+}
+
+/// Why a required account sign-in did not succeed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SignInFailure {
+    /// The account or its password was refused, in the words of the server.
+    Refused(String),
+    /// The server has no sign-in, or not this kind. Also while its services are away.
+    NotOffered,
+    /// It was asked and gave no answer in time.
+    NoAnswer,
+}
+
+impl std::fmt::Display for SignInFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let why = match self {
+            SignInFailure::Refused(why) if !why.is_empty() => {
+                return write!(
+                    f,
+                    "{}: the login was refused: {why}",
+                    crate::session::SASL_REQUIRED
+                );
+            }
+            SignInFailure::Refused(_) => "the login was refused",
+            SignInFailure::NotOffered => "the server did not accept a SASL login",
+            SignInFailure::NoAnswer => "the server did not answer in time",
+        };
+        write!(f, "{}: {why}", crate::session::SASL_REQUIRED)
+    }
 }

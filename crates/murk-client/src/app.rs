@@ -18,7 +18,7 @@ use murk_core::input::{self, Action, CommandEq};
 use murk_core::session::contains_word;
 use murk_core::{Command, ConnState, Engine, Event, Line, LineKind, NetworkId, Pacing, Refusal};
 use murk_store::{Position, Store};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -320,6 +320,10 @@ pub struct App {
     /// Networks that are not connected because of the server's certificate. To accept
     /// it, set `pin` in the settings and call `apply_network`.
     pub certificates: HashMap<NetworkId, murk_core::CertificateError>,
+    /// Why a network that requires its account is not connected, until it is.
+    pub sign_in_failed: HashMap<NetworkId, murk_core::SignInFailure>,
+    /// Networks of that kind whose next attempt has not been announced.
+    retry_untold: HashSet<NetworkId>,
     /// Channels that did not let us in, also those without a conversation here. The
     /// front end empties this.
     pub refused_joins: Vec<(NetworkId, String, Refusal)>,
@@ -377,6 +381,8 @@ impl App {
             catching: Default::default(),
             invites: Vec::new(),
             certificates: HashMap::new(),
+            sign_in_failed: HashMap::new(),
+            retry_untold: HashSet::new(),
             refused_joins: Vec::new(),
             pacing: Pacing::default(),
             rejoin: false,
@@ -556,6 +562,47 @@ impl App {
         Ok(id)
     }
 
+    /// Say when a network that could not sign in is tried again.
+    fn tell_retry(&mut self) {
+        let settled: Vec<NetworkId> = self.retry_untold.iter().copied().collect();
+        for id in settled {
+            let Some(n) = self.networks.get(&id) else {
+                continue;
+            };
+            let name = n.name.clone();
+            let refused = matches!(
+                self.sign_in_failed.get(&id),
+                Some(murk_core::SignInFailure::Refused(_))
+            );
+            let text = if n.state != ConnState::Disconnected {
+                None
+            } else if refused {
+                Some(format!(
+                    "Not trying again by itself. Correct the account in the settings, or use /connect {name} to try now."
+                ))
+            } else if let Some(d) = self.engine.retry_in(id) {
+                let secs = d.as_secs_f64().ceil() as u64;
+                Some(format!(
+                    "Trying again in {secs} s. /connect {name} tries now."
+                ))
+            } else {
+                // It has not begun to wait, or waits for something else than time.
+                continue;
+            };
+            self.retry_untold.remove(&id);
+            if let Some(text) = text {
+                self.local_line(id, None, LineKind::Server, &text);
+            }
+        }
+    }
+
+    /// Connect without the account although the settings require it, until the network
+    /// is disconnected or connected by hand again. Only for a person who asks for
+    /// exactly that, never as a fallback.
+    pub fn connect_without_account(&mut self, network: NetworkId) {
+        self.engine.send(network, Command::ConnectWithoutAccount);
+    }
+
     /// Take a network out of the configuration, disconnect it, close its buffers
     /// and delete its passwords. The caller saves the configuration. Its log stays.
     /// An error means a password is still in the keyring; the rest is done.
@@ -595,6 +642,8 @@ impl App {
         }
         self.networks.remove(&id);
         self.online.remove(&id);
+        self.sign_in_failed.remove(&id);
+        self.retry_untold.remove(&id);
         self.drop_queued_where(|q| q.network == id);
         self.forget_sent(id);
         self.forget_catch_up(id);
@@ -744,6 +793,7 @@ impl App {
                 match state {
                     ConnState::Connected => {
                         self.certificates.remove(&network);
+                        self.sign_in_failed.remove(&network);
                         if !self.visiting(network) {
                             self.settle_in(network);
                         }
@@ -856,6 +906,10 @@ impl App {
                     };
                     lifecycle::keep(&mut self.invites, invite);
                 }
+            }
+            Event::SignInFailed { network, cause } => {
+                self.sign_in_failed.insert(network, cause);
+                self.retry_untold.insert(network);
             }
             Event::Certificate { network, problem } => {
                 self.certificates.insert(network, problem);
@@ -1720,6 +1774,7 @@ impl App {
         let now = Instant::now();
         self.expire_queued();
         self.show_waiting();
+        self.tell_retry();
         self.catch_up_tick();
         for (_, msg) in self.transfers.poll() {
             self.info(&msg);

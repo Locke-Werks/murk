@@ -3,7 +3,7 @@
 
 use crate::config::{NetworkConfig, Pacing, SessionLimit};
 use crate::conn::{BoxStream, CertificateError, Connecting, Endpoint, Transport};
-use crate::event::{Command, ConnState, Event};
+use crate::event::{Command, ConnState, Event, SignInFailure};
 use crate::history::HistoryQuery;
 use crate::{Engine, NetworkId};
 use std::io;
@@ -645,4 +645,113 @@ async fn the_wait_can_be_read_and_skipped() {
     r.engine.reconnect_now(Some(r.id));
     r.accept().await;
     assert_eq!(r.engine.retry_in(r.id), None);
+}
+
+fn with_account() -> NetworkConfig {
+    let mut cfg = config(quick());
+    cfg.sasl_required = true;
+    cfg.sasl = Some(crate::Sasl::Plain {
+        username: "murk".into(),
+        password: "wrong".into(),
+    });
+    cfg
+}
+
+impl Rig {
+    /// Up to where the server has the password.
+    async fn signing_in(&mut self) -> Server {
+        let mut s = self.open().await;
+        s.say(":srv CAP * LS :sasl=PLAIN").await;
+        soon(s.until("CAP REQ")).await.unwrap();
+        s.say(":srv CAP * ACK :sasl").await;
+        soon(s.until("AUTHENTICATE PLAIN")).await.unwrap();
+        s.say("AUTHENTICATE +").await;
+        soon(s.until("AUTHENTICATE ")).await.unwrap();
+        s
+    }
+
+    async fn failure(&mut self) -> SignInFailure {
+        let hour = Duration::from_secs(3600);
+        tokio::time::timeout(hour, async {
+            loop {
+                if let Event::SignInFailed { cause, .. } = self.events.recv().await.unwrap() {
+                    return cause;
+                }
+            }
+        })
+        .await
+        .unwrap()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_account_is_not_tried_again_by_itself() {
+    let mut r = Rig::with(with_account(), Engine::add_network);
+    let mut s = r.signing_in().await;
+    s.say(":srv 904 murk :Invalid password").await;
+    let refused = SignInFailure::Refused("Invalid password".into());
+    assert_eq!(r.failure().await, refused);
+    r.state(ConnState::Disconnected).await;
+    r.engine.network_changed();
+    r.engine.reconnect_now(None);
+    r.no_connection_for(3_600_000).await;
+    assert_eq!(r.engine.retry_in(r.id), None);
+
+    // Asking again means asking with the account.
+    r.engine.send(r.id, Command::Connect);
+    r.signing_in().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_sign_in_that_is_away_is_tried_again() {
+    let mut r = Rig::with(with_account(), Engine::add_network);
+    let mut s = r.open().await;
+    s.say(":srv CAP * LS :batch").await;
+    s.say(":srv CAP * ACK :batch").await;
+    assert_eq!(r.failure().await, SignInFailure::NotOffered);
+    r.state(ConnState::Disconnected).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(r.engine.retry_in(r.id).is_some());
+    r.engine.reconnect_now(None);
+
+    // Silence, and a connection closed over it.
+    let start = Instant::now();
+    let s = r.signing_in().await;
+    assert_eq!(r.failure().await, SignInFailure::NoAnswer);
+    assert_eq!(start.elapsed().as_secs(), 30);
+    drop(s);
+    r.state(ConnState::Disconnected).await;
+    r.engine.reconnect_now(Some(r.id));
+    drop(r.signing_in().await);
+    assert_eq!(r.failure().await, SignInFailure::NoAnswer);
+}
+
+#[tokio::test(start_paused = true)]
+async fn once_without_the_account_holds_until_asked_otherwise() {
+    let mut r = Rig::with(with_account(), Engine::add_network);
+    let mut s = r.signing_in().await;
+    s.say(":srv 904 murk :no").await;
+    r.failure().await;
+    r.state(ConnState::Disconnected).await;
+    r.engine.send(r.id, Command::ConnectWithoutAccount);
+    let mut s = r.open().await;
+    s.say(":srv CAP * LS :sasl=PLAIN").await;
+    assert_eq!(soon(s.until("CAP")).await.unwrap(), "CAP END");
+    s.say(":srv 001 murk :Welcome").await;
+    r.state(ConnState::Connected).await;
+
+    // A lost connection and a suspend are still the same session.
+    drop(s);
+    r.state(ConnState::Disconnected).await;
+    r.engine.reconnect_now(None);
+    let s = r.accept().await;
+    r.engine.suspend(None).await;
+    drop(s);
+    r.engine.resume();
+    r.accept().await;
+    r.state(ConnState::Disconnected).await;
+
+    r.engine.send(r.id, Command::Disconnect { reason: None });
+    r.engine.send(r.id, Command::Connect);
+    r.signing_in().await;
 }

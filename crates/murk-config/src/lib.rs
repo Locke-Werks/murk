@@ -117,6 +117,9 @@ pub struct Network {
     /// SHA-256 fingerprint of the only server certificate to accept.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pin: Option<String>,
+    /// Do not connect without the account of `sasl`, not even when none is set.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub sasl_required: bool,
     /// Take the configured nick back when it becomes free.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub regain_nick: bool,
@@ -141,6 +144,7 @@ impl Default for Network {
             autoconnect: true,
             client_cert: None,
             pin: None,
+            sasl_required: false,
             regain_nick: false,
         }
     }
@@ -514,6 +518,7 @@ impl Config {
         c.perform = net.perform.clone();
         c.client_cert = net.client_cert.clone();
         c.pin = net.pin.clone();
+        c.sasl_required = net.sasl_required;
         c.regain_nick = net.regain_nick;
         Ok(c)
     }
@@ -774,6 +779,7 @@ j = "/join $1"
 
         c.networks[0].client_cert = Some("mine".into());
         c.networks[0].pin = Some("ab".repeat(32));
+        c.networks[0].sasl_required = true;
         c.networks[0].regain_nick = true;
         c.ui.hidden_words = vec!["spoiler".into()];
         c.ui.theme_light = Some("paper".into());
