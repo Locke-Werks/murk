@@ -3,7 +3,7 @@
 
 [product]
 name         = "Murk"
-version      = "0.8.0"
+version      = "0.9.0"
 publisher    = "Locke Werks"
 description  = "An IRC client for the desktop and the terminal."
 copyright    = "Copyright (c) 2026 Locke Werks"
