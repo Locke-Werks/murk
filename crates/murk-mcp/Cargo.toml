@@ -7,11 +7,17 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+base64 = "0.22.1"
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 dirs = "7.0.0"
+encoding_rs = "0.8.44"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 keyring = "4.2.0"
 murk-core = { path = "../murk-core" }
+murk-media = { path = "../murk-media" }
 murk-proto = { path = "../murk-proto" }
+# Same feature set as murk-media, so no second TLS stack lands in the binary.
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "charset", "http2", "gzip", "stream"] }
 rpassword = "7.5.5"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1"
@@ -19,6 +25,7 @@ tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "time", "
 toml = "1.2.1"
 
 [dev-dependencies]
+flate2 = "1.1.11"
 tempfile = "3.27.0"
 
 [build-dependencies]

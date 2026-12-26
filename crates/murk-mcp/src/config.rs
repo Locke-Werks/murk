@@ -44,6 +44,60 @@ pub struct Config {
     pub social: Social,
     #[serde(default)]
     pub agent: Agent,
+    #[serde(default)]
+    pub web: Web,
+}
+
+/// Looking things up. Everything is off unless switched on here.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Web {
+    /// Claude Code's own web search.
+    pub search: bool,
+    /// `open_link`: pages, pictures and GitHub.
+    pub links: bool,
+    /// `find_gif` and `post_gif`. Needs a GIPHY key.
+    pub gifs: bool,
+    pub gif_rating: GifRating,
+    /// Opened links and GIF searches together.
+    pub lookups_per_minute: usize,
+    pub lookups_per_hour: usize,
+    pub searches_per_hour: usize,
+}
+
+impl Default for Web {
+    fn default() -> Self {
+        Web {
+            search: false,
+            links: false,
+            gifs: false,
+            gif_rating: GifRating::G,
+            lookups_per_minute: 6,
+            lookups_per_hour: 60,
+            searches_per_hour: 30,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GifRating {
+    #[default]
+    G,
+    Pg,
+}
+
+impl GifRating {
+    pub fn name(self) -> &'static str {
+        match self {
+            GifRating::G => "g",
+            GifRating::Pg => "pg",
+        }
+    }
+
+    pub fn allows(self, rating: &str) -> bool {
+        rating == "g" || (self == GifRating::Pg && rating == "pg")
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -285,6 +339,17 @@ impl Config {
             return Err(
                 "social.openers_per_day must be 1 to 24; use openers = false for none".into(),
             );
+        }
+        let w = &self.web;
+        if !(1..=30).contains(&w.lookups_per_minute) {
+            return Err("web.lookups_per_minute must be 1 to 30".into());
+        }
+        // A free GIPHY key allows 100 an hour.
+        if !(1..=100).contains(&w.lookups_per_hour) {
+            return Err("web.lookups_per_hour must be 1 to 100".into());
+        }
+        if !(1..=100).contains(&w.searches_per_hour) {
+            return Err("web.searches_per_hour must be 1 to 100".into());
         }
         Ok(())
     }

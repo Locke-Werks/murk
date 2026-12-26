@@ -2465,12 +2465,18 @@ dependencies = [
 name = "murk-mcp"
 version = "0.8.0"
 dependencies = [
+ "base64 0.22.1",
  "chrono",
  "dirs",
  "embed-resource",
+ "encoding_rs",
+ "flate2",
+ "image",
  "keyring",
  "murk-core",
+ "murk-media",
  "murk-proto",
+ "reqwest",
  "rpassword",
  "serde",
  "serde_json",

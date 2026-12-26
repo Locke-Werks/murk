@@ -10,7 +10,10 @@ const USAGE: &str = "murk-mcp: a chat-only MCP server for one IRC network
   murk-mcp forget-password  remove it
   murk-mcp set-token        store a token from claude setup-token, or an API key
   murk-mcp forget-token     remove it
+  murk-mcp set-gif-key      store a GIPHY API key, for web.gifs
+  murk-mcp forget-gif-key   remove it
   murk-mcp agent            run Claude Code as the agent, with only the chat tools
+                            and what [web] in the config switches on
   murk-mcp agent --print    show the command line and environment names, start nothing
 
   --config <path>           use another config file
@@ -62,7 +65,7 @@ fn run() -> Result<u8, String> {
         }
         "forget-password" => secret::forget(&load()?).map(|()| 0),
         "agent" if print => {
-            let cfg = load()?;
+            let cfg = launch::settle(load()?);
             let claude = launch::find_claude(&cfg)?;
             let me = std::env::current_exe().map_err(|e| e.to_string())?;
             let l = launch::build(&cfg, &claude, &me, &path, false, std::env::vars_os());
@@ -79,7 +82,13 @@ fn run() -> Result<u8, String> {
             Ok(0)
         }
         "forget-token" => secret::forget_token().map(|()| 0),
-        "agent" => match launch::run(&load()?, &path)? {
+        "set-gif-key" => {
+            secret::store_gif_key()?;
+            eprintln!("stored");
+            Ok(0)
+        }
+        "forget-gif-key" => secret::forget_gif_key().map(|()| 0),
+        "agent" => match launch::run(&launch::settle(load()?), &path)? {
             launch::Ended::Exited(code) => Ok(code as u8),
             launch::Ended::ByAgent => {
                 eprintln!(

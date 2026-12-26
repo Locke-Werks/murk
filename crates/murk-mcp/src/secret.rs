@@ -9,6 +9,9 @@ use std::time::{Duration, SystemTime};
 const SERVICE: &str = "murk-mcp";
 /// Read only when the host is loopback, so tests need no keyring.
 pub const TEST_PASSWORD_ENV: &str = "MURK_MCP_TEST_PASSWORD";
+/// The only source of a GIPHY key when the host is loopback.
+pub const TEST_GIF_KEY_ENV: &str = "MURK_MCP_TEST_GIF_KEY";
+const NO_GIF_KEY: &str = "no GIPHY key stored; run murk-mcp set-gif-key";
 
 /// How long a rejected login blocks the next attempt. Servers ban an address
 /// after a few failures, and a client may restart this process on its own.
@@ -100,6 +103,35 @@ pub fn load_token() -> Result<String, String> {
 
 pub fn forget_token() -> Result<(), String> {
     remove(token_entry()?)
+}
+
+fn gif_entry() -> Result<keyring::Entry, String> {
+    keyring::Entry::new(SERVICE, "giphy-key").map_err(|e| format!("keyring: {e}"))
+}
+
+pub fn store_gif_key() -> Result<(), String> {
+    let key = read_secret("GIPHY key")?.trim().to_string();
+    if !(16..=128).contains(&key.len()) || !key.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err("that is not a GIPHY key".into());
+    }
+    gif_entry()?
+        .set_password(&key)
+        .map_err(|e| format!("keyring: {e}"))
+}
+
+/// The GIPHY key, or why there is none.
+pub fn load_gif_key(cfg: &Config) -> Result<String, String> {
+    if cfg.is_loopback() {
+        return std::env::var(TEST_GIF_KEY_ENV).map_err(|_| NO_GIF_KEY.to_string());
+    }
+    gif_entry()?.get_password().map_err(|e| match e {
+        keyring::Error::NoEntry => NO_GIF_KEY.to_string(),
+        e => format!("keyring: {e}"),
+    })
+}
+
+pub fn forget_gif_key() -> Result<(), String> {
+    remove(gif_entry()?)
 }
 
 fn marker(config_path: &Path) -> PathBuf {

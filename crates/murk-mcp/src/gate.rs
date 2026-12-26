@@ -378,6 +378,23 @@ impl Gate {
         Ok(v)
     }
 
+    /// Whether someone other than the agent posted this address. `recent` holds
+    /// only live messages from senders the config accepts.
+    pub fn was_posted(&self, url: &reqwest::Url) -> bool {
+        let others = self.recent.iter().filter(|m| !m.own);
+        crate::web::written_in(others.map(|m| m.text.as_str()), url)
+    }
+
+    /// How many bytes of text certainly reach a channel as one message. The same
+    /// sum murk-core splits by, which does not know the length of our host either.
+    pub fn one_line(&self, channel: &str, state: &NetworkState) -> usize {
+        let overhead =
+            1 + state.nick.len() + 1 + 10 + 1 + 63 + " PRIVMSG ".len() + channel.len() + 2;
+        murk_proto::message::MAX_BODY_LEN
+            .saturating_sub(overhead)
+            .min(self.cfg.limits.message_bytes)
+    }
+
     /// The channel a call refers to. It may be left out when there is only one.
     pub fn resolve(&self, channel: Option<&str>, state: &NetworkState) -> Result<String, String> {
         match channel {

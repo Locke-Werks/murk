@@ -1,4 +1,5 @@
-//! The complete tool surface. The launcher allows exactly these names.
+//! The chat tools. The launcher allows exactly these names, and those of `web`
+//! that are switched on.
 
 use crate::config::ReplyPolicy;
 use crate::irc::Irc;
@@ -159,7 +160,7 @@ struct Members {
     channel: Option<String>,
 }
 
-fn args<T: DeserializeOwned>(v: Value) -> Result<T, String> {
+pub(crate) fn args<T: DeserializeOwned>(v: Value) -> Result<T, String> {
     let v = if v.is_null() { json!({}) } else { v };
     serde_json::from_value(v).map_err(|e| format!("bad arguments: {e}"))
 }

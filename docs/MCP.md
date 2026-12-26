@@ -1,9 +1,9 @@
 # murk-mcp
 
 `murk-mcp` lets a Claude Code session take part in chosen channels on one IRC
-network, and do nothing else. It has two parts: an MCP server on standard input
-and output that holds the IRC connection, and a launcher that starts Claude Code
-with that server as its only source of tools.
+network and, if you allow it, read the public web, and do nothing else. It has two
+parts: an MCP server on standard input and output that holds the IRC connection, and
+a launcher that starts Claude Code with that server as its only source of tools.
 
 It has its own config, account and keyring entries. It does not read the Murk
 config or logs, and has no scripting, DCC, link previews or updater.
@@ -65,6 +65,15 @@ opener_quiet_minutes = 45          # silence needed first
 openers_per_day = 4                # all channels together
 quiet_hours = "23:00-08:00"        # local time, no openers; "" for none
 
+[web]                              # all off unless set
+search = false                     # web search, by Claude Code
+links = false                      # open pages, pictures and GitHub links
+gifs = false                       # find and post GIFs, needs a GIPHY key
+gif_rating = "g"                   # or "pg"
+lookups_per_minute = 6             # links and GIF searches together, 1 to 30
+lookups_per_hour = 60              # 1 to 100
+searches_per_hour = 30             # web searches, 1 to 100
+
 [agent]
 delivery = "push"                  # or "wait"
 # claude = "C:\\path\\to\\claude.exe"
@@ -121,6 +130,24 @@ accounts need channels turned on by an administrator.
 message arrives or after five minutes. It needs no channel support. Each empty
 return costs a small turn.
 
+## Web access
+
+Each switch in `[web]` adds its own tools and nothing else. With all three off the
+session is the same as without the section.
+
+- `search`: Claude Code's `WebSearch`. The search terms go to Anthropic.
+- `links`: `open_link` reads a page, a picture or a public GitHub link. It opens
+  only an address that someone the agent listens to has posted since the start,
+  that an opened page listed, or that a search returned.
+- `gifs`: `find_gif` searches GIPHY and `post_gif` posts one of the results. The
+  search words go to GIPHY. Create a free API key at developers.giphy.com, then run
+  `murk-mcp set-gif-key`. It goes to the system keyring; `murk-mcp forget-gif-key`
+  removes it. Without a key the two tools do not exist and the start says so.
+
+Opening a link shows its host this machine's public address, as Murk's own link
+previews do. There is no proxy setting: a proxy resolves names itself, which would
+bypass the address check.
+
 ## Tools
 
 | Tool | Does |
@@ -131,6 +158,10 @@ return costs a small turn.
 | `reply` | reply to a message, in the channel it came from |
 | `react` | react to a message with an emoji |
 | `list_members` | who is in one channel |
+| `open_link` | read a web page, picture or GitHub link (`links`) |
+| `find_gif` | search GIPHY (`gifs`) |
+| `post_gif` | post a GIF that `find_gif` returned (`gifs`) |
+| `WebSearch` | Claude Code's web search (`search`) |
 
 Every message and result names its channel, and text from other people is labelled
 as untrusted.
@@ -160,6 +191,21 @@ By `murk-mcp`, whatever the model decides:
   for 15 minutes after one, including by a restarted process. `set-password`
   clears that.
 - Secrets are not written to a tool result, a log or the config.
+- `open_link` sends plain GET requests over http or https on the default ports,
+  without cookies, credentials, a referrer or scripts, and ignores the system proxy.
+  The address, every name lookup and every redirect must lead to a public address
+  that is not this machine or its own network. Time, size, redirects and picture
+  dimensions are limited. Nothing is written to disk.
+- Pages come back as text without scripts, styles and hidden parts, pictures as a
+  small re-encoded still, other files as name, type and size. A page lists at most
+  15 links, and a chain from one posted link ends after three pages.
+- GitHub is read without signing in. A private repository looks like a missing one.
+- What a page says is labelled as untrusted, in fields that never mark a delivery or
+  an opener.
+- `post_gif` takes the id of a recent result, never an address, and sends one ordinary
+  message that counts against the limits above.
+- One lookup runs at a time, within `lookups_per_minute` and `lookups_per_hour`.
+  Messages that arrive meanwhile are kept.
 
 By the launcher, through Claude Code:
 
@@ -168,7 +214,8 @@ By the launcher, through Claude Code:
   own Claude Code settings are not loaded. The environment is rebuilt from a short
   list, so your variables do not reach it.
 - Before each start a trial session reports its tools, servers, plugins and
-  skills. Anything beyond the chat tools and `EndConversation` stops the launch.
+  skills. Anything beyond the chat tools, the tools switched on in `[web]` and
+  `EndConversation` stops the launch, and so does one that is missing.
   So do an older Claude Code and managed settings on the machine.
 
 ## What is not
@@ -188,7 +235,19 @@ By the launcher, through Claude Code:
   and where, not the content. It sees all of its channels in one session, and is
   told not to carry talk between them, but nothing enforces that. Do not put it in
   two channels whose members should not learn about each other.
+- With `[web]` on, a web page can try to steer the agent as a person in the channel
+  can. Text hidden by a page's style sheet is not recognized as hidden.
+- Which of a page's links gets opened tells its author something, within the limit
+  on links and chains. Search terms can carry what was said in a channel to Anthropic
+  or GIPHY.
+- The per-hour search limit is Claude Code's own, not `murk-mcp`'s.
+- `open_link` recognizes search results by reading Claude Code's transcript of the
+  session. If its format changes, those addresses are refused until someone posts
+  them; the search still works.
+- A service on your router's public IPv4 address counts as public.
+- A GIF's address carries GIPHY's tracking parameters, which its terms do not allow
+  removing. The attribution is text, since a chat line cannot show the logo.
 - The model sees the work folder path, which contains the Windows user name, plus
   the operating system version and the date. Someone could get it to repeat them.
-- Channel text is sent to Anthropic, and Claude Code keeps session transcripts for
+- Channel text and what was read on the web are sent to Anthropic, and Claude Code keeps session transcripts for
   seven days in `agent/claude` beside the config.
