@@ -4,7 +4,6 @@
 use murk_client::App;
 use murk_config::{Config, Import, SaslConfig, Secret, SecretError};
 use serde_json::{Value, json};
-use std::collections::HashSet;
 use std::io::Read;
 use std::path::Path;
 
@@ -51,9 +50,10 @@ pub fn apply(app: &mut App, import: &Import, ids: &[String]) -> Result<(), Strin
             .map_err(|e| format!("Could not save: {e}"))?;
     }
     let old = std::mem::replace(&mut app.config, config);
-    // Only now, or a file that cannot be written would cost the passwords.
-    for key in keys(&old).difference(&keys(&app.config)) {
-        if let Err(SecretError::Failed(e)) = app.host.secrets.remove(key) {
+    // As when a network is removed or its password cleared. Only now, or a file that
+    // cannot be written would cost the passwords.
+    for key in detached(&old, &app.config) {
+        if let Err(SecretError::Failed(e)) = app.host.secrets.remove(&key) {
             app.set_status(format!(
                 "Could not delete the password {key} from the keyring: {e}"
             ));
@@ -68,8 +68,38 @@ pub fn apply(app: &mut App, import: &Import, ids: &[String]) -> Result<(), Strin
     Ok(())
 }
 
-/// Where the settings say that passwords are.
-fn keys(c: &Config) -> HashSet<String> {
+/// The keyring entries that `old` refers to and `new` no longer does. Never any other:
+/// they may belong to another Murk or to other settings on this computer. The token of
+/// the file host stays, as nothing in Murk deletes that one.
+fn detached(old: &Config, new: &Config) -> Vec<String> {
+    let mut used = keys(new);
+    used.extend(
+        old.upload
+            .token
+            .iter()
+            .chain(&new.upload.token)
+            .filter_map(key),
+    );
+    let mut gone: Vec<String> = Vec::new();
+    for key in keys(old) {
+        // Some keyrings do not tell upper and lower case apart.
+        let same = |k: &String| k.eq_ignore_ascii_case(&key);
+        if !used.iter().any(same) && !gone.iter().any(same) {
+            gone.push(key);
+        }
+    }
+    gone
+}
+
+fn key(s: &Secret) -> Option<String> {
+    match s {
+        Secret::Keyring { keyring } => Some(keyring.clone()),
+        Secret::Inline(_) => None,
+    }
+}
+
+/// Where the networks say that their passwords are, once for each place that says so.
+fn keys(c: &Config) -> Vec<String> {
     let networks = c.networks.iter().flat_map(|n| {
         let login = match &n.sasl {
             Some(SaslConfig::Plain { password, .. }) => Some(password),
@@ -77,12 +107,7 @@ fn keys(c: &Config) -> HashSet<String> {
         };
         n.password.iter().chain(login)
     });
-    let all = networks.chain(&c.upload.token);
-    all.filter_map(|s| match s {
-        Secret::Keyring { keyring } => Some(keyring.clone()),
-        Secret::Inline(_) => None,
-    })
-    .collect()
+    networks.filter_map(key).collect()
 }
 
 /// Signs that are not seen or change the order of letters would show another address
@@ -96,29 +121,35 @@ fn seen(s: &str) -> String {
     s.replace(hidden, "\u{fffd}")
 }
 
-pub fn shown(import: &Result<Import, String>) -> Value {
-    match import {
-        Ok(i) => {
-            let list = |l: &[String]| l.iter().map(|s| seen(s)).collect::<Vec<_>>();
-            let changes = i.changes.iter().map(|c| {
-                json!({
-                    "id": c.id,
-                    "title": seen(&c.title),
-                    "from": c.from.as_deref().map(seen),
-                    "to": seen(&c.to),
-                    "notes": list(&c.notes),
-                })
-            });
-            json!({ "changes": changes.collect::<Vec<_>>(), "leftOut": list(&i.left_out) })
+const DELETED: &str = "The password saved for it is deleted from this computer for good, unless \
+                       another setting uses it too";
+
+/// What would change in `now`, for the page.
+pub fn shown(import: &Import, now: &Config) -> Value {
+    let list = |l: &[String]| l.iter().map(|s| seen(s)).collect::<Vec<_>>();
+    let saved = keys(now).len();
+    let changes = import.changes.iter().map(|c| {
+        let mut notes = list(&c.notes);
+        // Two networks can share an entry, which goes only when both let go of it. Each
+        // of them says so.
+        if keys(&import.apply(now, |other| other.id == c.id)).len() < saved {
+            notes.push(DELETED.into());
         }
-        Err(e) => json!({ "error": e }),
-    }
+        json!({
+            "id": c.id,
+            "title": seen(&c.title),
+            "from": c.from.as_deref().map(seen),
+            "to": seen(&c.to),
+            "notes": notes,
+        })
+    });
+    json!({ "changes": changes.collect::<Vec<_>>(), "leftOut": list(&import.left_out) })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use murk_config::{Network, Secrets};
+    use murk_config::{Network, Secrets, Upload};
     use murk_core::Engine;
     use std::sync::{Arc, Mutex};
 
@@ -147,10 +178,9 @@ mod tests {
 
         let mut other = App::bare(Engine::new(), None, Config::empty());
         other.config_path = Some(own.clone());
-        let import = read(&other, &file);
-        let all = shown(&import);
+        let import = read(&other, &file).unwrap();
+        let all = shown(&import, &other.config);
         assert_eq!(all["changes"][0]["id"], "network.Test");
-        let import = import.unwrap();
         apply(&mut other, &import, &[]).unwrap();
         assert!(other.config.networks.is_empty());
         apply(&mut other, &import, &["network.Test".into()]).unwrap();
@@ -158,7 +188,7 @@ mod tests {
         assert_eq!(Config::load(&own).unwrap(), other.config);
         // Though it is one to connect to at the start.
         assert!(other.networks.is_empty());
-        assert!(shown(&read(&other, &dir))["error"].is_string());
+        assert!(read(&other, &dir).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -179,26 +209,53 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_password_that_nothing_uses_any_more_leaves_the_keyring() {
-        let named = |name: &str| Network {
+    async fn only_passwords_that_the_import_detached_leave_the_keyring() {
+        let named = |name: &str, key: &str| Network {
             name: name.into(),
             host: "irc.example".into(),
             password: Some(Secret::Keyring {
-                keyring: format!("{name}-password"),
+                keyring: key.into(),
             }),
             ..Default::default()
         };
         let config = Config {
-            networks: vec![named("Moved"), named("Kept")],
+            networks: vec![
+                named("Moved", "Moved-password"),
+                named("Kept", "Kept-password"),
+                named("Declined", "Declined-password"),
+                named("Sharing", "Shared"),
+                named("Shared", "shared"),
+            ],
+            upload: Upload {
+                url: Some("https://files.example".into()),
+                token: Some(Secret::Keyring {
+                    keyring: "Token".into(),
+                }),
+            },
             ..Default::default()
         };
         let mut app = App::bare(Engine::new(), None, config);
         let removed = Arc::new(Removed::default());
         app.host.secrets = removed.clone();
-        let file = "[[network]]\nname = 'Moved'\nhost = 'other.example'\n\
-            [[network]]\nname = 'Kept'\nhost = 'irc.example'\nautojoin = ['#a']\n";
+        let file = "[upload]\nurl = 'https://other.example'\n\
+            [[network]]\nname = 'Moved'\nhost = 'other.example'\n\
+            [[network]]\nname = 'Kept'\nhost = 'irc.example'\nautojoin = ['#a']\n\
+            [[network]]\nname = 'Declined'\nhost = 'other.example'\n\
+            [[network]]\nname = 'Sharing'\nhost = 'other.example'\n";
         let import = Import::read(file, &app.config).unwrap();
-        let ids: Vec<_> = import.changes.iter().map(|c| c.id.clone()).collect();
+
+        // It is said before anybody agrees, and only where it is so.
+        let page = shown(&import, &app.config);
+        let warned = page["changes"].as_array().unwrap().iter().filter(|c| {
+            let notes = c["notes"].as_array().unwrap();
+            notes.iter().any(|n| n == DELETED)
+        });
+        let warned: Vec<_> = warned.map(|c| c["id"].as_str().unwrap()).collect();
+        let hosts = ["Moved", "Declined", "Sharing"].map(|n| format!("network.{n}.host"));
+        assert_eq!(warned, hosts);
+
+        let ids = import.changes.iter().map(|c| c.id.clone());
+        let ids: Vec<_> = ids.filter(|id| !id.contains("Declined")).collect();
 
         // It cannot be saved, so all stays as it was.
         app.config_path = Some(std::env::temp_dir());
@@ -210,6 +267,8 @@ mod tests {
         apply(&mut app, &import, &ids).unwrap();
         assert_eq!(*removed.0.lock().unwrap(), ["Moved-password"]);
         assert!(app.config.networks[1].password.is_some());
+        // The token is let go of, and its entry stays.
+        assert!(app.config.upload.token.is_none());
     }
 
     #[test]

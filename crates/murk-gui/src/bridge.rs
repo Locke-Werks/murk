@@ -1348,7 +1348,12 @@ impl qobject::Controller {
             Some(app) => transfer::read(app, &file),
             None => Err("Not ready".into()),
         };
-        let shown = json_str(&transfer::shown(&import));
+        let config = self.app.as_ref().map(|a| &a.config);
+        let shown = json_str(&match (&import, config) {
+            (Ok(i), Some(c)) => transfer::shown(i, c),
+            (Err(e), _) => serde_json::json!({ "error": e }),
+            (Ok(_), None) => serde_json::json!({ "error": "Not ready" }),
+        });
         self.as_mut().rust_mut().get_mut().import = import.ok();
         shown
     }
