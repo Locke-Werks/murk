@@ -12,6 +12,7 @@ const COMPONENTS: &[&str] = &[
     "qml/CommandPalette.qml",
     "qml/EmojiPicker.qml",
     "qml/SettingsPanel.qml",
+    "qml/TransferPage.qml",
     "qml/NetworkEditor.qml",
     "qml/Welcome.qml",
     "qml/Toast.qml",

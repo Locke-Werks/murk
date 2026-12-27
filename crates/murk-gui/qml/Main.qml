@@ -50,7 +50,9 @@ ApplicationWindow {
     Component.onCompleted: { Core.ctl.start(); chat.composer.focusInput() }
 
     // Typing should always land in the composer: on activation, buffer switch, or closing a popup.
-    onActiveChanged: if (active) chat.composer.focusInput()
+    // Not over an open popup, which keeps its own focus: a file dialog closed over the
+    // settings gives the window back, too.
+    onActiveChanged: if (active) returnFocus()
     Connections {
         target: Core.ctl
         function onActiveChanged() { chat.composer.focusInput() }

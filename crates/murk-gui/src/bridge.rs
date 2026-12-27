@@ -232,6 +232,10 @@ pub mod qobject {
         #[qinvokable]
         fn palette(self: &Controller, query: &QString) -> QString;
 
+        /// What an export leaves out, in words: JSON array.
+        #[qinvokable]
+        fn export_left_out(self: &Controller) -> QString;
+
         /// Write the settings without any secret to a file. JSON `{leftOut}` or
         /// `{error}`.
         #[qinvokable]
@@ -588,7 +592,8 @@ fn local_path(file: &str) -> String {
     let path = match file.strip_prefix("file:///") {
         Some(p) if cfg!(windows) => p.to_string(),
         Some(p) => format!("/{p}"),
-        None => file.to_string(),
+        // On a network share: file://server/share/x.
+        None => file.strip_prefix("file:").unwrap_or(file).to_string(),
     };
     percent_decode(&path)
 }
@@ -1319,6 +1324,12 @@ impl qobject::Controller {
         json_str(&view::palette(app, &commands, &query.to_string()))
     }
 
+    pub fn export_left_out(&self) -> QString {
+        let app = self.app.as_ref();
+        let left_out = app.map(|a| a.config.without_secrets().1);
+        json_str(&serde_json::json!(left_out.unwrap_or_default()))
+    }
+
     pub fn export_settings(&self, file: &QString) -> QString {
         let file = PathBuf::from(local_path(&file.to_string()));
         let done = match &self.app {
@@ -1352,6 +1363,10 @@ impl qobject::Controller {
         };
         let done = transfer::apply(app, &import, &ids);
         let s = json_str(&settings_json(app));
+        if done.is_err() {
+            // To be tried again.
+            self.as_mut().rust_mut().get_mut().import = Some(import);
+        }
         self.as_mut().set_settings(s);
         self.refresh();
         qs(&done.err().unwrap_or_default())
@@ -1728,6 +1743,16 @@ mod tests {
         assert_eq!(
             ControllerRust::default().settings_file(),
             crate::config_path()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_chosen_file_may_be_on_a_network_share() {
+        assert_eq!(local_path("file:///C:/a%20b.toml"), "C:/a b.toml");
+        assert_eq!(
+            local_path("file://server/share/b.toml"),
+            "//server/share/b.toml"
         );
     }
 }

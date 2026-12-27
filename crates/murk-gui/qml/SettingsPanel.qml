@@ -18,7 +18,10 @@ Popup {
     padding: 0
     property int page: 0
     property var networks: []
-    onOpened: networks = JSON.parse(Core.ctl.networkList())
+    onOpened: {
+        networks = JSON.parse(Core.ctl.networkList())
+        transfer.reset()
+    }
 
     Overlay.modal: Rectangle { color: Theme.alpha("#000000", Theme.dark ? 0.5 : 0.25) }
     enter: Transition {
@@ -81,7 +84,8 @@ Popup {
                 spacing: 4
                 Text { text: "Settings"; color: Theme.text; font.family: Theme.displayFont; font.pixelSize: 20; font.weight: Font.DemiBold; bottomPadding: 14; leftPadding: 8 }
                 Repeater {
-                    model: ["Appearance", "Notifications", "Networks", "About"]
+                    id: nav
+                    model: ["Appearance", "Notifications", "Networks", "Export and import", "About"]
                     Rectangle {
                         required property string modelData
                         required property int index
@@ -89,6 +93,20 @@ Popup {
                         height: 36
                         radius: 9
                         color: root.page === index ? Theme.alpha(Theme.accent, 0.14) : navHover.hovered ? Theme.hover : "transparent"
+                        border.width: activeFocus ? 2 : 0
+                        border.color: Theme.accent
+                        activeFocusOnTab: true
+                        Accessible.role: Accessible.PageTab
+                        Accessible.name: modelData
+                        function go(i) {
+                            if (i < 0 || i >= nav.count) return
+                            root.page = i
+                            nav.itemAt(i).forceActiveFocus()
+                        }
+                        Keys.onSpacePressed: root.page = index
+                        Keys.onReturnPressed: root.page = index
+                        Keys.onUpPressed: go(index - 1)
+                        Keys.onDownPressed: go(index + 1)
                         HoverHandler { id: navHover }
                         Text { anchors.verticalCenter: parent.verticalCenter; x: 12; text: modelData; color: root.page === index ? Theme.accent : Theme.sub; font.family: Theme.uiFont; font.pixelSize: 14; font.weight: Font.Medium }
                         TapHandler { longPressThreshold: 0; onTapped: root.page = index }
@@ -100,6 +118,8 @@ Popup {
         StackLayout {
             Layout.fillWidth: true
             Layout.fillHeight: true
+            // Or it is as high as its highest page and leaves a small window's panel.
+            Layout.minimumHeight: 0
             Layout.margins: 26
             currentIndex: root.page
 
@@ -309,6 +329,11 @@ Popup {
                     color: Theme.faint; font.family: Theme.uiFont; font.pixelSize: 13
                 }
                 Item { Layout.fillHeight: true }
+            }
+
+            TransferPage {
+                id: transfer
+                onImported: root.networks = JSON.parse(Core.ctl.networkList())
             }
 
             // About.
