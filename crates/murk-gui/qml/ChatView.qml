@@ -285,7 +285,21 @@ Item {
                 anchors.fill: parent
                 clip: true
                 model: ListModel { id: model }
-                topMargin: Math.max(10, height - contentHeight - bottomMargin)
+                topMargin: 10
+                // A short conversation stands at the bottom. As a binding this would
+                // depend on itself: the margin makes the list create rows, and those
+                // change its content height.
+                property bool aligning: false
+                function align() {
+                    if (aligning) {
+                        Qt.callLater(align)
+                        return
+                    }
+                    aligning = true
+                    topMargin = Math.max(10, height - contentHeight - bottomMargin)
+                    aligning = false
+                }
+                onHeightChanged: align()
                 bottomMargin: 10
                 boundsBehavior: Flickable.StopAtBounds
                 reuseItems: true
@@ -314,7 +328,11 @@ Item {
                     resting.restart()
                 }
                 // Previews and reactions grow lines after they land; stay pinned while that happens.
-                onContentHeightChanged: if (stick && !moving) Qt.callLater(positionViewAtEnd)
+                onContentHeightChanged: {
+                    align()
+                    if (stick && !moving)
+                        Qt.callLater(positionViewAtEnd)
+                }
                 // It shrinks once a short conversation fills the view, after the above.
                 onTopMarginChanged: if (stick && !moving) settle.restart()
                 // While lines are put in above, the end is only passed by.

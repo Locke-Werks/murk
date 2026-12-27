@@ -313,10 +313,11 @@ Item {
                             readonly property bool isCard: !!p && (p.kind === "card" || p.kind === "video")
                             readonly property bool isPlayable: !!p && (p.kind === "movie" || p.kind === "audio")
                             readonly property bool moves: isImage && p.moves
+                            // An image whose source is taken away says it is ready for a moment.
                             function pictureIs(status) {
                                 if (status === Image.Error)
                                     Core.pictureFailed(modelData)
-                                else if (status === Image.Ready)
+                                else if (status === Image.Ready && p.image)
                                     Core.pictureShown(modelData)
                             }
                             // Rows are kept ready well above and below what the view shows.
@@ -351,20 +352,21 @@ Item {
                             Rectangle {
                                 id: imgBox
                                 visible: pv.isImage
-                                width: Math.min(pv.width, img.status === Image.Ready ? img.implicitWidth * height / Math.max(1, img.implicitHeight) : 300)
-                                height: pv.isImage ? (img.status === Image.Ready ? Math.min(300, img.implicitHeight) : 180) : 0
+                                width: Math.min(pv.width, img.shows ? img.implicitWidth * height / Math.max(1, img.implicitHeight) : 300)
+                                height: pv.isImage ? (img.shows ? Math.min(300, img.implicitHeight) : 180) : 0
                                 radius: 12
                                 color: Theme.raised
                                 clip: true
                                 Image {
                                     id: img
                                     anchors.fill: parent
+                                    readonly property bool shows: status === Image.Ready && pv.isImage && pv.p.image.length > 0
                                     source: pv.isImage ? pv.p.image : ""
                                     onStatusChanged: pv.pictureIs(status)
                                     fillMode: Image.PreserveAspectCrop
                                     asynchronous: true
                                     sourceSize.height: 600
-                                    opacity: status === Image.Ready ? 1 : 0
+                                    opacity: shows ? 1 : 0
                                     Behavior on opacity { NumberAnimation { duration: Theme.med } }
                                     visible: !moving.showing
                                 }
@@ -373,7 +375,35 @@ Item {
                                     anchors.fill: parent
                                     file: pv.moves ? pv.p.image : ""
                                     fillMode: Image.PreserveAspectCrop
-                                    play: pv.moves && pv.onScreen && !Core.reduceMotion && img.status === Image.Ready
+                                    play: pv.moves && pv.onScreen && !Core.reduceMotion && img.shows
+                                }
+                                // It has the size of the place kept for the picture, so nothing
+                                // in the conversation moves.
+                                Column {
+                                    visible: pv.isImage && pv.p.unshown === true
+                                    anchors.centerIn: parent
+                                    width: parent.width - 32
+                                    spacing: 5
+                                    Repeater {
+                                        model: parent.visible ? [
+                                            { text: Core.linkName(pv.modelData) || Core.linkHost(pv.modelData), color: Theme.accent, size: 14, lines: 2 },
+                                            { text: Core.linkHost(pv.modelData), color: Theme.sub, size: 12, lines: 1 },
+                                            { text: "This picture cannot be shown here. Click to open it in your browser.", color: Theme.sub, size: 12, lines: 3 }
+                                        ] : []
+                                        Text {
+                                            required property var modelData
+                                            width: parent.width
+                                            text: modelData.text
+                                            textFormat: Text.PlainText
+                                            color: modelData.color
+                                            font.family: Theme.uiFont
+                                            font.pixelSize: modelData.size
+                                            horizontalAlignment: Text.AlignHCenter
+                                            wrapMode: Text.Wrap
+                                            maximumLineCount: modelData.lines
+                                            elide: Text.ElideRight
+                                        }
+                                    }
                                 }
                                 MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: Core.openLink(pv.modelData) }
                             }
@@ -429,7 +459,7 @@ Item {
                                         Image {
                                             id: thumb
                                             anchors.fill: parent
-                                            source: pv.p && pv.p.image ? pv.p.image : ""
+                                            source: pv.isCard && pv.p.image ? pv.p.image : ""
                                             onStatusChanged: if (pv.isCard) pv.pictureIs(status)
                                             fillMode: Image.PreserveAspectCrop
                                             asynchronous: true

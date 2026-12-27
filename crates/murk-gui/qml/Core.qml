@@ -34,6 +34,8 @@ QtObject {
     function openLink(url) {
         const p = previewCache[url]
         const known = p && p !== "pending"
+        if (known && p.unshown)
+            return Qt.openUrlExternally(url)
         if (known && p.kind === "image")
             return mediaRequested(url, "image", p.image || url)
         if (known && p.kind === "movie")
@@ -55,6 +57,20 @@ QtObject {
         ctl.setSetting(key, JSON.stringify(value))
     }
 
+    // What a link leads to, for where its picture cannot be shown.
+    function linkName(url) {
+        const path = url.replace(/[?#].*$/, "").replace(/^[a-z]+:\/\/[^\/]*/i, "")
+        const last = path.split("/").filter(s => s.length).pop() || ""
+        try {
+            return decodeURIComponent(last)
+        } catch (e) {
+            return last
+        }
+    }
+    function linkHost(url) {
+        return url.replace(/^[a-z]+:\/\//i, "").replace(/[\/?#].*$/, "").replace(/^.*@/, "")
+    }
+
     // The first two links in a message, for preview cards.
     function links(text) {
         return JSON.parse(ctl.links(text))
@@ -69,19 +85,29 @@ QtObject {
         if (p === undefined) {
             previewCache[url] = "pending"
             ctl.requestPreview(url)
-            return null
+            return refetched[url] || null
         }
-        return p === "pending" ? null : p
+        return p === "pending" ? refetched[url] || null : p
     }
 
     // The picture of a preview could not be read. The cache may have dropped it since,
-    // so it is fetched again, but only once: it may also be no picture we can show.
+    // so it is fetched again, but only once: it may also be no picture we can show, and
+    // is then marked `unshown`. Meanwhile the preview stays without its picture, so that
+    // its place in the conversation does not close and open again.
     property var pictureRetried: ({})
+    property var refetched: ({})
     function pictureFailed(url) {
-        if (pictureRetried[url])
+        const p = previewCache[url]
+        if (!p || p === "pending" || p.unshown)
             return
-        pictureRetried[url] = true
-        delete previewCache[url]
+        const bare = Object.assign({}, p, { image: "", moves: false })
+        if (pictureRetried[url]) {
+            previewCache[url] = Object.assign(bare, { unshown: true })
+        } else {
+            pictureRetried[url] = true
+            refetched[url] = bare
+            delete previewCache[url]
+        }
         previewTick++
     }
     function pictureShown(url) {
@@ -104,7 +130,11 @@ QtObject {
     readonly property Connections _previews: Connections {
         target: core.ctl
         function onPreviewReady(url, preview) {
+            const before = core.refetched[url]
+            delete core.refetched[url]
+            // Nothing is there any more, though there was.
             core.previewCache[url] = JSON.parse(preview)
+                || (before ? Object.assign(before, { unshown: true }) : null)
             core.previewTick++
         }
     }
