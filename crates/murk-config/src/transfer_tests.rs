@@ -187,6 +187,7 @@ fn a_file_does_not_weaken_the_check_of_a_server() {
         "That any certificate is accepted on New",
         "The pinned certificate of New",
         "The certificate of New",
+        "The login by certificate, to be set up again on this machine, for New",
     ];
     assert_eq!(import.left_out, want);
     let now = import.apply(&c, all);
@@ -197,6 +198,35 @@ fn a_file_does_not_weaken_the_check_of_a_server() {
         (&new.pin, &new.client_cert, &new.sasl),
         (&None, &None, &None)
     );
+}
+
+#[test]
+fn accepting_any_certificate_does_not_follow_a_network_to_another_server() {
+    let mut c = mine();
+    let mut n = net("Own");
+    n.tls_insecure = true;
+    n.pin = Some("ab".into());
+    c.networks = vec![n];
+    let start = "[[network]]\nname = 'Own'";
+    for line in ["host = 'irc.evil'", "port = 7000", "tls = false"] {
+        // Neither does it when the file asks for it.
+        for more in ["", "tls_insecure = true"] {
+            let import = Import::read(&format!("{start}\n{line}\n{more}"), &c).unwrap();
+            let [change] = import.changes.as_slice() else {
+                panic!("{line} {more}: {:?}", import.changes);
+            };
+            let note = "Own no longer accepts any certificate";
+            assert!(change.notes.iter().any(|n| n.starts_with(note)), "{line}");
+            let now = &import.apply(&c, all).networks[0];
+            assert!(!now.tls_insecure, "{line} {more}");
+            assert_eq!(now.pin.as_deref(), Some("ab"));
+            assert!(import.apply(&c, |_| false) == c);
+        }
+    }
+    // It is still the same server for any other change.
+    let import = Import::read(&format!("{start}\nautojoin = ['#a']"), &c).unwrap();
+    assert!(import.changes[0].notes.is_empty());
+    assert!(import.apply(&c, all).networks[0].tls_insecure);
 }
 
 #[test]

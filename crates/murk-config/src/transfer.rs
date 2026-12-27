@@ -288,6 +288,8 @@ impl Import {
             let Some(ours) = ours else {
                 if strip_certificate(&mut net) {
                     dropped.push(CERTIFICATE);
+                    // Else somebody's own move to another machine ends in a puzzle.
+                    dropped.push(SET_UP_AGAIN);
                 }
                 left_out.extend(dropped.iter().map(|what| format!("{what} {name}")));
                 changes.push(add(Network { name, ..net }));
@@ -370,6 +372,8 @@ impl Import {
                     *n = changed(n, path, value);
                     if moved {
                         forget_logins(n);
+                        // Chosen for the old server. Our pin stays: it only refuses.
+                        n.tls_insecure = false;
                     }
                 }
             }
@@ -387,6 +391,7 @@ fn moves(field: &str, value: &Value) -> bool {
 const INSECURE: &str = "That any certificate is accepted on";
 const PIN: &str = "The pinned certificate of";
 const CERTIFICATE: &str = "The certificate of";
+const SET_UP_AGAIN: &str = "The login by certificate, to be set up again on this machine, for";
 
 /// Take out what would weaken the check of the server: a file may be from anybody.
 /// Returns what was taken out and is not so in `ours` already.
@@ -425,6 +430,13 @@ fn note_risks(c: &mut Change, ours: &Network) {
         return;
     };
     if moves(&path[0], value) {
+        if ours.tls_insecure {
+            c.notes.push(format!(
+                "{} no longer accepts any certificate, as that was chosen for the other \
+                 server",
+                ours.name
+            ));
+        }
         let mut without = ours.clone();
         if strip_certificate(&mut without) {
             c.notes.push(format!(
