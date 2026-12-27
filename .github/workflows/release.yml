@@ -24,7 +24,7 @@ jobs:
       - uses: jurplel/install-qt-action@v4
         with:
           version: ${{ env.QT_VERSION }}
-          modules: qtmultimedia
+          modules: qtmultimedia qtimageformats
           arch: win64_msvc2022_64
           cache: true
 
@@ -49,6 +49,8 @@ jobs:
           & "$env:QT_ROOT_DIR\bin\windeployqt.exe" --release --no-translations `
             --qmldir crates/murk-gui/qml stage/murk-gui.exe
           if ($LASTEXITCODE -ne 0) { throw "windeployqt failed" }
+          # Up to v0.12.0 no WebP picture could be shown, and nothing noticed. Fail here.
+          if (-not (Test-Path stage/imageformats/qwebp.dll)) { throw "the WebP plugin is missing" }
 
       # Forge extracts payload files verbatim, so they are signed before forging.
       - name: Sign the payload
@@ -133,7 +135,7 @@ jobs:
       - uses: jurplel/install-qt-action@v4
         with:
           version: ${{ env.QT_VERSION }}
-          modules: qtmultimedia
+          modules: qtmultimedia qtimageformats
           cache: true
 
       - name: System packages
@@ -206,6 +208,8 @@ jobs:
           fi
           # v0.1.0 shipped without a playback backend and nothing noticed. Fail here.
           ls AppDir/usr/plugins/multimedia/*.so
+          # The same went for WebP pictures up to v0.12.0.
+          ls AppDir/usr/plugins/imageformats/libqwebp.so
           ls AppDir/usr/plugins/platforms/
           ./linuxdeploy-x86_64.AppImage --appdir AppDir --output appimage
           mv Murk*.AppImage "Murk-$ver-x86_64.AppImage"
@@ -233,7 +237,7 @@ jobs:
       - uses: jurplel/install-qt-action@v4
         with:
           version: ${{ env.QT_VERSION }}
-          modules: qtmultimedia
+          modules: qtmultimedia qtimageformats
           cache: true
 
       # Ephemeral keychain, destroyed at the end. On a runner login.keychain is
@@ -302,6 +306,9 @@ jobs:
           done
           iconutil -c icns "$set" -o "$app/Contents/Resources/murk.icns"
           "$QT_ROOT_DIR/bin/macdeployqt" "$app" -qmldir=crates/murk-gui/qml -always-overwrite
+          # Up to v0.12.0 no WebP picture could be shown, and nothing noticed. Fail here.
+          # The next step signs it with the other plugins.
+          ls "$app/Contents/PlugIns/imageformats/libqwebp.dylib"
 
       # Inside out: every library and plugin, the command-line client, then the
       # app itself with the hardened runtime and the JIT entitlement QML needs.

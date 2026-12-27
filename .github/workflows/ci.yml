@@ -25,7 +25,7 @@ jobs:
       - uses: jurplel/install-qt-action@v4
         with:
           version: ${{ env.QT_VERSION }}
-          modules: qtmultimedia
+          modules: qtmultimedia qtimageformats
           cache: true
       # Qt 6.8.3's qyieldcpu.h calls __yield without including <arm_acle.h>, and
       # the Xcode on macos-26 rejects the implicit declaration. Pre-including the
