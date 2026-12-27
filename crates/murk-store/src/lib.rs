@@ -362,12 +362,17 @@ impl Store {
             .map(|c| format!("m.{c}"))
             .collect::<Vec<_>>()
             .join(", ");
+        // Only the hits that are returned are read in full: a common word has a great
+        // many, and sorting all of them with their texts takes most of the time.
         let sql = format!(
-            "SELECT {cols} FROM messages_fts f JOIN messages m ON m.id = f.rowid
-             WHERE messages_fts MATCH ?1
-               AND (?2 IS NULL OR m.network = ?2)
-               AND (?3 IS NULL OR m.buffer = ?3){}
-             ORDER BY m.time_ms DESC, m.id DESC LIMIT ?4",
+            "WITH newest AS MATERIALIZED (
+               SELECT m.id FROM messages_fts f JOIN messages m ON m.id = f.rowid
+               WHERE messages_fts MATCH ?1
+                 AND (?2 IS NULL OR m.network = ?2)
+                 AND (?3 IS NULL OR m.buffer = ?3){}
+               ORDER BY m.time_ms DESC, m.id DESC LIMIT ?4)
+             SELECT {cols} FROM newest JOIN messages m ON m.id = newest.id
+             ORDER BY m.time_ms DESC, m.id DESC",
             self.not_hidden().replace("(text)", "(m.text)")
         );
         let mut stmt = self.conn.prepare_cached(&sql)?;
@@ -713,6 +718,101 @@ mod tests {
                 ("m\"2".into(), "🎉".into(), "amy".into()),
             ]
         );
+    }
+
+    /// What `search` ran before it read full rows for the newest hits only.
+    fn search_whole(
+        s: &Store,
+        query: &str,
+        network: Option<&str>,
+        buffer: Option<&str>,
+        limit: u32,
+    ) -> Vec<Stored> {
+        let cols = format!("m.{}", COLUMNS.replace(", ", ", m."));
+        let sql = format!(
+            "SELECT {cols} FROM messages_fts f JOIN messages m ON m.id = f.rowid
+             WHERE messages_fts MATCH ?1
+               AND (?2 IS NULL OR m.network = ?2)
+               AND (?3 IS NULL OR m.buffer = ?3){}
+             ORDER BY m.time_ms DESC, m.id DESC LIMIT ?4",
+            s.not_hidden().replace("(text)", "(m.text)")
+        );
+        let mut stmt = s.conn.prepare(&sql).unwrap();
+        stmt.query_map(params![quote_fts(query), network, buffer, limit], row)
+            .unwrap()
+            .collect::<Result<_>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn search_finds_the_same_as_reading_every_hit() {
+        let s = Store::in_memory().unwrap();
+        // Out of order, and with many at the same time.
+        for i in 0..600u64 {
+            let text = match i % 3 {
+                0 => "a common word",
+                1 => "common but unwanted",
+                _ => "something else",
+            };
+            let buffer = if i % 4 == 0 { "#b" } else { "#a" };
+            let net = if i % 5 == 0 { "other" } else { "net" };
+            s.insert(net, &line(buffer, text, (i * 7919) % 40, None))
+                .unwrap();
+        }
+        let mut found = 0;
+        for hidden in [vec![], vec!["unwanted".to_string()]] {
+            s.hide(&hidden).unwrap();
+            for query in ["common", "comm*", "word", "nothing"] {
+                for network in [None, Some("net")] {
+                    for buffer in [None, Some("#a")] {
+                        for limit in [0, 1, 7, 100, 10_000] {
+                            let new = s.search(query, network, buffer, limit).unwrap();
+                            let old = search_whole(&s, query, network, buffer, limit);
+                            assert_eq!(new, old, "{query} {network:?} {buffer:?} {limit}");
+                            found += new.len();
+                        }
+                    }
+                }
+            }
+        }
+        assert!(found > 5000, "{found}");
+    }
+
+    /// Prints how long a search for a common word takes in a large log:
+    /// `cargo test --release -p murk-store -- --ignored --nocapture common_word`
+    #[test]
+    #[ignore = "a measurement"]
+    fn common_word() {
+        let dir = std::env::temp_dir().join(format!("murk-search-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let s = Store::open(dir.join("logs.db")).unwrap();
+        s.conn.execute_batch("BEGIN").unwrap();
+        for i in 0..1_000_000u64 {
+            let text = match i % 2 {
+                0 => "a line of ordinary length with the common word in it",
+                _ => "another line of about the same length without it",
+            };
+            s.insert("net", &line("#a", text, i * 1000, None)).unwrap();
+        }
+        s.conn.execute_batch("COMMIT").unwrap();
+        let time = |what: &str, f: &dyn Fn() -> Vec<Stored>| {
+            let hits = f();
+            let start = std::time::Instant::now();
+            for _ in 0..10 {
+                f();
+            }
+            println!("{what}: {:?}", start.elapsed() / 10);
+            hits
+        };
+        let old = time("every row in full", &|| {
+            search_whole(&s, "common", None, None, 100)
+        });
+        let new = time("the newest in full", &|| {
+            s.search("common", None, None, 100).unwrap()
+        });
+        assert_eq!(new, old);
+        drop(s);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
