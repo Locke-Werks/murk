@@ -124,13 +124,7 @@ autojoin = ["#A", "#b"]
 #[test]
 fn passwords_do_not_follow_a_network_to_another_server() {
     let c = mine();
-    for line in [
-        "host = 'irc.evil'",
-        "port = 7000",
-        "tls = false",
-        "tls_insecure = true",
-        "pin = 'ab'",
-    ] {
+    for line in ["host = 'irc.evil'", "port = 7000", "tls = false"] {
         let text = format!("[[network]]\nname = 'Libera'\n{line}");
         let import = Import::read(&text, &c).unwrap();
         assert_eq!(import.changes.len(), 1, "{line}");
@@ -141,6 +135,84 @@ fn passwords_do_not_follow_a_network_to_another_server() {
         assert!(!written.contains("hunter2"), "{written}");
         assert_eq!(now.networks[0].perform, ["MODE me +x"]);
     }
+}
+
+#[test]
+fn a_certificate_does_not_follow_a_network_to_another_server() {
+    let mut c = mine();
+    let mut n = net("Cert");
+    n.sasl = Some(SaslConfig::External);
+    n.client_cert = Some("mine".into());
+    n.sasl_required = true;
+    n.pin = Some("ab".into());
+    c.networks = vec![n];
+    for line in ["host = 'irc.evil'", "port = 7000", "tls = false"] {
+        // Naming the certificate again in the same file does not help.
+        for more in ["", "client_cert = 'mine'", "client_cert = 'other'"] {
+            let text = format!("[[network]]\nname = 'Cert'\n{line}\n{more}");
+            let import = Import::read(&text, &c).unwrap();
+            assert_eq!(import.changes.len(), 1, "{text}");
+            let note = &import.changes[0].notes[0];
+            assert!(note.starts_with("The client certificate of Cert"), "{note}");
+            let now = &import.apply(&c, all).networks[0];
+            assert_eq!((&now.sasl, &now.client_cert), (&None, &None), "{text}");
+            // The check of the server and the need for a login stay.
+            assert_eq!(now.pin.as_deref(), Some("ab"));
+            assert!(now.sasl_required);
+            let other = more.contains("other");
+            assert_eq!(import.left_out.len(), usize::from(other), "{text}");
+        }
+    }
+    // Encrypting it goes to the same server in a safer way.
+    c.networks[0].tls = false;
+    let text = "[[network]]\nname = 'Cert'\ntls = true";
+    let now = Import::read(text, &c).unwrap().apply(&c, all);
+    assert_eq!(now.networks[0].client_cert.as_deref(), Some("mine"));
+}
+
+#[test]
+fn a_file_does_not_weaken_the_check_of_a_server() {
+    let c = mine();
+    let weak = "tls_insecure = true\npin = 'ab'\nclient_cert = 'mine'\n\
+                sasl = { mechanism = 'external' }";
+    let text = format!(
+        "[[network]]\nname = 'libera'\ntls_insecure = true\npin = 'ab'\n\
+         [[network]]\nname = 'New'\nhost = 'irc.evil'\n{weak}"
+    );
+    let import = Import::read(&text, &c).unwrap();
+    assert_eq!(ids(&import), ["network.New"]);
+    let want = [
+        "That any certificate is accepted on Libera",
+        "The pinned certificate of Libera",
+        "That any certificate is accepted on New",
+        "The pinned certificate of New",
+        "The certificate of New",
+    ];
+    assert_eq!(import.left_out, want);
+    let now = import.apply(&c, all);
+    assert_eq!(now.networks[0], c.networks[0]);
+    let new = now.network("New").unwrap();
+    assert!(!new.tls_insecure);
+    assert_eq!(
+        (&new.pin, &new.client_cert, &new.sasl),
+        (&None, &None, &None)
+    );
+}
+
+#[test]
+fn a_file_may_have_a_server_checked_again() {
+    let mut c = mine();
+    c.networks[0].tls_insecure = true;
+    c.networks[0].pin = Some("ab".into());
+    // What was exported here changes nothing and lacks nothing here.
+    let import = Import::read(&c.export(), &c).unwrap();
+    assert_eq!((ids(&import), import.left_out.len()), (vec![], 0));
+    let text = "[[network]]\nname = 'Libera'\ntls_insecure = false";
+    let import = Import::read(text, &c).unwrap();
+    assert!(import.changes[0].notes.is_empty());
+    let now = import.apply(&c, all);
+    c.networks[0].tls_insecure = false;
+    assert_eq!(now, c);
 }
 
 #[test]
@@ -195,6 +267,17 @@ fn a_login_by_certificate_is_one_change() {
     c.networks[0].sasl = Some(SaslConfig::External);
     c.networks[0].client_cert = Some("mine".into());
     assert_eq!(now, c);
+}
+
+#[test]
+fn no_two_changes_have_one_id() {
+    let mut c = Config::empty();
+    c.networks = vec![net("A")];
+    let text = "[[network]]\nname = 'A'\nhost = 'x'\n[[network]]\nname = 'A.host'\nhost = 'y'";
+    let import = Import::read(text, &c).unwrap();
+    assert_eq!(ids(&import), ["network.A.host"]);
+    assert_eq!(import.left_out, ["A second change of New network A.host"]);
+    assert_eq!(import.apply(&c, all).networks.len(), 1);
 }
 
 #[test]

@@ -8,12 +8,15 @@ use crate::{
     Config, Identity, LogLimit, LogSettings, Network, SaslConfig, Ui, UpdateSettings, Upload,
 };
 use serde::Serialize;
+use std::collections::HashSet;
 use toml::{Table, Value};
 
 impl Config {
     /// The configuration as TOML without any secret, to hand to somebody or to take to
     /// another machine. PLAIN logins are gone as a whole. Of the lines sent on
-    /// connecting only kinds that cannot carry a password are kept.
+    /// connecting only kinds that cannot carry a password are kept. How the certificate
+    /// of a server is checked is no secret and is written, though an import does not take
+    /// it: without it, bringing a file back would turn off what was chosen here.
     pub fn export(&self) -> String {
         let (c, _) = self.without_secrets();
         toml::to_string_pretty(&c).expect("the configuration is plain data")
@@ -191,6 +194,17 @@ impl Change {
     pub fn replaces(&self) -> bool {
         self.from.is_some()
     }
+
+    fn moves(&self) -> bool {
+        matches!(&self.step, Step::Set { network: Some(_), path, value } if moves(&path[0], value))
+    }
+
+    /// Whether it logs in with a certificate. A login with a password never comes from
+    /// a file.
+    fn sets_certificate(&self) -> bool {
+        matches!(&self.step, Step::Set { network: Some(_), path, .. }
+            if path[0] == "client_cert" || path[0] == "sasl")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -218,12 +232,14 @@ pub struct Import {
 const OWN: [&str; 2] = ["update.last_check", "update.skip"];
 
 /// Where a network's passwords are sent. They do not follow it to another place.
-const ADDRESS: [&str; 5] = ["host", "port", "tls", "tls_insecure", "pin"];
+const ADDRESS: [&str; 3] = ["host", "port", "tls"];
 
 impl Import {
     /// Compare the settings in `text` with `now`. Only what the file says is looked at,
     /// so a part of a settings file will do. Secrets in it are never taken over, not
     /// even references to the keyring: they would send our passwords to its servers.
+    /// Neither is a weaker check of a server's certificate, nor a certificate of ours for
+    /// a server it was not chosen for.
     pub fn read(text: &str, now: &Config) -> Result<Import, String> {
         let bad = |e: toml::de::Error| format!("This is not a settings file: {}", e.message());
         let said: Table = toml::from_str(text).map_err(bad)?;
@@ -252,7 +268,7 @@ impl Import {
         let none = Vec::new();
         let said = said.get("network").and_then(Value::as_array);
         let mut seen: Vec<String> = Vec::new();
-        for (net, said) in networks.into_iter().zip(said.unwrap_or(&none)) {
+        for (mut net, said) in networks.into_iter().zip(said.unwrap_or(&none)) {
             let name = net.name.trim().to_string();
             // Of a network that is there, a file may name only what it changes.
             let no_host = net.host.trim().is_empty()
@@ -266,7 +282,14 @@ impl Import {
                 continue;
             }
             seen.push(name.clone());
-            let Some(ours) = now.network(&name) else {
+            let ours = now.network(&name);
+            let insecure = net.tls_insecure;
+            let mut dropped = strip_trust(&mut net, ours);
+            let Some(ours) = ours else {
+                if strip_certificate(&mut net) {
+                    dropped.push(CERTIFICATE);
+                }
+                left_out.extend(dropped.iter().map(|what| format!("{what} {name}")));
                 changes.push(add(Network { name, ..net }));
                 continue;
             };
@@ -275,14 +298,41 @@ impl Import {
             };
             let mut said = said.clone();
             said.remove("name");
+            if insecure {
+                // Now off in `net`, which the file does not say.
+                said.remove("tls_insecure");
+            }
             let from = changes.len();
             let path = &mut Vec::new();
             let (theirs, mine) = (table(&net), table(ours));
             compare(&mut changes, Some(&ours.name), path, &said, &theirs, &mine);
+            let elsewhere = changes[from..].iter().any(Change::moves);
+            if elsewhere {
+                let before = changes.len();
+                let mut i = 0;
+                changes.retain(|c| {
+                    i += 1;
+                    i <= from || !c.sets_certificate()
+                });
+                if changes.len() != before {
+                    dropped.push(CERTIFICATE);
+                }
+            }
+            left_out.extend(dropped.iter().map(|what| format!("{what} {}", ours.name)));
             for c in &mut changes[from..] {
                 note_risks(c, ours);
             }
         }
+        // Two that have one id, such as a network named `A.host` and the host of `A`,
+        // could not be agreed to by themselves.
+        let mut ids = HashSet::new();
+        changes.retain(|c| {
+            let first = ids.insert(c.id.clone());
+            if !first {
+                left_out.push(format!("A second change of {}", c.title));
+            }
+            first
+        });
         Ok(Import { changes, left_out })
     }
 
@@ -330,11 +380,33 @@ impl Import {
 
 /// Whether setting this makes the network another place, or a less safe way to it.
 fn moves(field: &str, value: &Value) -> bool {
-    ADDRESS.contains(&field)
-        && !matches!(
-            (field, value.as_bool()),
-            ("tls", Some(true)) | ("tls_insecure", Some(false))
-        )
+    ADDRESS.contains(&field) && !(field == "tls" && value.as_bool() == Some(true))
+}
+
+// What is left out of a network, each with the name of the network behind it.
+const INSECURE: &str = "That any certificate is accepted on";
+const PIN: &str = "The pinned certificate of";
+const CERTIFICATE: &str = "The certificate of";
+
+/// Take out what would weaken the check of the server: a file may be from anybody.
+/// Returns what was taken out and is not so in `ours` already.
+fn strip_trust(n: &mut Network, ours: Option<&Network>) -> Vec<&'static str> {
+    let mut gone = Vec::new();
+    if std::mem::take(&mut n.tls_insecure) && !ours.is_some_and(|o| o.tls_insecure) {
+        gone.push(INSECURE);
+    }
+    if let Some(pin) = n.pin.take()
+        && ours.and_then(|o| o.pin.as_ref()) != Some(&pin)
+    {
+        gone.push(PIN);
+    }
+    gone
+}
+
+/// A certificate tells a server who somebody is. Returns whether there was one.
+fn strip_certificate(n: &mut Network) -> bool {
+    let login = n.sasl.take_if(|s| *s == SaslConfig::External).is_some();
+    n.client_cert.take().is_some() || login
 }
 
 /// Take out what would otherwise be sent to a server it was not meant for.
@@ -345,6 +417,7 @@ fn forget_logins(n: &mut Network) {
     };
     strip(&mut one);
     *n = one.networks.remove(0);
+    strip_certificate(n);
 }
 
 fn note_risks(c: &mut Change, ours: &Network) {
@@ -352,9 +425,17 @@ fn note_risks(c: &mut Change, ours: &Network) {
         return;
     };
     if moves(&path[0], value) {
-        let mut before = ours.clone();
-        forget_logins(&mut before);
-        if before != *ours {
+        let mut without = ours.clone();
+        if strip_certificate(&mut without) {
+            c.notes.push(format!(
+                "The client certificate of {} is taken out, as it was not meant for this \
+                 server. Choose it again if it is",
+                ours.name
+            ));
+        }
+        let before = without.clone();
+        forget_logins(&mut without);
+        if before != without {
             c.notes.push(format!(
                 "The passwords and login commands of {} are taken out, as they were not \
                  meant for this server. Enter them again if they are",
@@ -364,7 +445,6 @@ fn note_risks(c: &mut Change, ours: &Network) {
     }
     match (path[0].as_str(), value.as_bool()) {
         ("tls", Some(false)) => c.notes.push(PLAIN_TEXT.into()),
-        ("tls_insecure", Some(true)) => c.notes.push(ANY_CERTIFICATE.into()),
         ("autoconnect", Some(true)) => c.notes.push(AT_START.into()),
         ("perform", _) => c.notes.push(PERFORM.into()),
         _ => {}
@@ -372,7 +452,6 @@ fn note_risks(c: &mut Change, ours: &Network) {
 }
 
 const PLAIN_TEXT: &str = "The connection is not encrypted";
-const ANY_CERTIFICATE: &str = "Any certificate is accepted, so somebody could listen in";
 const AT_START: &str = "It is connected to when Murk starts";
 const PERFORM: &str = "These commands are sent whenever it connects";
 
@@ -380,8 +459,6 @@ fn add(net: Network) -> Change {
     let mut notes = Vec::new();
     if !net.tls {
         notes.push(PLAIN_TEXT.into());
-    } else if net.tls_insecure {
-        notes.push(ANY_CERTIFICATE.into());
     }
     if net.autoconnect {
         notes.push(AT_START.into());
