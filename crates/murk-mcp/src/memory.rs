@@ -92,8 +92,17 @@ impl Note {
         format!("note {} ({date}): {}", self.id(), self.text)
     }
 
+    /// What this takes in the agent's context. Claude Code writes `'` and `&` in an
+    /// attribute as `&apos;` and `&amp;`, and a tool result doubles a backslash.
     fn cost(&self) -> usize {
-        self.shown().len() + BETWEEN.len()
+        let shown = self.shown();
+        let escapes = shown.bytes().map(|b| match b {
+            b'\'' => 5,
+            b'&' => 4,
+            b'\\' => 1,
+            _ => 0,
+        });
+        shown.len() + escapes.sum::<usize>() + BETWEEN.len()
     }
 
     fn too_long(&self) -> bool {

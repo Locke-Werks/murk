@@ -182,7 +182,8 @@ each:
 | saved, deleted, listed | 10 times an hour each |
 | read from the file | the last 2 MB |
 
-The sizes include the labels the agent sees. As an estimate, a full channel costs about
+The sizes include the labels the agent sees. In the channel sizes an apostrophe, a quotation
+mark or an ampersand counts as five or six bytes, because Claude Code writes them out. As an estimate, a full channel costs about
 1,500 tokens and all channels together about 4,000, more in languages that do not use
 the Latin alphabet. `list_notes` costs up to a full channel each time. A note that would
 go over a limit is refused and the agent is told to delete or combine notes. If you write

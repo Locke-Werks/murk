@@ -225,6 +225,30 @@ fn a_channel_holds_exactly_its_budget() {
 }
 
 #[test]
+fn characters_the_client_escapes_count_as_they_arrive() {
+    let b = Bench::new();
+    let line = |i: usize, c: &str| format!("#one {i:02}{}\n", c.repeat(298));
+    for (c, escaped) in [("'", "&apos;"), ("\"", "&apos;"), ("&", "&amp;")] {
+        b.write((0..20).map(|i| line(i, c)).collect::<String>());
+        let n = b.list("#one");
+        assert!(n.left_out > 0 && !n.shown.is_empty());
+        let arrives = n.attributes()[0]
+            .1
+            .replace('&', "&amp;")
+            .replace('\'', "&apos;");
+        assert!(arrives.contains(escaped));
+        assert!(arrives.len() + label("#one") <= CHANNEL_BYTES, "{c}");
+        // Saving counts the same way, so what is saved also fits.
+        b.write((0..n.shown.len()).map(|i| line(i, c)).collect::<String>());
+        assert!(b.save("#one", &c.repeat(300)).is_err());
+        assert_eq!(b.list("#one").left_out, 0);
+    }
+    b.write((0..20).map(|i| line(i, "\\")).collect::<String>());
+    let n = b.list("#one");
+    assert!(n.left_out > 0 && n.json()["notes"].to_string().len() <= CHANNEL_BYTES);
+}
+
+#[test]
 fn all_channels_together_hold_exactly_their_budget() {
     let b = Bench::new();
     let cost = "note n12345678 (2026-01-02): ".len() + BETWEEN.len();
