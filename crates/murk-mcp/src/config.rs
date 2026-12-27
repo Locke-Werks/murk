@@ -46,6 +46,21 @@ pub struct Config {
     pub agent: Agent,
     #[serde(default)]
     pub web: Web,
+    #[serde(default)]
+    pub memory: Memory,
+}
+
+/// Notes the agent keeps for its next session, in memory.md beside the config.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Memory {
+    pub enabled: bool,
+}
+
+impl Default for Memory {
+    fn default() -> Self {
+        Memory { enabled: true }
+    }
 }
 
 /// Looking things up. Everything is off unless switched on here.

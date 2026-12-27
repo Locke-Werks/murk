@@ -39,6 +39,15 @@ pub enum Wake {
     Opener { channel: String },
 }
 
+impl Wake {
+    pub fn channel(&self) -> &str {
+        match self {
+            Wake::Message(m) => &m.channel,
+            Wake::Batch { channel, .. } | Wake::Opener { channel } => channel,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Clock {
     pub now: Instant,

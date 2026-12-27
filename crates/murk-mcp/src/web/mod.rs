@@ -18,6 +18,11 @@ mod text;
 
 pub use picture::Picture;
 
+/// Outside text on one line, without characters nobody sees or angle brackets.
+pub(crate) fn one_line(s: &str) -> String {
+    text::line(s, usize::MAX)
+}
+
 use crate::config::{self, Config};
 use crate::gate::Gate;
 use crate::irc::Irc;

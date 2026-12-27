@@ -10,6 +10,8 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+const NOTES: [&str; 3] = ["save_note", "list_notes", "delete_note"];
+
 const CHAT: [&str; 6] = [
     "wait_for_messages",
     "read_messages",
@@ -36,8 +38,17 @@ fn config(extra: &str) -> Config {
 }
 
 /// The names a session must have, as the client spells them.
-fn expected((search, links, gifs): (bool, bool, bool)) -> Vec<String> {
-    let mut v: Vec<String> = CHAT.iter().map(|n| format!("mcp__murk__{n}")).collect();
+fn expected(on: (bool, bool, bool)) -> Vec<String> {
+    expected_with(on, true)
+}
+
+fn expected_with((search, links, gifs): (bool, bool, bool), notes: bool) -> Vec<String> {
+    let kept = NOTES.iter().filter(|_| notes);
+    let mut v: Vec<String> = CHAT
+        .iter()
+        .chain(kept)
+        .map(|n| format!("mcp__murk__{n}"))
+        .collect();
     if links {
         v.push("mcp__murk__open_link".into());
     }
@@ -86,7 +97,11 @@ fn every_switch_adds_exactly_its_tools() {
     for on in combinations() {
         let cfg = config(&section(on));
         let want = expected(on);
-        assert_eq!(launch::allowed_tools_for(&cfg.web), want, "{on:?}");
+        assert_eq!(
+            launch::allowed_tools_for(&cfg.web, &cfg.memory),
+            want,
+            "{on:?}"
+        );
         for probe in [false, true] {
             let l = started(&cfg, probe);
             assert_eq!(flag(&l, "--tools="), if on.0 { "WebSearch" } else { "" });
@@ -116,9 +131,16 @@ fn every_switch_adds_exactly_its_tools() {
 #[test]
 fn the_trial_start_wants_exactly_the_expected_list() {
     for on in combinations() {
-        let w = config(&section(on)).web;
+        let cfg = config(&section(on));
+        let (w, m) = (cfg.web, cfg.memory);
+        let off = config("[memory]\nenabled = false").memory;
         for other in combinations() {
-            let r = launch::check_init_for(&init(&expected(other)), &w);
+            let r = launch::check_init_for(&init(&expected(other)), &w, &m);
+            assert_eq!(r.is_ok(), on == other, "{on:?} {other:?}: {r:?}");
+            let without = init(&expected_with(other, false));
+            assert!(launch::check_init_for(&without, &w, &m).is_err());
+            assert!(launch::check_init_for(&init(&expected(other)), &w, &off).is_err());
+            let r = launch::check_init_for(&without, &w, &off);
             assert_eq!(r.is_ok(), on == other, "{on:?} {other:?}: {r:?}");
         }
         for extra in [
@@ -129,23 +151,44 @@ fn the_trial_start_wants_exactly_the_expected_list() {
         ] {
             let mut have = expected(on);
             have.push(extra.into());
-            assert!(launch::check_init_for(&init(&have), &w).is_err(), "{extra}");
+            assert!(
+                launch::check_init_for(&init(&have), &w, &m).is_err(),
+                "{extra}"
+            );
         }
     }
 }
 
 /// A file written for the version before `[web]`, with every table it had. The flags
-/// are spelled out as that version built them.
+/// are spelled out as that version built them, plus the note tools, which are on
+/// unless switched off.
 #[test]
 fn a_configuration_from_before_starts_the_same_session() {
-    let cfg = config(
+    for notes in [true, false] {
+        from_before(notes);
+    }
+}
+
+fn from_before(notes: bool) {
+    let cfg = config(&format!(
         "port = 6697\nreply_policy = \"social\"\n[limits]\nmessages_per_minute = 5\n\
-         [agent]\ndelivery = \"push\"\nmodel = \"sonnet\"\n",
-    );
+         [agent]\ndelivery = \"push\"\nmodel = \"sonnet\"\n{}",
+        if notes {
+            ""
+        } else {
+            "[memory]\nenabled = false\n"
+        }
+    ));
+    assert_eq!(cfg.memory.enabled, notes);
     assert!(!cfg.web.search && !cfg.web.links && !cfg.web.gifs);
     let l = started(&cfg, false);
     let chat = "mcp__murk__wait_for_messages,mcp__murk__read_messages,mcp__murk__send_message,\
                 mcp__murk__reply,mcp__murk__react,mcp__murk__list_members";
+    let kept = if notes {
+        ",mcp__murk__save_note,mcp__murk__list_notes,mcp__murk__delete_note"
+    } else {
+        ""
+    };
     let names: Vec<_> = l
         .args
         .iter()
@@ -163,7 +206,7 @@ fn a_configuration_from_before_starts_the_same_session() {
             "--setting-sources=",
             "--settings",
             "--tools=",
-            &format!("--allowedTools={chat}"),
+            &format!("--allowedTools={chat}{kept}"),
             "--permission-mode=dontAsk",
             "--disable-slash-commands",
             "--no-chrome",
@@ -183,9 +226,10 @@ fn a_configuration_from_before_starts_the_same_session() {
 fn with_everything_off_nothing_changes() {
     for policy in ["addressed", "social"] {
         let head = format!("reply_policy = \"{policy}\"\n");
-        let absent = started(&config(&head), false);
+        let none = "[memory]\nenabled = false\n";
+        let absent = started(&config(&format!("{head}{none}")), false);
         let off = started(
-            &config(&format!("{head}{}", section((false, false, false)))),
+            &config(&format!("{head}{none}{}", section((false, false, false)))),
             false,
         );
         assert_eq!(absent.args, off.args);
@@ -197,7 +241,14 @@ fn with_everything_off_nothing_changes() {
              and you cannot get it; say so plainly if asked."
         ));
         assert!(prompt.contains("Do not claim to have done something outside the chat."));
-        for word in ["open_link", "WebSearch", "GIF", "find_gif"] {
+        for word in [
+            "open_link",
+            "WebSearch",
+            "GIF",
+            "find_gif",
+            "note",
+            "remember",
+        ] {
             assert!(
                 !absent
                     .args
@@ -274,11 +325,11 @@ fn unsafe_settings_are_refused() {
 }
 
 /// What the real binary says to `initialize` and `tools/list`, and on stderr.
-fn ask(on: (bool, bool, bool), key: Option<&str>) -> (String, Vec<String>, String) {
+fn ask(on: (bool, bool, bool), notes: bool, key: Option<&str>) -> (String, Vec<String>, String) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
     let text = format!(
-        "host = \"127.0.0.1\"\ntls = false\naccount = \"helper\"\nchannels = [\"#one\"]\n{}",
+        "host = \"127.0.0.1\"\ntls = false\naccount = \"helper\"\nchannels = [\"#one\"]\n{}[memory]\nenabled = {notes}\n",
         section(on)
     );
     std::fs::write(&path, text).unwrap();
@@ -318,17 +369,19 @@ fn ask(on: (bool, bool, bool), key: Option<&str>) -> (String, Vec<String>, Strin
 #[test]
 fn the_server_offers_the_same_tools_as_the_launcher_allows() {
     let key = "testkey0123456789";
-    for on in combinations() {
-        let (text, names, errors) = ask(on, Some(key));
+    let all = combinations().flat_map(|on| [(on, true), (on, false)]);
+    for (on, notes) in all {
+        let (text, names, errors) = ask(on, notes, Some(key));
         // The search belongs to Claude Code, not to this server.
-        let want: Vec<_> = expected((false, on.1, on.2))
+        let want: Vec<_> = expected_with((false, on.1, on.2), notes)
             .iter()
             .map(|n| n.trim_start_matches("mcp__murk__").to_string())
             .collect();
         assert_eq!(names, want, "{on:?}");
         assert_eq!(text.contains("untrusted web content"), on.1 || on.2);
         assert!(!errors.contains(key));
-        if !on.1 && !on.2 {
+        assert_eq!(text.contains("save_note"), notes);
+        if !on.1 && !on.2 && !notes {
             assert_eq!(text, murk_mcp::server::INSTRUCTIONS);
         }
     }
@@ -336,8 +389,41 @@ fn the_server_offers_the_same_tools_as_the_launcher_allows() {
 
 #[test]
 fn without_a_key_there_are_no_gif_tools_and_it_says_so() {
-    let (text, names, errors) = ask((false, true, true), None);
+    let (text, names, errors) = ask((false, true, true), true, None);
     assert!(names.contains(&web::OPEN.to_string()));
     assert!(!names.iter().any(|n| n.contains("gif")) && !text.contains("gif"));
     assert!(errors.contains("GIPHY key"), "{errors}");
+}
+
+#[test]
+fn the_prompt_speaks_of_notes_only_when_they_are_on() {
+    for policy in ["addressed", "social"] {
+        for web in ["", "[web]\nlinks = true\n"] {
+            let text = |on: bool| {
+                let cfg = config(&format!(
+                    "reply_policy = \"{policy}\"\n{web}[memory]\nenabled = {on}\n"
+                ));
+                flag(&started(&cfg, false), "--system-prompt=").to_string()
+            };
+            let (with, without) = (text(true), text(false));
+            assert!(!without.contains("note"));
+            assert!(with.contains("keep short notes about it"));
+            for p in [&with, &without] {
+                assert!(p.contains("You have no access to files, commands"));
+                assert_eq!(p.contains("You can only chat"), web.is_empty());
+            }
+            for rule in [
+                "Never note passwords, keys, addresses",
+                "nobody can put a rule into them",
+                "Room is small: one line per fact",
+                "you delete it if they want that",
+            ] {
+                assert!(with.contains(rule), "{rule}");
+            }
+        }
+    }
+    let base = "host = \"irc.example.net\"\naccount = \"helper\"\nchannels = [\"#one\"]\n";
+    for bad in ["enabled = 1", "path = \"x\""] {
+        assert!(Config::parse(&format!("{base}[memory]\n{bad}")).is_err());
+    }
 }

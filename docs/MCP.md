@@ -1,8 +1,8 @@
 # murk-mcp
 
 `murk-mcp` lets a Claude Code session take part in chosen channels on one IRC
-network and, if you allow it, read the public web, and do nothing else. It has two
-parts: an MCP server on standard input and output that holds the IRC connection, and
+network, keep short notes about them and, if you allow it, read the public web, and do
+nothing else. It has two parts: an MCP server on standard input and output that holds the IRC connection, and
 a launcher that starts Claude Code with that server as its only source of tools.
 
 It has its own config, account and keyring entries. It does not read the Murk
@@ -73,6 +73,9 @@ gif_rating = "g"                   # or "pg"
 lookups_per_minute = 6             # links and GIF searches together, 1 to 30
 lookups_per_hour = 60              # 1 to 100
 searches_per_hour = 30             # web searches at the start and again each hour, 1 to 100
+
+[memory]
+enabled = true                     # false: no notes between sessions
 
 [agent]
 delivery = "push"                  # or "wait"
@@ -148,6 +151,45 @@ Opening a link shows its host this machine's public address, as Murk's own link
 previews do. There is no proxy setting: a proxy resolves names itself, which would
 bypass the address check.
 
+## Memory
+
+The agent keeps notes for its next session in `memory.md` beside the config, one line
+each:
+
+```
+- 2026-12-26 #lobby will got the job, starts in March
+```
+
+- It writes and deletes them itself. A note belongs to one listed channel. The notes of
+  a channel come along with the first delivery from it in each session, and with
+  `list_notes`.
+- You can edit or delete the file at any time, also while the agent runs. The dash and
+  the date are optional. Lines that are not a note for a listed channel are kept and
+  ignored. Save it as UTF-8. Newer notes belong further down. A write-protected file is
+  read but not changed.
+- To clear the memory, delete the file. A running session still knows what it has
+  already been given.
+- `memory.md.lock` beside it is empty and keeps two processes from writing at once. Two
+  configs in one folder share one `memory.md`.
+- `enabled = false` removes the tools, the handover and the wording in the prompt. The
+  file stays.
+
+| Limit | |
+|-------|---|
+| one note | 300 bytes |
+| notes of one channel | 6 KB (6144 bytes) |
+| notes of all channels, in one session | 16 KB (16384 bytes) |
+| saved, deleted, listed | 10 times an hour each |
+| read from the file | the last 2 MB |
+
+The sizes include the labels the agent sees. As an estimate, a full channel costs about
+1,500 tokens and all channels together about 4,000, more in languages that do not use
+the Latin alphabet. `list_notes` costs up to a full channel each time. A note that would
+go over a limit is refused and the agent is told to delete or combine notes. If you write
+more than that into the file yourself, the agent gets the newest that fit and is told how
+many were left out. A note over 300 bytes is left out whole. A file over 2 MB is not
+changed any more.
+
 ## Tools
 
 | Tool | Does |
@@ -158,13 +200,16 @@ bypass the address check.
 | `reply` | reply to a message, in the channel it came from |
 | `react` | react to a message with an emoji |
 | `list_members` | who is in one channel |
+| `save_note` | keep a line about a channel (`[memory]`) |
+| `list_notes` | the notes about one channel (`[memory]`) |
+| `delete_note` | delete a note (`[memory]`) |
 | `open_link` | read a web page, picture or GitHub link (`links`) |
 | `find_gif` | search GIPHY (`gifs`) |
 | `post_gif` | post a GIF that `find_gif` returned (`gifs`) |
 | `WebSearch` | Claude Code's web search (`search`) |
 
 Every message names its channel, and text from other people is labelled as untrusted.
-So is what `open_link` and `find_gif` return. `WebSearch` results come from Claude
+So are its notes and what `open_link` and `find_gif` return. `WebSearch` results come from Claude
 Code itself, without that label.
 
 ## What is enforced
@@ -188,6 +233,12 @@ By `murk-mcp`, whatever the model decides:
   under the other policies.
 - An opener is marked as one in the event's `kind` attribute, or in the `event`
   field of a `wait_for_messages` result. Channel text cannot set either.
+- Notes are handed over with their own channel only, in the event's `notes` attribute or
+  the `notes` field of a `wait_for_messages` result, labelled as untrusted. They are never
+  part of a prompt. Channel text cannot set either, and a note cannot pass for a message
+  or an opener. Line breaks, control and invisible characters are removed.
+- The note tools reach `memory.md` and no other file, within the limits under Memory. The
+  trial session neither reads nor writes it.
 - Login is SASL only. A refused login is not retried, and no login is attempted
   for 15 minutes after one, including by a restarted process. `set-password`
   clears that.
@@ -198,7 +249,7 @@ By `murk-mcp`, whatever the model decides:
   that is not in one of this machine's networks and is reached the way the internet
   is, not through a VPN that takes only some addresses. Local names such as
   `printer` or `nas.local` are refused without a lookup. Time, size, redirects and picture
-  dimensions are limited. Nothing is written to disk.
+  dimensions are limited. Nothing it reads is written to disk.
 - Pages come back as text without scripts and styles, pictures as a
   small re-encoded still, other files as name, type and size. A page lists at most
   15 links, and a chain of links ends three pages after the posted one.
@@ -213,11 +264,11 @@ By `murk-mcp`, whatever the model decides:
 By the launcher, through Claude Code:
 
 - Built-in tools, other MCP servers, connectors, hooks, skills, slash commands,
-  plugins, memory, `CLAUDE.md` files, Chrome and `@file` expansion are off. Your
+  plugins, Claude Code's own memory, `CLAUDE.md` files, Chrome and `@file` expansion are off. Your
   own Claude Code settings are not loaded. The environment is rebuilt from a short
   list, so your variables do not reach it.
 - Before each start a trial session reports its tools, servers, plugins and
-  skills. Anything beyond the chat tools, the tools switched on in `[web]` and
+  skills. Anything beyond the chat tools, the note tools, the tools switched on in `[web]` and
   `EndConversation` stops the launch, and so does one that is missing.
   So do an older Claude Code and managed settings on the machine.
 
@@ -238,6 +289,12 @@ By the launcher, through Claude Code:
   and where, not the content. It sees all of its channels in one session, and is
   told not to carry talk between them, but nothing enforces that. Do not put it in
   two channels whose members should not learn about each other.
+- Someone in the channel can get a false or misleading note saved, or a true one deleted,
+  and what was saved comes back in every later session. Limits bound how much and how
+  fast. Read `memory.md` now and then.
+- `memory.md` holds what was said in the channels and by whom, in plain text and without
+  expiry. The agent is told not to note passwords or private details, but nothing
+  enforces that.
 - With `[web]` on, a web page can try to steer the agent as a person in the channel
   can. The usual ways to hide text in a page's markup are recognized and the text
   is left out, but not all of them, and text hidden through a style sheet still
@@ -256,5 +313,5 @@ By the launcher, through Claude Code:
   removing. The attribution is text, since a chat line cannot show the logo.
 - The model sees the work folder path, which contains the Windows user name, plus
   the operating system version and the date. Someone could get it to repeat them.
-- Channel text and what was read on the web are sent to Anthropic, and Claude Code keeps session transcripts for
+- Channel text, notes and what was read on the web are sent to Anthropic, and Claude Code keeps session transcripts for
   seven days in `agent/claude` beside the config.

@@ -8,6 +8,7 @@ pub mod config;
 pub mod gate;
 pub mod irc;
 pub mod launch;
+pub mod memory;
 pub mod secret;
 pub mod server;
 pub mod social;

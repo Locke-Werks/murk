@@ -12,8 +12,8 @@ const USAGE: &str = "murk-mcp: a chat-only MCP server for one IRC network
   murk-mcp forget-token     remove it
   murk-mcp set-gif-key      store a GIPHY API key, for web.gifs
   murk-mcp forget-gif-key   remove it
-  murk-mcp agent            run Claude Code as the agent, with only the chat tools
-                            and what [web] in the config switches on
+  murk-mcp agent            run Claude Code as the agent, with only the chat tools,
+                            its notes and what [web] in the config switches on
   murk-mcp agent --print    show the command line and environment names, start nothing
 
   --config <path>           use another config file
