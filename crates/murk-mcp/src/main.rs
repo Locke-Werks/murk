@@ -1,5 +1,5 @@
 use murk_mcp::config::{self, Config};
-use murk_mcp::{launch, secret, server};
+use murk_mcp::{launch, relay, secret, server};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -12,6 +12,8 @@ const USAGE: &str = "murk-mcp: a chat-only MCP server for one IRC network
   murk-mcp forget-token     remove it
   murk-mcp set-gif-key      store a GIPHY API key, for web.gifs
   murk-mcp forget-gif-key   remove it
+  murk-mcp relay-login      sign in to the relay in web.relay, through the browser
+  murk-mcp relay-logout     forget that sign-in
   murk-mcp agent            run Claude Code as the agent, with only the chat tools,
                             its notes and what [web] in the config switches on
   murk-mcp agent --print    show the command line and environment names, start nothing
@@ -93,6 +95,18 @@ fn run() -> Result<u8, String> {
             Ok(0)
         }
         "forget-gif-key" => secret::forget_gif_key().map(|()| 0),
+        "relay-login" => {
+            let cfg = load()?;
+            let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+            rt.block_on(relay::sign_in(&cfg, &path))?;
+            eprintln!("signed in");
+            Ok(0)
+        }
+        "relay-logout" => {
+            let cfg = load()?;
+            let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+            rt.block_on(relay::sign_out(&cfg, &path)).map(|()| 0)
+        }
         "agent" => match launch::run(&launch::settle(load()?), &path)? {
             launch::Ended::Exited(code) => Ok(code as u8),
             launch::Ended::ByAgent => {

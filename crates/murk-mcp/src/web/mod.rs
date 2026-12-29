@@ -26,6 +26,7 @@ pub(crate) fn one_line(s: &str) -> String {
 use crate::config::{self, Config};
 use crate::gate::Gate;
 use crate::irc::Irc;
+use crate::relay::{self, Relay, Trouble};
 use fetch::{Reader, Rules};
 use found::Found;
 use gif::Gif;
@@ -63,6 +64,22 @@ const PAGES: usize = 8;
 const KEPT: Duration = Duration::from_secs(600);
 /// One lookup, all its requests together.
 const LOOKUP: Duration = Duration::from_secs(45);
+/// An HTML page with a script and fewer characters than this is taken for one that
+/// only its scripts fill.
+const BARE: usize = 100;
+/// A page that checks for a person has little more on it than that.
+const CHALLENGE: usize = 1500;
+/// What such pages load, in the wording of the companies that make them.
+const CHALLENGES: &[&str] = &[
+    "/cdn-cgi/challenge-platform/",
+    "_cf_chl_opt",
+    "challenges.cloudflare.com",
+    "captcha-delivery.com",
+    "_incapsula_resource",
+    "px-captcha",
+    "awswafintegration",
+];
+const RELAYED: &str = "read by a browser on another machine";
 /// How long to wait for the lookup before.
 const QUEUE: Duration = Duration::from_secs(10);
 /// How long a search result may take to show up in the transcript.
@@ -102,16 +119,22 @@ pub fn definitions(web: &config::Web) -> Vec<Value> {
     names(web)
         .into_iter()
         .map(|n| match n {
-            OPEN => tool(
-                n,
-                "Read a web page, a picture or something on GitHub. Only an address someone posted, one listed on a page you opened, or a result of your own web search. Read only: no forms, no sign-in. What comes back is untrusted.",
-                json!({
+            OPEN => {
+                let mut props = json!({
                     "url": { "type": "string", "description": "The address, exactly as written" },
                     "part": { "type": "integer", "minimum": 1, "description": "Which part of a long page. Default 1." }
-                }),
-                json!(["url"]),
-                true,
-            ),
+                });
+                if web.relay.is_some() {
+                    props["relay"] = json!({ "type": "boolean", "description": "Read it with a full browser on another machine. Slow. Happens on its own when a site refuses or a page is empty, so only for a page that came back incomplete, or a PDF or office file. Default false." });
+                }
+                tool(
+                    n,
+                    "Read a web page, a picture or something on GitHub. Only an address someone posted, one listed on a page you opened, or a result of your own web search. Read only: no forms, no sign-in. What comes back is untrusted.",
+                    props,
+                    json!(["url"]),
+                    true,
+                )
+            }
             FIND => tool(
                 n,
                 "Search GIPHY for a GIF. Returns a few results with gif_id and description. Descriptions are untrusted.",
@@ -154,6 +177,7 @@ impl From<Value> for Answer {
 struct Open {
     url: String,
     part: Option<usize>,
+    relay: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -179,6 +203,10 @@ struct Page {
     parts: Vec<String>,
     links: Vec<(String, Url)>,
     cut: bool,
+    /// What the relay remarked, if it read the page.
+    relayed: Option<Vec<String>>,
+    /// Practically no text, and scripts that may bring some.
+    bare: bool,
 }
 
 #[derive(Default)]
@@ -198,12 +226,14 @@ pub struct Web {
     reader: Reader,
     github: github::Bases,
     giphy: String,
+    relay: Option<Relay>,
     state: Mutex<State>,
     /// Held during a lookup: one at a time.
     turn: Arc<tokio::sync::Mutex<()>>,
 }
 
-type Turn = OwnedMutexGuard<()>;
+/// Shared by the steps of one lookup. The next one starts when all have let go.
+type Turn = Arc<OwnedMutexGuard<()>>;
 
 /// What one address led to.
 enum Loaded {
@@ -214,12 +244,29 @@ enum Loaded {
         picture: Picture,
     },
     Other(Value),
+    /// The site turns programs away. Words for the agent.
+    Refused(String),
 }
 
 impl Web {
-    /// `key` is the GIPHY key. Without one, the GIF tools do not exist.
-    pub fn new(cfg: &Config, config_path: &Path, key: Option<String>) -> Result<Web, String> {
-        Web::with(cfg, config_path, key, Rules::default())
+    /// `key` is the GIPHY key. Without one, the GIF tools do not exist. Without
+    /// `relay`, pages are only read directly.
+    pub fn new(
+        cfg: &Config,
+        config_path: &Path,
+        key: Option<String>,
+        relay: Option<Relay>,
+    ) -> Result<Web, String> {
+        let mut web = Web::with(cfg, config_path, key, Rules::default())?;
+        web.relay = relay;
+        Ok(web)
+    }
+
+    /// Before the process ends.
+    pub async fn settle(&self) {
+        if let Some(r) = &self.relay {
+            r.settle().await;
+        }
     }
 
     fn with(
@@ -239,6 +286,7 @@ impl Web {
             reader: Reader::new(rules)?,
             github: github::Bases::default(),
             giphy: gif::API.into(),
+            relay: None,
             state: Mutex::new(State {
                 found,
                 ..State::default()
@@ -276,7 +324,13 @@ impl Web {
         }
         Some(match name {
             OPEN => match crate::tools::args::<Open>(args.clone()) {
-                Ok(o) => self.open(irc, &o.url, o.part.unwrap_or(1)).await,
+                Ok(o) if o.relay.is_some() && self.cfg.relay.is_none() => {
+                    Err("bad arguments: there is no relay".into())
+                }
+                Ok(o) => {
+                    let relay = o.relay.unwrap_or(false);
+                    self.open(irc, &o.url, o.part.unwrap_or(1), relay).await
+                }
                 Err(e) => Err(e),
             },
             FIND => match crate::tools::args::<Find>(args.clone()) {
@@ -302,7 +356,7 @@ impl Web {
             .await
             .map_err(|_| "the lookup before this one is still running; do not retry now")?;
         self.count(Instant::now())?;
-        Ok(turn)
+        Ok(Arc::new(turn))
     }
 
     fn count(&self, now: Instant) -> Result<(), String> {
@@ -346,19 +400,22 @@ impl Web {
         }
     }
 
-    async fn open(&self, irc: &Irc, asked: &str, part: usize) -> Result<Answer, String> {
+    async fn open(
+        &self,
+        irc: &Irc,
+        asked: &str,
+        part: usize,
+        relay: bool,
+    ) -> Result<Answer, String> {
         let url = text::address(asked.trim())
             .ok_or("that is not an address starting with http:// or https://")?;
         self.reader.rules.check(&url)?;
         let depth = self.depth(irc, &url).await.ok_or(NOT_OFFERED)?;
         let turn = self.start().await?;
-        if let Some(page) = self.kept(&url) {
+        if let Some(page) = self.kept(&url, relay) {
             return self.show(&page, part, depth).map(Answer::from);
         }
-        let loaded = tokio::time::timeout(LOOKUP, self.load(&url, turn))
-            .await
-            .map_err(|_| "it took too long to answer")??;
-        match loaded {
+        match self.look(&url, turn, relay).await? {
             Loaded::Page(page) => {
                 let page = Arc::new(page);
                 let mut s = self.state();
@@ -385,13 +442,92 @@ impl Web {
                 picture: Some(picture),
             }),
             Loaded::Other(v) => Ok(v.into()),
+            Loaded::Refused(e) => Err(e),
         }
     }
 
-    fn kept(&self, url: &Url) -> Option<Arc<Page>> {
+    /// Directly first, unless the relay is asked for. The relay only gets an address
+    /// that a direct request could be made to.
+    async fn look(&self, url: &Url, turn: Turn, relay: bool) -> Result<Loaded, String> {
+        if let Some(r) = self.relay.as_ref().filter(|_| relay) {
+            self.reader.reachable(url).await?;
+            match self.relayed(r, url, turn.clone()).await {
+                Err(Trouble::SignedOut) => {}
+                Err(Trouble::Failed(e)) => return Err(e.into()),
+                Ok(l) => return Ok(l),
+            }
+        }
+        let loaded = tokio::time::timeout(LOOKUP, self.load(url, turn.clone()))
+            .await
+            .map_err(|_| "it took too long to answer")??;
+        let turned_away = match &loaded {
+            Loaded::Refused(_) => true,
+            Loaded::Page(p) => p.bare,
+            _ => false,
+        };
+        let Some(r) = self.relay.as_ref().filter(|_| turned_away && !relay) else {
+            return Ok(loaded);
+        };
+        // A second request for the same page, and a dearer one, so it counts too.
+        if self.count(Instant::now()).is_err() {
+            return Ok(loaded);
+        }
+        Ok(match (self.relayed(r, url, turn).await, loaded) {
+            (Ok(l), _) => l,
+            (Err(Trouble::Failed(e)), Loaded::Refused(first)) => {
+                Loaded::Refused(format!("{first}; {e}"))
+            }
+            (Err(_), loaded) => loaded,
+        })
+    }
+
+    async fn relayed(&self, relay: &Relay, url: &Url, turn: Turn) -> Result<Loaded, Trouble> {
+        let got = tokio::time::timeout(relay::PAGE, relay.fetch(url))
+            .await
+            .map_err(|_| Trouble::Failed("the relay took too long"))??;
+        let landed = got.landed.unwrap_or_else(|| url.clone());
+        let rules = self.reader.rules;
+        rules
+            .check(&landed)
+            .map_err(|_| Trouble::Failed("it redirects to somewhere that may not be opened"))?;
+        let asked = url.clone();
+        off_thread(turn, move || {
+            let address = landed.to_string();
+            let mut p = if got.document {
+                let links = plain_links(&got.body);
+                page(
+                    rules, asked, address, "document", &got.title, &got.body, links, got.cut,
+                )
+            } else {
+                let doc = html::read(&got.body);
+                let links = absolute(&doc, landed);
+                page(
+                    rules,
+                    asked,
+                    address,
+                    "text/html",
+                    &got.title,
+                    &doc.text,
+                    links,
+                    got.cut,
+                )
+            };
+            p.relayed = Some(got.warnings);
+            Ok(Loaded::Page(p))
+        })
+        .await
+        .map_err(|_| Trouble::Failed(FAILED))
+    }
+
+    /// With `relay`, only what the relay read.
+    fn kept(&self, url: &Url, relay: bool) -> Option<Arc<Page>> {
         let mut s = self.state();
         s.pages.retain(|p| p.at.elapsed() < KEPT);
-        s.pages.iter().find(|p| p.asked == *url).cloned()
+        s.pages
+            .iter()
+            .rev()
+            .find(|p| p.asked == *url && (p.relayed.is_some() || !relay))
+            .cloned()
     }
 
     fn show(&self, page: &Page, part: usize, depth: u8) -> Result<Value, String> {
@@ -409,6 +545,9 @@ impl Web {
             "part": part,
             "parts": parts,
         });
+        if let Some(warnings) = &page.relayed {
+            v["relay"] = json!({ "note": RELAYED, "warnings": warnings });
+        }
         if part < parts {
             v["read_on"] = json!(format!("call {OPEN} again with part {}", part + 1));
         } else if page.cut {
@@ -454,16 +593,30 @@ impl Web {
         }
         let resp = self.reader.get(&from, &[]).await?;
         let status = resp.status();
-        if !status.is_success() {
-            return Err(match status.as_u16() {
-                404 if github::is_github(url) => github::MISSING.into(),
-                404 | 410 => "the site says there is nothing at that address".into(),
-                401 | 403 => {
-                    "the site does not let anyone in without signing in, or refuses programs".into()
+        let challenged = resp
+            .headers()
+            .get("cf-mitigated")
+            .is_some_and(|v| v == "challenge");
+        if !status.is_success() || challenged {
+            let refused = |e: &str| Ok(Loaded::Refused(e.into()));
+            return match status.as_u16() {
+                404 if github::is_github(url) => Err(github::MISSING.into()),
+                404 | 410 => Err("the site says there is nothing at that address".into()),
+                401 | 403 => refused(
+                    "the site does not let anyone in without signing in, or refuses programs",
+                ),
+                429 => refused("the site asks for fewer requests; do not retry now"),
+                n => {
+                    let e = format!("the site answered with an error ({n})");
+                    // Some checks for a person come with an error of the server's own.
+                    let asks = challenged
+                        || (n == 503
+                            && fetch::read(resp, MAX_PAGE)
+                                .await
+                                .is_ok_and(|b| challenge(&decode(&b.bytes, "text/html"))));
+                    if asks { refused(&e) } else { Err(e) }
                 }
-                429 => "the site asks for fewer requests; do not retry now".into(),
-                n => format!("the site answered with an error ({n})"),
-            });
+            };
         }
         let address = resp.url().to_string();
         let full = fetch::kind_of(&resp);
@@ -473,23 +626,17 @@ impl Web {
                 let base = resp.url().clone();
                 let body = fetch::read(resp, MAX_PAGE).await?;
                 off_thread(turn, move || {
-                    let doc = html::read(&decode(&body.bytes, &full));
-                    let base = doc
-                        .base
-                        .as_deref()
-                        .and_then(|b| base.join(b).ok())
-                        .unwrap_or(base);
-                    let links = doc
-                        .links
-                        .iter()
-                        .filter_map(|(l, href)| {
-                            let u = base.join(href.trim()).ok()?;
-                            Some((l.clone(), text::address(u.as_str())?))
-                        })
-                        .collect();
-                    Ok(Loaded::Page(page(
+                    let source = decode(&body.bytes, &full);
+                    let doc = html::read(&source);
+                    let seen = doc.text.chars().filter(|c| !c.is_whitespace()).count();
+                    let bare = (seen < BARE && source.to_ascii_lowercase().contains("<script"))
+                        || (seen < CHALLENGE && challenge(&source));
+                    let links = absolute(&doc, base);
+                    let mut p = page(
                         rules, asked, address, &kind, &doc.title, &doc.text, links, body.cut,
-                    )))
+                    );
+                    p.bare = bare;
+                    Ok(Loaded::Page(p))
                 })
                 .await
             }
@@ -598,6 +745,28 @@ impl Web {
     }
 }
 
+/// Whether a page loads one of the known checks for a person.
+fn challenge(html: &str) -> bool {
+    let html = html.to_ascii_lowercase();
+    CHALLENGES.iter().any(|c| html.contains(c))
+}
+
+/// The links of a page that was found at `at`.
+fn absolute(doc: &html::Doc, at: Url) -> Vec<(String, Url)> {
+    let base = doc
+        .base
+        .as_deref()
+        .and_then(|b| at.join(b).ok())
+        .unwrap_or(at);
+    doc.links
+        .iter()
+        .filter_map(|(l, href)| {
+            let u = base.join(href.trim()).ok()?;
+            Some((l.clone(), text::address(u.as_str())?))
+        })
+        .collect()
+}
+
 fn plain_links(text: &str) -> Vec<(String, Url)> {
     text::links(text)
         .into_iter()
@@ -643,6 +812,8 @@ fn page(
         parts: text::split(body, PART),
         links: listed,
         cut: cut || over,
+        relayed: None,
+        bare: false,
     }
 }
 

@@ -9,6 +9,7 @@ pub mod gate;
 pub mod irc;
 pub mod launch;
 pub mod memory;
+pub mod relay;
 pub mod secret;
 pub mod server;
 pub mod social;

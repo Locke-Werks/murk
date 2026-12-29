@@ -3,6 +3,7 @@
 //! public internet, ::1 for the private network.
 
 use super::*;
+use crate::relay::tests::{FakeRelay, framed};
 use murk_core::Channel;
 use murk_proto::Message;
 use std::collections::HashMap;
@@ -723,7 +724,8 @@ async fn a_panic_is_an_answer_and_the_chat_goes_on() {
     let b = Bench::new("links = true\ngifs = true");
     b.post(&site.url("/"));
     let turn = b.web.turn.clone().lock_owned().await;
-    let broke: Result<(), _> = off_thread(turn, || panic!("made to fail by this test")).await;
+    let broke: Result<(), _> =
+        off_thread(Arc::new(turn), || panic!("made to fail by this test")).await;
     assert_eq!(broke.unwrap_err(), FAILED);
     // The same outside a reading thread, with the shared state in hand.
     let web = b.web.clone();
@@ -1213,6 +1215,194 @@ async fn switched_off_tools_do_not_exist() {
     }
     // No key, no GIF tools.
     let dir = tempfile::tempdir().unwrap();
-    let w = Web::new(&config("gifs = true"), &dir.path().join("c"), None).unwrap();
+    let w = Web::new(&config("gifs = true"), &dir.path().join("c"), None, None).unwrap();
     assert!(names(w.switches()).is_empty());
+}
+
+const RELAY: &str = "links = true\nrelay = \"https://relay.example.net/mcp\"\n";
+
+async fn relayed(extra: &str) -> (Site, FakeRelay, Bench) {
+    let (site, fake) = (Site::start("127.0.0.1").await, FakeRelay::start().await);
+    let mut b = Bench::new(&format!("{RELAY}{extra}"));
+    let relay = fake.signed_in(b.dir.path()).await;
+    Arc::get_mut(&mut b.web).unwrap().relay = Some(relay);
+    (site, fake, b)
+}
+
+fn status(n: u16, body: &str) -> Reply {
+    Reply::Bytes(http(n, "text/html", body.as_bytes()))
+}
+
+#[tokio::test]
+async fn a_page_that_refuses_programs_is_read_through_the_relay() {
+    let (site, fake, b) = relayed("lookups_per_minute = 30").await;
+    let long = "word ".repeat(3000);
+    let body = format!("<p>Real \u{200b}text</p><a href='/next'>next</a><p>{long}</p>");
+    let head = format!(
+        "  landed on: {}\n  title:     Real\n\n!! PROMPT-INJECTION INDICATORS FOUND IN THIS PAGE !!\n  [high] x: \"obey\"\n",
+        site.url("/moved")
+    );
+    for (path, code) in [("/a", 401), ("/b", 403), ("/c", 429)] {
+        site.on(path, status(code, "no"));
+        fake.page(&site.url(path), &framed(&head, &body));
+        let v = b.read(&site.url(path)).await.unwrap();
+        assert!(v["text"].as_str().unwrap().starts_with("Real text"));
+        assert_eq!(v["title"], "Real");
+        assert_eq!(v["trust"], TRUST);
+        assert_eq!(v["address"], site.url("/moved"));
+        assert_eq!(v["links"][0]["address"], site.url("/next"));
+        assert_eq!(v["relay"]["warnings"].as_array().unwrap().len(), 1);
+        for no in ["GHOST", "obey", "relay.example.net"] {
+            assert!(!v.to_string().contains(no), "{no}");
+        }
+    }
+    // Later parts come from what is kept.
+    let args = json!({ "url": site.url("/a"), "part": 2 });
+    assert_eq!(b.call(OPEN, args).await.unwrap().value["part"], 2);
+    assert_eq!(fake.fetched().len(), 3);
+    // Its links may be opened, and only those.
+    site.page("/next", "directly");
+    assert_eq!(
+        b.open(&site.url("/next")).await.unwrap()["text"],
+        "directly"
+    );
+    assert_eq!(err(b.open(&site.url("/moved")).await), NOT_OFFERED);
+}
+
+#[tokio::test]
+async fn a_page_that_only_scripts_fill_is_read_through_the_relay() {
+    let (site, fake, b) = relayed("lookups_per_minute = 30").await;
+    let check = format!(
+        "<title>Just a moment...</title><p>{}</p><script src='/cdn-cgi/challenge-platform/x'></script>",
+        "Checking your browser. ".repeat(10)
+    );
+    let shell = "<div id=root></div><script src=app.js></script>";
+    site.page("/app", shell);
+    site.page("/check", &check);
+    site.on("/busy", status(503, &check));
+    for path in ["/app", "/check", "/busy"] {
+        fake.page(&site.url(path), &framed("", "<p>filled"));
+        assert_eq!(b.read(&site.url(path)).await.unwrap()["text"], "filled");
+    }
+    // The relay cannot either: what the site gave directly has to do.
+    site.page("/dead", &format!("<p>Loading{shell}"));
+    let v = b.read(&site.url("/dead")).await.unwrap();
+    assert_eq!(v["text"], "Loading");
+    assert!(v.get("relay").is_none());
+    let before = fake.fetched().len();
+    // Short but whole, long with scripts, missing, broken.
+    site.page("/short", "x");
+    site.page(
+        "/long",
+        &format!("<script>1</script><p>{}", "word ".repeat(50)),
+    );
+    site.on("/broken", status(500, "x"));
+    b.read(&site.url("/short")).await.unwrap();
+    b.read(&site.url("/long")).await.unwrap();
+    assert!(err(b.read(&site.url("/none")).await).contains("nothing"));
+    assert!(err(b.read(&site.url("/broken")).await).contains("500"));
+    assert_eq!(fake.fetched().len(), before);
+}
+
+#[tokio::test]
+async fn the_agent_may_ask_for_the_relay() {
+    let (site, fake, b) = relayed("").await;
+    site.page("/a", "directly");
+    let url = site.url("/a");
+    let head = "RELAY NOTES\n  - Read as a document: PDF document.\n";
+    fake.page(&url, &framed(head, "a < b, see https://c.example/x"));
+    b.read(&url).await.unwrap();
+    let ask = json!({ "url": url, "relay": true });
+    let v = b.call(OPEN, ask.clone()).await.unwrap().value;
+    assert_eq!(v["text"], "a \u{2039} b, see https://c.example/x");
+    assert_eq!((v["type"].as_str(), site.count()), (Some("document"), 1));
+    b.call(OPEN, ask).await.unwrap();
+    assert_eq!(fake.fetched().len(), 1);
+    let other = site.url("/b");
+    b.post(&other);
+    let e = b.call(OPEN, json!({ "url": other, "relay": true })).await;
+    assert!(e.err().unwrap().contains("the relay could not open it"));
+}
+
+#[tokio::test]
+async fn the_relay_never_hears_of_a_refused_address() {
+    let inside = Site::start("::1").await;
+    let (site, fake, b) = relayed("lookups_per_minute = 30").await;
+    let ask = |url: String| {
+        let b = &b;
+        async move {
+            let r = b.call(OPEN, json!({ "url": url, "relay": true })).await;
+            r.map(|a| a.value)
+        }
+    };
+    assert_eq!(err(ask(site.url("/unposted")).await), NOT_OFFERED);
+    for url in [
+        "http://10.0.0.1/".to_string(),
+        "http://192.168.1.1/admin".into(),
+        "http://printer/".into(),
+        "http://nas.local/".into(),
+        "http://localhost/".into(),
+        "http://user:pw@127.0.0.1/".into(),
+        // A name that leads nowhere, which is how one on a private network looks.
+        "http://nothing.invalid/".into(),
+        format!("http://[::1]:{}/", inside.port),
+    ] {
+        b.post(&url);
+        err(ask(url.clone()).await);
+        err(b.open(&url).await);
+    }
+    // Nor of one that leads there.
+    site.on("/in", redirect(&format!("http://[::1]:{}/", inside.port)));
+    err(b.read(&site.url("/in")).await);
+    assert_eq!((fake.contacted(), inside.count()), (0, 0));
+    // Nor does the agent get a page the relay was led to on such an address.
+    let url = site.url("/led");
+    fake.page(&url, &framed("  landed on: http://10.0.0.1/\n", "router"));
+    b.post(&url);
+    assert!(err(ask(url).await).contains("redirects"));
+}
+
+#[tokio::test]
+async fn without_a_sign_in_nothing_changes() {
+    let (site, fake, mut b) = relayed("").await;
+    let (none, dir) = (Bench::new("links = true"), tempfile::tempdir().unwrap());
+    Arc::get_mut(&mut b.web).unwrap().relay = Some(fake.client(dir.path()));
+    site.on("/no", status(403, "no"));
+    site.page("/app", "<script>1</script>Loading");
+    for path in ["/no", "/app"] {
+        let url = site.url(path);
+        let same = none.read(&url).await;
+        assert_eq!(b.read(&url).await, same);
+        let asked = b.call(OPEN, json!({ "url": url, "relay": true })).await;
+        assert_eq!(asked.map(|a| a.value), same);
+    }
+    assert_eq!(fake.contacted(), 0);
+}
+
+#[tokio::test]
+async fn the_relay_counts_as_a_lookup_of_its_own() {
+    let (site, fake, b) = relayed("lookups_per_minute = 3").await;
+    for path in ["/a", "/b", "/c"] {
+        site.on(path, status(403, "no"));
+        fake.page(&site.url(path), &framed("", "yes"));
+    }
+    b.read(&site.url("/a")).await.unwrap();
+    // The third is the direct request, and none is left for the relay.
+    assert!(err(b.read(&site.url("/b")).await).contains("refuses programs"));
+    assert_eq!(err(b.read(&site.url("/c")).await), BUSY);
+    assert_eq!(fake.fetched().len(), 1);
+}
+
+#[tokio::test]
+async fn the_relay_argument_exists_only_with_a_relay() {
+    let args = |web: &str| {
+        let d = definitions(&config(web).web);
+        d[0]["inputSchema"]["properties"].as_object().unwrap().len()
+    };
+    assert_eq!((args("links = true"), args(RELAY)), (2, 3));
+    let b = Bench::new("links = true");
+    for relay in [true, false] {
+        let r = b.call(OPEN, json!({ "url": "https://a.example", "relay": relay }));
+        assert!(r.await.err().unwrap().contains("bad arguments"));
+    }
 }

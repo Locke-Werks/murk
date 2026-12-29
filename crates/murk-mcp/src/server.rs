@@ -8,6 +8,7 @@ use crate::config::{Config, ReplyPolicy};
 use crate::gate::{ChatMessage, TRUST};
 use crate::irc::Irc;
 use crate::memory::{self, By, Memory, Notes};
+use crate::relay::Relay;
 use crate::social::Wake;
 use crate::web::{Answer, Web};
 use crate::{secret, tools};
@@ -89,7 +90,10 @@ fn instructions_for(policy: ReplyPolicy, web: Option<&Web>, memory: bool) -> Str
 }
 
 /// The lookup tools, if any are on. Without a GIPHY key the GIF tools are left out.
-fn lookups(cfg: &Config, config_path: &Path) -> Option<Web> {
+///
+/// The trial session has the same tools, but no way to the relay: signing in there
+/// could cost the real one its sign-in.
+fn lookups(cfg: &Config, config_path: &Path, probe: bool) -> Option<Web> {
     let key = cfg.web.gifs.then(|| secret::load_gif_key(cfg));
     if let Some(Err(e)) = &key {
         eprintln!("murk-mcp: no GIF tools: {e}");
@@ -98,7 +102,15 @@ fn lookups(cfg: &Config, config_path: &Path) -> Option<Web> {
     if !cfg.web.links && key.is_none() {
         return None;
     }
-    Web::new(cfg, config_path, key)
+    let relay = if probe {
+        None
+    } else {
+        Relay::new(cfg, config_path)
+            .inspect_err(|e| eprintln!("murk-mcp: no relay: {e}"))
+            .ok()
+            .flatten()
+    };
+    Web::new(cfg, config_path, key, relay)
         .inspect_err(|e| eprintln!("murk-mcp: no lookup tools: {e}"))
         .ok()
 }
@@ -109,7 +121,7 @@ type Running = Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>>;
 /// launcher uses that to inspect the session before the real start.
 pub async fn serve(cfg: Config, config_path: PathBuf, probe: bool) {
     let policy = cfg.reply_policy;
-    let web = lookups(&cfg, &config_path).map(Arc::new);
+    let web = lookups(&cfg, &config_path, probe).map(Arc::new);
     let memory = cfg
         .memory
         .enabled
@@ -260,6 +272,9 @@ pub async fn serve(cfg: Config, config_path: PathBuf, probe: bool) {
         }
     }
     irc.stop().await;
+    if let Some(w) = &web {
+        w.settle().await;
+    }
     drop(out);
     writer.abort();
 }

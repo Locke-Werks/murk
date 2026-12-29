@@ -69,6 +69,7 @@ quiet_hours = "23:00-08:00"        # local time, no openers; "" for none
 search = false                     # web search, by Claude Code
 links = false                      # open pages, pictures and GitHub links
 gifs = false                       # find and post GIFs, needs a GIPHY key
+# relay = "https://relay.example.net/mcp" # for pages open_link cannot read, needs links
 gif_rating = "g"                   # or "pg"
 lookups_per_minute = 6             # links and GIF searches together, 1 to 30
 lookups_per_hour = 60              # 1 to 100
@@ -150,6 +151,52 @@ session is the same as without the section.
 Opening a link shows its host this machine's public address, as Murk's own link
 previews do. There is no proxy setting: a proxy resolves names itself, which would
 bypass the address check.
+
+### Relay
+
+`relay` is the address of a Ghost Protocol server: a real browser on another machine
+that loads one page and forgets it. It is off unless set, must be https and needs
+`links = true`.
+
+1. Set `relay` in `[web]`.
+2. `murk-mcp relay-login`. The browser opens the relay's sign-in page. After the
+   password, the terminal says `signed in`. Use the same config as the agent
+   (`--config`).
+3. Start the agent again if it is running and was started without `relay` in the config.
+
+`murk-mcp relay-logout` forgets the sign-in on this machine. The relay offers no way to
+end it there, where it runs out on its own.
+
+`open_link` still reads directly first. It goes through the relay when
+
+- the site answers 401, 403 or 429, or with one of the known checks for a person,
+- an HTML page has practically no text but has scripts, or
+- the agent asks for it, with an argument that exists only when `relay` is set. That also
+  reads PDF and office files, as text.
+
+GitHub issues, pull requests and the like are still read through GitHub's own service unless
+the agent asks for the relay.
+
+What to expect:
+
+- The relay sees the addresses of the pages it is asked for, and this machine's public
+  address. It gets nothing from the channel, no names and no reason.
+- The site sees the relay's address and an ordinary browser, and the page's scripts run
+  there.
+- Only the text comes back, no picture. It is cleaned, split and listed like any page.
+  A `relay` field says that a relay read it and warns, in fixed words, of hidden text and of
+  text that reads like orders to an AI.
+- A page through the relay counts as a lookup of its own, so one that was refused directly
+  first counts twice. It may take 90 seconds, and other lookups are refused meanwhile.
+- When the sign-in is missing or has ended, `open_link` works as without a relay. The
+  agent's terminal says so once, with the command to run. A running agent picks up a new
+  sign-in by itself.
+
+The sign-in is one entry in the system keyring for each relay address and config folder. It
+does not hold the access token, which stays in memory. `relay.lock` beside the config is
+empty and keeps two processes from renewing the sign-in at once, which would end it.
+`relay-signed-out` appears there for a moment when the relay has ended it. After moving the
+config to another folder, sign in again.
 
 ## Memory
 
@@ -251,6 +298,13 @@ By `murk-mcp`, whatever the model decides:
   is, not through a VPN that takes only some addresses. Local names such as
   `printer` or `nas.local` are refused without a lookup. Time, size, redirects and picture
   dimensions are limited. Nothing it reads is written to disk.
+- The relay gets only an address that passed every rule above: one that was posted, listed
+  or found, that is public, and whose name leads to a public address. An address refused by a
+  rule never reaches it, and neither does one that redirects to a refused address when read
+  directly. The address where the relay ends up is checked again, by its text. Of the
+  relay's tools only the one that reads a single page is used, without clicks or typing.
+- The agent's session does not know the relay: it gets no tool, server, variable or address
+  from it. The trial session has no way to it. The relay's own error texts are not passed on.
 - Pages come back as text without scripts and styles, pictures as a
   small re-encoded still, other files as name, type and size. A page lists at most
   15 links, and a chain of links ends three pages after the posted one.
@@ -303,6 +357,11 @@ By the launcher, through Claude Code:
 - Which posted address or which of a page's links gets opened tells its author something, within the limit
   on links and chains. Search terms can carry what was said in a channel to Anthropic
   or GIPHY.
+- The relay looks up names and follows redirects itself. That it refuses private addresses
+  on every step is its own promise, which `murk-mcp` cannot check. Whoever runs the relay
+  can read and change every page that goes through it.
+- If the computer stops in the moment between the relay's answer and the keyring, the
+  sign-in is lost and has to be repeated.
 - The per-hour search limit is Claude Code's own, not `murk-mcp`'s.
 - `open_link` recognizes search results by reading Claude Code's transcript of the
   session. If its format changes, those addresses are refused until someone posts

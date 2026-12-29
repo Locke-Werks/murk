@@ -15,6 +15,9 @@ const URL_BYTES: usize = 2000;
 const AGENT: &str = concat!("Murk/", env!("CARGO_PKG_VERSION"), " (chat link reader)");
 const WANTED: &str = "text/html,application/xhtml+xml,text/plain;q=0.9,image/*;q=0.8,*/*;q=0.5";
 
+const UNREACHABLE: &str =
+    "cannot connect: the site is down, does not exist, or is not on the public internet";
+
 /// Where a request may go. Only tests build anything but `Rules::default()`.
 #[derive(Clone, Copy)]
 pub(super) struct Rules {
@@ -234,6 +237,25 @@ impl Reader {
         self.send(&self.pages, url, extra).await
     }
 
+    /// Whether a request to this address could be made, without making one: everything
+    /// `check` says, and a name that leads to an allowed address.
+    pub async fn reachable(&self, url: &Url) -> Result<(), String> {
+        self.rules.check(url)?;
+        let Some(name) = url.domain() else {
+            return Ok(());
+        };
+        let found = tokio::time::timeout(CONNECT, tokio::net::lookup_host((name, 0))).await;
+        let allowed = found
+            .ok()
+            .and_then(Result::ok)
+            .is_some_and(|mut a| a.by_ref().take(16).any(|a| (self.rules.allowed)(a.ip())));
+        if allowed {
+            Ok(())
+        } else {
+            Err(UNREACHABLE.into())
+        }
+    }
+
     /// As `get`, but a redirect is an answer like any other.
     pub async fn get_fixed(&self, url: &Url) -> Result<Response, String> {
         self.send(&self.fixed, url, &[]).await
@@ -269,7 +291,7 @@ fn plain(e: reqwest::Error) -> String {
     } else if e.is_redirect() {
         "it redirects too often, or to somewhere that may not be opened"
     } else if e.is_connect() {
-        "cannot connect: the site is down, does not exist, or is not on the public internet"
+        UNREACHABLE
     } else {
         "the answer could not be read"
     }

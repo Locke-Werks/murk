@@ -6,7 +6,7 @@
 
 use crate::config::{Config, Delivery, Memory, ReplyPolicy, Web};
 use crate::transcript::Transcripts;
-use crate::{memory, secret, tools, web};
+use crate::{memory, relay, secret, tools, web};
 use serde_json::{Value, json};
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Write};
@@ -723,15 +723,23 @@ pub fn run(cfg: &Config, config_path: &Path) -> Result<Ended, String> {
     } else {
         eprintln!("murk-mcp: checked, the session has only the chat tools");
     }
+    if let Some(m) = relay::missing(cfg, config_path) {
+        eprintln!("murk-mcp: {m}");
+    }
     let live = make(false);
     // The trial ran in the same directories, so look again.
     live.check_files()?;
-    watch(&live)
+    watch_with(&live, cfg.web.relay.as_ref().map(|_| config_path))
 }
 
 /// Run the session, and stop it if the agent ends the conversation or an
 /// account identity turns up in its config.
 pub fn watch(live: &Launch) -> Result<Ended, String> {
+    watch_with(live, None)
+}
+
+/// With a relay, also say once when its sign-in has ended.
+fn watch_with(live: &Launch, relay: Option<&Path>) -> Result<Ended, String> {
     let mut log = Transcripts::new(&live.home);
     let mut child = live
         .command()
@@ -743,6 +751,13 @@ pub fn watch(live: &Launch) -> Result<Ended, String> {
                 return Ok(Ended::ByAgent);
             }
             return Ok(Ended::Exited(status.code().unwrap_or(1)));
+        }
+        if relay.is_some_and(relay::just_signed_out) {
+            // Claude Code holds the terminal in raw mode.
+            eprint!(
+                "\r\nmurk-mcp: the relay's sign-in has ended; run {}\r\n",
+                relay::SIGN_IN
+            );
         }
         let ended = ended_by_agent(&mut log);
         let account = check_account(&live.home);

@@ -71,6 +71,9 @@ pub struct Web {
     pub search: bool,
     /// `open_link`: pages, pictures and GitHub.
     pub links: bool,
+    /// Address of a Ghost Protocol relay, for pages that refuse `open_link` or are
+    /// empty without scripts. Needs `links` and `murk-mcp relay-login`.
+    pub relay: Option<String>,
     /// `find_gif` and `post_gif`. Needs a GIPHY key.
     pub gifs: bool,
     pub gif_rating: GifRating,
@@ -85,6 +88,7 @@ impl Default for Web {
         Web {
             search: false,
             links: false,
+            relay: None,
             gifs: false,
             gif_rating: GifRating::G,
             lookups_per_minute: 6,
@@ -356,6 +360,12 @@ impl Config {
             );
         }
         let w = &self.web;
+        if let Some(r) = &w.relay {
+            crate::relay::address(r)?;
+            if !w.links {
+                return Err("web.relay needs web.links = true".into());
+            }
+        }
         if !(1..=30).contains(&w.lookups_per_minute) {
             return Err("web.lookups_per_minute must be 1 to 30".into());
         }

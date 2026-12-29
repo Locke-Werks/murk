@@ -290,6 +290,21 @@ fn the_prompt_names_what_is_on_and_no_more() {
     }
 }
 
+/// The agent's session is the same but for the config file that both name.
+#[test]
+fn a_relay_changes_nothing_about_the_session() {
+    let with = config("[web]\nlinks = true\nrelay = \"https://relay.example.net/mcp\"");
+    let without = config("[web]\nlinks = true");
+    for probe in [false, true] {
+        let (a, b) = (started(&with, probe), started(&without, probe));
+        assert_eq!((a.args, a.env), (b.args, b.env));
+    }
+    assert_eq!(
+        launch::allowed_tools_for(&with.web, &with.memory),
+        launch::allowed_tools_for(&without.web, &without.memory)
+    );
+}
+
 #[test]
 fn searches_are_capped() {
     let cfg = config("[web]\nsearch = true\nsearches_per_hour = 12");
@@ -312,6 +327,11 @@ fn unsafe_settings_are_refused() {
         "lookups_per_hour = 101",
         "searches_per_hour = 0",
         "searches_per_hour = 101",
+        "relay = \"https://relay.example.net/mcp\"",
+        "links = true\nrelay = \"\"",
+        "links = true\nrelay = \"http://relay.example.net/mcp\"",
+        "links = true\nrelay = \"https://me:pw@relay.example.net/mcp\"",
+        "links = true\nrelay = \"https://relay.example.net/mcp?key=x\"",
         "gif_rating = \"r\"",
         "gif_rating = \"pg-13\"",
     ] {
