@@ -38,6 +38,15 @@ struct Books {
     json: bool,
     resource: Option<String>,
     methods: Vec<&'static str>,
+    /// Calls of the tools for a session that stays, and what they get, in order.
+    used: Vec<(String, Value)>,
+    answers: std::collections::VecDeque<Value>,
+    act_delay: Duration,
+}
+
+/// A tool result of one line.
+pub(crate) fn said(text: &str) -> Value {
+    json!({ "content": [{ "type": "text", "text": text }] })
 }
 
 #[derive(Clone)]
@@ -128,6 +137,26 @@ impl FakeRelay {
         self.books().fetched.clone()
     }
 
+    /// What the next call that opens or uses a session gets.
+    pub fn next(&self, result: Value) {
+        self.books().answers.push_back(result);
+    }
+
+    /// How long steps in a session take from now on.
+    pub fn slow(&self, time: Duration) {
+        self.books().act_delay = time;
+    }
+
+    /// Whether steps have arrived since `used` was last asked.
+    pub fn busy(&self) -> bool {
+        self.books().used.iter().any(|(n, _)| n == "ghost_act")
+    }
+
+    /// Calls for a session since the last time this was asked.
+    pub fn used(&self) -> Vec<(String, Value)> {
+        std::mem::take(&mut self.books().used)
+    }
+
     pub fn contacted(&self) -> usize {
         self.books().requests.len()
     }
@@ -210,7 +239,14 @@ impl FakeRelay {
                 let form: HashMap<_, _> = form.query_pairs().into_owned().collect();
                 self.token(&form).await
             }
-            ("POST", "/mcp") => self.mcp(head, body),
+            ("POST", "/mcp") => {
+                let out = self.mcp(head, body);
+                if body.contains("\"ghost_act\"") {
+                    let time = self.books().act_delay;
+                    tokio::time::sleep(time).await;
+                }
+                out
+            }
             _ => respond(404, "", ""),
         }
     }
@@ -281,7 +317,17 @@ impl FakeRelay {
             "tools/call" => {
                 assert!(head.contains("mcp-protocol-version: 2025-06-18"));
                 let p = &v["params"];
-                assert_eq!(p["name"], "ghost_fetch");
+                if p["name"] != "ghost_fetch" {
+                    let name = p["name"].as_str().unwrap().to_string();
+                    let closes = name == "ghost_close";
+                    b.used.push((name, p["arguments"].clone()));
+                    let next = if closes { None } else { b.answers.pop_front() };
+                    let result = next.unwrap_or_else(|| said("closed"));
+                    return json_body(
+                        200,
+                        &json!({ "jsonrpc": "2.0", "id": v["id"], "result": result }),
+                    );
+                }
                 assert_eq!(p["arguments"].as_object().unwrap().len(), 3);
                 assert_eq!(p["arguments"]["screenshot"], "none");
                 let url = p["arguments"]["url"].as_str().unwrap().to_string();

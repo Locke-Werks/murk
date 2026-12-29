@@ -34,6 +34,16 @@ pub fn load(cfg: &Config) -> Result<String, String> {
     })
 }
 
+/// The secrets in the keyring that an agent must never pass on. One that cannot be read
+/// is not known to this process either.
+pub fn held(cfg: &Config) -> Vec<String> {
+    let mut v: Vec<String> = load(cfg).into_iter().collect();
+    if !cfg.is_loopback() {
+        v.extend(load_token());
+    }
+    v
+}
+
 /// Prompt without echo, or read one line when standard input is a pipe.
 fn read_secret(what: &str) -> Result<String, String> {
     let value = if std::io::stdin().is_terminal() {

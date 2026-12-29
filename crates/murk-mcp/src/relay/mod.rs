@@ -1,6 +1,7 @@
-//! A Ghost Protocol relay: a browser on another machine that reads one page in a
-//! session of its own. This is a client for exactly one of its tools, `ghost_fetch`. The
-//! agent's session knows nothing of the relay, neither its address nor its tools.
+//! A Ghost Protocol relay: a browser on another machine. This is a client for four of
+//! its tools: `ghost_fetch` reads one page in a session of its own; `ghost_open`,
+//! `ghost_act` and `ghost_close` use a site in a session that stays. The agent's session
+//! knows nothing of the relay, neither its address nor its tools nor its session ids.
 
 mod envelope;
 mod login;
@@ -8,7 +9,7 @@ mod safe;
 #[cfg(test)]
 pub(crate) mod tests;
 
-pub use envelope::Relayed;
+pub use envelope::{Miss, Relayed, Visit};
 
 use crate::config::Config;
 use envelope::Refusal;
@@ -23,13 +24,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
-const TOOL: &str = "ghost_fetch";
 const PROTOCOL: &str = "2025-11-25";
 const CONNECT: Duration = Duration::from_secs(8);
 /// Everything but the page: sign-in, tokens, the handshake.
 const SHORT: Duration = Duration::from_secs(20);
 /// One page. The relay gives a site 45 seconds to answer and some more to settle.
 pub const PAGE: Duration = Duration::from_secs(90);
+/// A few steps in an open session. Waiting is part of them.
+const ACT: Duration = Duration::from_secs(150);
 /// Waiting for the lock and one request.
 const SETTLE: Duration = Duration::from_secs(55);
 const MAX_ANSWER: usize = 4 * 1024 * 1024;
@@ -121,11 +123,68 @@ impl Relay {
 
     /// Read one page. The address must have passed every check before.
     pub async fn fetch(&self, page: &Url) -> Result<Relayed, Trouble> {
+        let args = json!({ "url": page.as_str(), "screenshot": "none", "format": "html" });
+        let result = self.tool("ghost_fetch", args, PAGE).await?;
+        envelope::read(&result).map_err(trouble)
+    }
+
+    /// Open a site in a session that stays. The address must have passed every check.
+    pub async fn open(&self, page: &Url) -> Result<Visit, Trouble> {
+        let args = json!({ "url": page.as_str(), "screenshot": "viewport", "format": "html", "include_links": true });
+        let result = self.tool("ghost_open", args, PAGE).await?;
+        envelope::visit(&result).map_err(trouble)
+    }
+
+    /// Steps in an open session, and the page after them. `None` when the relay no
+    /// longer knows the session. `list`: with a new list of controls, which ends the one
+    /// before. A relay that makes no lists ignores that.
+    pub async fn act(
+        &self,
+        session: &str,
+        steps: &[Value],
+        list: bool,
+        picture: bool,
+    ) -> Result<Option<Visit>, Trouble> {
+        let args = json!({
+            "session_id": session,
+            "actions": steps,
+            "screenshot": if picture { "viewport" } else { "none" },
+            "format": "html",
+            "include_links": true,
+            "include_controls": list
+        });
+        let result = self.tool("ghost_act", args, ACT).await?;
+        match envelope::visit(&result) {
+            Ok(v) => Ok(Some(v)),
+            Err(Refusal::Gone) => Ok(None),
+            Err(e) => Err(trouble(e)),
+        }
+    }
+
+    pub async fn close(&self, session: &str) -> Result<(), Trouble> {
+        let args = json!({ "session_id": session });
+        self.tool("ghost_close", args, SHORT).await.map(|_| ())
+    }
+
+    /// What this holds that must not be typed anywhere.
+    pub async fn secrets(&self) -> Vec<String> {
+        let mut v = Vec::new();
+        if let Some(a) = self.access.lock().await.as_ref() {
+            v.push(a.token.clone());
+        }
+        if let Ok(Some(c)) = self.safe.load().await {
+            v.push(c.refresh_token);
+        }
+        v
+    }
+
+    /// One tool call, with a new token if the old one is turned down.
+    async fn tool(&self, name: &str, args: Value, time: Duration) -> Result<Value, Trouble> {
         let token = self.token(None).await?;
-        let r = match self.ask(&token, page).await {
+        let r = match self.ask(&token, name, &args, time).await {
             Err(Asked::Unauthorized) => {
                 let token = self.token(Some(token)).await?;
-                match self.ask(&token, page).await {
+                match self.ask(&token, name, &args, time).await {
                     // A new token is no good either, and the next would not be.
                     Err(Asked::Unauthorized) => {
                         self.give_up(&token).await;
@@ -136,15 +195,9 @@ impl Relay {
             }
             r => r,
         };
-        let result = r.map_err(|e| match e {
+        r.map_err(|e| match e {
             Asked::Late => Trouble::Failed("the relay took too long"),
             Asked::Unauthorized | Asked::Broken => DOWN,
-        })?;
-        envelope::read(&result).map_err(|e| match e {
-            Refusal::Address => Trouble::Failed("the relay refuses that address"),
-            Refusal::Large => Trouble::Failed("the file is too large for the relay"),
-            Refusal::Failed => Trouble::Failed("the relay could not open it"),
-            Refusal::Unknown => DOWN,
         })
     }
 
@@ -186,7 +239,13 @@ impl Relay {
     }
 
     /// The handshake and the one call. The relay keeps no session, but others may.
-    async fn ask(&self, token: &str, page: &Url) -> Result<Value, Asked> {
+    async fn ask(
+        &self,
+        token: &str,
+        tool: &str,
+        args: &Value,
+        time: Duration,
+    ) -> Result<Value, Asked> {
         let hello = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
             "protocolVersion": PROTOCOL,
             "capabilities": {},
@@ -218,10 +277,20 @@ impl Relay {
         let ready = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
         open(next(&ready, SHORT)).await?;
         let call = json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
-            "name": TOOL,
-            "arguments": { "url": page.as_str(), "screenshot": "none", "format": "html" }
+            "name": tool,
+            "arguments": args
         }});
-        answer(open(next(&call, PAGE)).await?, 2).await
+        answer(open(next(&call, time)).await?, 2).await
+    }
+}
+
+fn trouble(e: Refusal) -> Trouble {
+    match e {
+        Refusal::Address => Trouble::Failed("the relay refuses that address"),
+        Refusal::Large => Trouble::Failed("the file is too large for the relay"),
+        Refusal::Full => Trouble::Failed("the relay is busy; do not retry now"),
+        Refusal::Failed | Refusal::Gone => Trouble::Failed("the relay could not open it"),
+        Refusal::Unknown => DOWN,
     }
 }
 

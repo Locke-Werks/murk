@@ -74,6 +74,16 @@ pub struct Web {
     /// Address of a Ghost Protocol relay, for pages that refuse `open_link` or are
     /// empty without scripts. Needs `links` and `murk-mcp relay-login`.
     pub relay: Option<String>,
+    /// `site_open`, `site_act` and `site_close`: use a site in the relay's browser.
+    /// Needs `relay`.
+    pub interact: bool,
+    /// Accounts whose messages may lead to that. Empty means everyone listened to.
+    pub interact_accounts: Vec<String>,
+    /// Steps in one `site_act`.
+    pub steps_per_call: usize,
+    /// `site_act` calls on one opened site.
+    pub calls_per_visit: usize,
+    pub visits_per_hour: usize,
     /// `find_gif` and `post_gif`. Needs a GIPHY key.
     pub gifs: bool,
     pub gif_rating: GifRating,
@@ -89,6 +99,11 @@ impl Default for Web {
             search: false,
             links: false,
             relay: None,
+            interact: false,
+            interact_accounts: Vec::new(),
+            steps_per_call: 10,
+            calls_per_visit: 30,
+            visits_per_hour: 10,
             gifs: false,
             gif_rating: GifRating::G,
             lookups_per_minute: 6,
@@ -365,6 +380,21 @@ impl Config {
             if !w.links {
                 return Err("web.relay needs web.links = true".into());
             }
+        }
+        if w.interact && w.relay.is_none() {
+            return Err("web.interact needs web.relay".into());
+        }
+        if w.interact_accounts.iter().any(|a| !word(a)) {
+            return Err("web.interact_accounts holds something that is not an account".into());
+        }
+        if !(1..=20).contains(&w.steps_per_call) {
+            return Err("web.steps_per_call must be 1 to 20".into());
+        }
+        if !(1..=100).contains(&w.calls_per_visit) {
+            return Err("web.calls_per_visit must be 1 to 100".into());
+        }
+        if !(1..=60).contains(&w.visits_per_hour) {
+            return Err("web.visits_per_hour must be 1 to 60".into());
         }
         if !(1..=30).contains(&w.lookups_per_minute) {
             return Err("web.lookups_per_minute must be 1 to 30".into());

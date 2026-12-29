@@ -1,8 +1,8 @@
 //! Looking things up: opening links and finding GIFs. Off unless switched on in
 //! the config.
 //!
-//! Nothing here can write anywhere or reach this machine's network. Reading has
-//! one way to let something out, the address itself, so the agent cannot open an
+//! Nothing here can reach this machine's network, and only `site` can do more than
+//! read. Reading has one way to let something out, the address itself, so the agent cannot open an
 //! address of its own making: only one that was posted by someone it listens
 //! to, listed on a page it opened, or found by a search.
 
@@ -12,6 +12,7 @@ mod gif;
 mod github;
 mod html;
 mod picture;
+mod site;
 #[cfg(test)]
 mod tests;
 mod text;
@@ -96,6 +97,9 @@ pub fn names(web: &config::Web) -> Vec<&'static str> {
     if web.links {
         v.push(OPEN);
     }
+    if web.interact {
+        v.extend(site::NAMES);
+    }
     if web.gifs {
         v.extend([FIND, POST]);
     }
@@ -119,6 +123,10 @@ pub fn definitions(web: &config::Web) -> Vec<Value> {
     names(web)
         .into_iter()
         .map(|n| match n {
+            n if site::NAMES.contains(&n) => {
+                let (desc, props, required) = site::definition(n, web);
+                tool(n, desc, props, required, false)
+            }
             OPEN => {
                 let mut props = json!({
                     "url": { "type": "string", "description": "The address, exactly as written" },
@@ -218,6 +226,8 @@ struct State {
     pages: VecDeque<Arc<Page>>,
     gifs: Vec<(Instant, Gif)>,
     found: Option<Found>,
+    /// When each site of the last hour was opened.
+    visits: VecDeque<Instant>,
 }
 
 pub struct Web {
@@ -230,6 +240,14 @@ pub struct Web {
     state: Mutex<State>,
     /// Held during a lookup: one at a time.
     turn: Arc<tokio::sync::Mutex<()>>,
+    /// The open site. Held while something is done there.
+    site: tokio::sync::Mutex<Option<site::Site>>,
+    /// Set when the process is about to end.
+    stop: tokio::sync::watch::Sender<bool>,
+    /// How long a site may lie unused.
+    idle: Duration,
+    /// What must not be typed on a site.
+    secrets: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
 }
 
 /// Shared by the steps of one lookup. The next one starts when all have let go.
@@ -259,11 +277,14 @@ impl Web {
     ) -> Result<Web, String> {
         let mut web = Web::with(cfg, config_path, key, Rules::default())?;
         web.relay = relay;
+        let cfg = cfg.clone();
+        web.secrets = Arc::new(move || crate::secret::held(&cfg));
         Ok(web)
     }
 
     /// Before the process ends.
     pub async fn settle(&self) {
+        self.leave().await;
         if let Some(r) = &self.relay {
             r.settle().await;
         }
@@ -292,6 +313,10 @@ impl Web {
                 ..State::default()
             }),
             turn: Arc::default(),
+            site: Default::default(),
+            stop: Default::default(),
+            idle: site::IDLE,
+            secrets: Arc::new(Vec::new),
         })
     }
 
@@ -308,6 +333,9 @@ impl Web {
         name: &str,
         args: &Value,
     ) -> Option<Result<Answer, String>> {
+        if self.cfg.interact && site::NAMES.contains(&name) {
+            return Some(self.on_site(irc, name, args).await);
+        }
         let (web, irc) = (self.clone(), irc.clone());
         let (name, args) = (name.to_string(), args.clone());
         let mut task = JoinSet::new();

@@ -4,6 +4,7 @@
 //! own remarks above the first. Only the page goes on as text. Remarks become fixed
 //! phrases, since the relay quotes the page in them.
 
+use base64::Engine as _;
 use reqwest::Url;
 use serde_json::Value;
 
@@ -27,6 +28,10 @@ pub(super) enum Refusal {
     Address,
     Large,
     Failed,
+    /// No more sessions are to be had.
+    Full,
+    /// The session is not there any more.
+    Gone,
     /// Not an answer this knows how to read.
     Unknown,
 }
@@ -42,6 +47,10 @@ pub(super) fn read(result: &Value) -> Result<Relayed, Refusal> {
             Refusal::Large
         } else if text.starts_with("Refused:") {
             Refusal::Address
+        } else if text.starts_with("no session ") {
+            Refusal::Gone
+        } else if text.ends_with("close one with ghost_close and retry") {
+            Refusal::Full
         } else {
             Refusal::Failed
         });
@@ -64,19 +73,31 @@ pub(super) fn read(result: &Value) -> Result<Relayed, Refusal> {
             .filter_map(|l| l.strip_prefix("  - "))
             .any(|n| n.starts_with(start))
     };
-    let holds = |part: &str| {
-        head.lines()
-            .filter_map(|l| l.strip_prefix("  - "))
-            .any(|n| n.contains(part))
-    };
-    let mut warnings = Vec::new();
+    let mut remarks = Vec::new();
     if let Some(s) = field("  status: ").and_then(|s| s.parse::<u16>().ok())
         && s >= 400
     {
-        warnings.push(format!(
+        remarks.push(format!(
             "the site answered with status {s}, so this may be an error page"
         ));
     }
+    remarks.extend(warnings(head));
+    Ok(Relayed {
+        landed,
+        title: field("  title: ").unwrap_or("").into(),
+        body: body.into(),
+        document: note("Read as a document:"),
+        cut: field("  truncated: ").is_some(),
+        warnings: remarks,
+    })
+}
+
+/// What the relay noticed about the text below, in fixed words.
+fn warnings(head: &str) -> Vec<String> {
+    let notes = || head.lines().filter_map(|l| l.strip_prefix("  - "));
+    let note = |start: &str| notes().any(|n| n.starts_with(start));
+    let holds = |part: &str| notes().any(|n| n.contains(part));
+    let mut warnings = Vec::new();
     if head
         .lines()
         .any(|l| l.starts_with("!! PROMPT-INJECTION INDICATORS"))
@@ -93,13 +114,139 @@ pub(super) fn read(result: &Value) -> Result<Relayed, Refusal> {
     if holds("invisible character(s) removed") {
         warnings.push("invisible characters were taken out".into());
     }
-    Ok(Relayed {
-        landed,
-        title: field("  title: ").unwrap_or("").into(),
-        body: body.into(),
-        document: note("Read as a document:"),
-        cut: field("  truncated: ").is_some(),
-        warnings,
+    warnings
+}
+
+/// A page in a session that stays open.
+pub struct Visit {
+    pub page: Relayed,
+    /// The relay's name for the session. A file comes without one.
+    pub session: Option<String>,
+    /// Where the browser is now.
+    pub at: Option<Url>,
+    /// Text and address of the links on the page.
+    pub links: Vec<(String, Url)>,
+    /// The relay's list of buttons, fields and the like, if it makes one, and how many
+    /// there are in all. Not checked: names and values are the page's own words.
+    pub controls: Option<(Vec<Value>, usize)>,
+    /// The visible part of the page, as a WebP file.
+    pub shot: Option<Vec<u8>>,
+    /// How many steps were tried, and why the last of them failed.
+    pub ran: usize,
+    pub failed: Option<Miss>,
+    /// A step made the page offer a file, which the relay does not take.
+    pub download: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Miss {
+    /// Nothing that fits turned up in time.
+    Late,
+    /// The page has changed since the relay listed it.
+    Stale,
+    /// It is there, but nothing can be typed into it.
+    NotField,
+    Address,
+    File,
+    Other,
+}
+
+pub(super) fn visit(result: &Value) -> Result<Visit, Refusal> {
+    let mut page = read(result)?;
+    let blocks = result["content"].as_array().ok_or(Refusal::Unknown)?;
+    let texts = || blocks.iter().filter_map(|b| b["text"].as_str());
+    let head = texts().next().and_then(split).ok_or(Refusal::Unknown)?.0;
+    // The relay's own block is the last. The others quote the page.
+    let (mut session, mut at) = (None, None);
+    if let Some(s) = texts().next_back().and_then(|t| t.strip_prefix("SESSION ")) {
+        let (id, rest) = s.split_once(' ').ok_or(Refusal::Unknown)?;
+        let plain = |b: u8| b.is_ascii_alphanumeric() || b == b'-';
+        if id.is_empty() || id.len() > 100 || !id.bytes().all(plain) {
+            return Err(Refusal::Unknown);
+        }
+        session = Some(id.to_string());
+        at = rest
+            .strip_prefix("is open at ")
+            .and_then(|r| Url::parse(r.lines().next()?).ok());
+    }
+    let links = texts()
+        .find(|t| t.starts_with("LINKS ON THE PAGE ("))
+        .into_iter()
+        .flat_map(str::lines)
+        .filter_map(|l| {
+            let (label, to) = l.strip_prefix("  ")?.rsplit_once(" -> ")?;
+            let label = if label == "(no text)" { "" } else { label };
+            Some((label.to_string(), Url::parse(to).ok()?))
+        })
+        .collect();
+    // Framed like the page, with a random word of its own.
+    let controls = texts().skip(1).filter_map(split).find_map(|(head, body)| {
+        let mut lines = body.lines();
+        let count = lines.next()?.strip_prefix("CONTROLS ON THE PAGE (")?;
+        let total = count.strip_suffix(')')?.rsplit(' ').next()?.parse().ok()?;
+        for w in warnings(head) {
+            if !page.warnings.contains(&w) {
+                page.warnings.push(w);
+            }
+        }
+        let list = lines.filter_map(|l| serde_json::from_str(l).ok()).collect();
+        Some((list, total))
+    });
+    let shot = blocks
+        .iter()
+        .find(|b| b["type"] == "image")
+        .and_then(|b| b["data"].as_str())
+        .and_then(|d| base64::engine::general_purpose::STANDARD.decode(d).ok());
+    // The notes about steps come before any that quote the page.
+    let mut notes = head
+        .lines()
+        .skip_while(|l| *l != "RELAY NOTES")
+        .skip(1)
+        .filter_map(|l| l.strip_prefix("  - "))
+        .peekable();
+    let ran = notes
+        .next_if(|n| n.starts_with("Ran "))
+        .and_then(|n| n.split(' ').nth(1)?.parse().ok())
+        .unwrap_or(0);
+    let failed = notes
+        .next_if(|n| ran > 0 && n.starts_with("Action \""))
+        .map(|n| {
+            // Before that stands the step, with the agent's own words in it.
+            let n = n.rsplit_once("\" failed: ").map_or("", |(_, why)| why);
+            let has = |words: &[&str]| words.iter().any(|w| n.contains(w));
+            if has(&["stale reference"]) {
+                Miss::Stale
+            } else if has(&["Element is not an <input>", "Input of type"]) {
+                Miss::NotField
+            } else if has(&["with a download rather than"]) {
+                Miss::File
+            // Phrases with spaces, since addresses stand in these errors too.
+            } else if has(&[
+                "refused at the egress guard",
+                "egress refused for",
+                "http and https are relayed",
+                "in a URL are not relayed",
+            ]) {
+                Miss::Address
+            } else if has(&["Timeout "]) {
+                Miss::Late
+            } else {
+                Miss::Other
+            }
+        });
+    let download = notes
+        .next_if(|n| n.starts_with("The page started "))
+        .is_some();
+    Ok(Visit {
+        page,
+        session,
+        at,
+        links,
+        controls,
+        shot,
+        ran,
+        failed,
+        download,
     })
 }
 
@@ -170,6 +317,44 @@ mod tests {
         assert!(r.warnings.is_empty() && r.landed.is_none() && !r.cut);
         let doc = answer("RELAY NOTES\n  - Read as a document: PDF document.\n", "x");
         assert!(read(&doc).ok().unwrap().document);
+    }
+
+    #[test]
+    fn why_a_step_failed_is_read_from_the_error_alone() {
+        for (note, miss) in [
+            (
+                "Action \"click_text \"private\"\" failed: locator.click: Timeout 10000ms exceeded.",
+                Miss::Late,
+            ),
+            (
+                "Action \"fill ref=1.2\" failed: stale reference: gone",
+                Miss::Stale,
+            ),
+            (
+                "Action \"fill #a\" failed: page.fill: Error: Element is not an <input>, <textarea> or",
+                Miss::NotField,
+            ),
+            (
+                "Action \"navigate x\" failed: navigation to https://a.example/private failed: Timeout 9ms",
+                Miss::Late,
+            ),
+            (
+                "Action \"navigate x\" failed: egress refused for a.example: private address",
+                Miss::Address,
+            ),
+            (
+                "Action \"press Entr\" failed: Unknown key: \"Entr\"",
+                Miss::Other,
+            ),
+        ] {
+            let head = format!("RELAY NOTES\n  - Ran 2 action(s): a, b\n  - {note}\n");
+            let v = visit(&answer(&head, "x")).ok().unwrap();
+            assert_eq!((v.ran, v.failed), (2, Some(miss)), "{note}");
+            assert!(v.session.is_none() && v.controls.is_none());
+        }
+        // A quote further down is not a step.
+        let v = visit(&answer("RELAY NOTES\n  - x\n  - Ran 1 action(s): a\n", "x"));
+        assert_eq!(v.ok().unwrap().ran, 0);
     }
 
     #[test]

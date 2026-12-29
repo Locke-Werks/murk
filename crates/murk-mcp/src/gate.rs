@@ -30,6 +30,9 @@ pub struct ChatMessage {
     pub text: String,
     #[serde(skip)]
     server_id: Option<String>,
+    /// When it arrived. Unset for the agent's own.
+    #[serde(skip)]
+    heard: Option<Instant>,
 }
 
 pub struct Gate {
@@ -194,6 +197,7 @@ impl Gate {
             trust: TRUST,
             text,
             server_id: m.tag("msgid").map(str::to_string),
+            heard: Some(now),
         };
         self.remember(msg.clone());
 
@@ -385,6 +389,34 @@ impl Gate {
         others.map(|m| m.text.clone()).collect()
     }
 
+    /// Whether a message still open for an answer comes from one of these accounts, and
+    /// was meant for the agent where that makes a difference.
+    pub fn asked_by(
+        &self,
+        message_id: &str,
+        accounts: &[String],
+        state: &NetworkState,
+        now: Instant,
+    ) -> Result<(), String> {
+        let m = self.find(message_id)?;
+        let window = Duration::from_secs(self.cfg.limits.reply_window_seconds);
+        if m.heard.is_none_or(|t| now.duration_since(t) >= window) {
+            return Err("that message is too old".into());
+        }
+        if !m.addressed && self.cfg.reply_policy != ReplyPolicy::All {
+            return Err("that message was not meant for you".into());
+        }
+        let listed = m
+            .account
+            .as_deref()
+            .is_some_and(|a| accounts.iter().any(|x| state.fold(x) == state.fold(a)));
+        if listed {
+            Ok(())
+        } else {
+            Err("whoever wrote that message may not have you use a site".into())
+        }
+    }
+
     /// How many bytes of text certainly reach a channel as one message. The same
     /// sum murk-core splits by, which does not know the length of our host either.
     pub fn one_line(&self, channel: &str, state: &NetworkState) -> usize {
@@ -568,6 +600,7 @@ impl Gate {
             trust: "sent by you",
             text: text.to_string(),
             server_id: None,
+            heard: None,
         };
         self.remember(m);
     }

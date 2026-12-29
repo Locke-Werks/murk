@@ -77,6 +77,12 @@ fn instructions_for(policy: ReplyPolicy, web: Option<&Web>, memory: bool) -> Str
              your own web search.",
         );
     }
+    if w.interact {
+        s.push_str(
+            " site_open opens a web site to use it, site_act clicks, types and moves around there, \
+             site_close ends it.",
+        );
+    }
     if w.gifs {
         s.push_str(" find_gif returns GIFs; post_gif posts one of them and counts as a message.");
     }
@@ -271,14 +277,16 @@ pub async fn serve(cfg: Config, config_path: PathBuf, probe: bool) {
             }
         }
     }
-    irc.stop().await;
-    if let Some(w) = &web {
-        // So that none starts a renewal after this.
-        for task in running.lock().unwrap().values() {
-            task.abort();
+    // Side by side: the client may not leave this process much time.
+    tokio::join!(irc.stop(), async {
+        if let Some(w) = &web {
+            // So that none starts a renewal after this.
+            for task in running.lock().unwrap().values() {
+                task.abort();
+            }
+            w.settle().await;
         }
-        w.settle().await;
-    }
+    });
     drop(out);
     writer.abort();
 }

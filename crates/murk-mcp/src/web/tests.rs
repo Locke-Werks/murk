@@ -12,6 +12,8 @@ use std::net::IpAddr;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
+mod site;
+
 const KEY: &str = "testkey0123456789";
 const OPENED: Rules = Rules {
     allowed: |ip| {

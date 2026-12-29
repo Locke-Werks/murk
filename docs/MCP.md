@@ -70,6 +70,11 @@ search = false                     # web search, by Claude Code
 links = false                      # open pages, pictures and GitHub links
 gifs = false                       # find and post GIFs, needs a GIPHY key
 # relay = "https://relay.example.net/mcp" # for pages open_link cannot read, needs links
+interact = false                   # use web sites in the relay's browser, needs relay and links
+interact_accounts = []             # who may have it used; empty: everyone it listens to
+steps_per_call = 10                # 1 to 20
+calls_per_visit = 30               # 1 to 100, then the site is closed
+visits_per_hour = 10               # 1 to 60
 gif_rating = "g"                   # or "pg"
 lookups_per_minute = 6             # links and GIF searches together, 1 to 30
 lookups_per_hour = 60              # 1 to 100
@@ -136,7 +141,7 @@ return costs a small turn.
 
 ## Web access
 
-Each switch in `[web]` adds its own tools and nothing else. With all three off the
+Each switch in `[web]` adds its own tools and nothing else. With all of them off the
 session is the same as without the section.
 
 - `search`: Claude Code's `WebSearch`. The search terms go to Anthropic.
@@ -187,7 +192,7 @@ What to expect:
   that. It gets nothing from the channel, no names and no reason.
 - The site sees the relay's address and an ordinary browser, and the page's scripts run
   there.
-- Only the text comes back, no picture. It is cleaned, split and listed like any page.
+- `open_link` gets only the text, no picture. It is cleaned, split and listed like any page.
   A `relay` field says that a relay read it and warns, in fixed words, of hidden text and of
   text that reads like orders to an AI.
 - A page through the relay counts as a lookup of its own, so one that was refused directly
@@ -202,6 +207,39 @@ does not hold the access token, which stays in memory. `relay.lock` beside the c
 empty and keeps two processes from renewing the sign-in at once, which would end it.
 `relay-signed-out` appears there for a moment when the relay has ended it. After moving the
 config to another folder, sign in again.
+
+### Using sites
+
+`interact = true` lets the agent use a site and not only read it: search, page through
+results, fill in and submit a form, click through a flow. It needs `links = true` and a
+`relay` that is signed in, and adds three tools.
+
+- `site_open` opens an address in the relay's browser and keeps it open. The browser
+  session is a new one, with no cookies or logins, and is thrown away afterwards.
+- `site_act` runs steps in order: click, type, choose from a drop-down, tick a box, press a
+  key, scroll, go to an address, back, forward, wait. The answer is the page after the last
+  step. Steps stop at the first that fails, and the answer says which one and why.
+- `site_close` ends it. It also ends when another site is opened, after five minutes without
+  use, after `calls_per_visit` calls, and when the agent stops.
+
+A page comes back as text with its links. How its buttons and fields come back depends on the
+relay:
+
+- A relay that lists controls: as a list, each with a reference that the agent uses in the
+  next call. A picture of the visible part comes only when the agent asks for it.
+- An older relay: only in a picture of the visible part, with every page. The agent names a
+  button or field by its words, label or placeholder, or a field by its position. When a name
+  fits several or none, the step fails and says what was compared. A name too long for that
+  look is refused. Choosing from a drop-down
+  and ticking a box as steps of their own need a list; without one the agent presses
+  a letter or clicks the label.
+
+`interact_accounts` holds account names. With it, `site_open` works only with the id of a recent
+message from one of them that was meant for the agent (under `reply_policy = "all"`, any
+message of theirs).
+
+The relay sees everything typed on a site, and so does the site. A page or a picture costs
+tokens like any other: a picture about as much as a page of text.
 
 ## Memory
 
@@ -257,12 +295,15 @@ changed any more.
 | `list_notes` | the notes about one channel (`[memory]`) |
 | `delete_note` | delete a note (`[memory]`) |
 | `open_link` | read a web page, picture or GitHub link (`links`) |
+| `site_open` | open a web site to use it (`interact`) |
+| `site_act` | click, type and move around on the open site (`interact`) |
+| `site_close` | close it (`interact`) |
 | `find_gif` | search GIPHY (`gifs`) |
 | `post_gif` | post a GIF that `find_gif` returned (`gifs`) |
 | `WebSearch` | Claude Code's web search (`search`) |
 
 Every message names its channel, and text from other people is labelled as untrusted.
-So are its notes and what `open_link` and `find_gif` return. `WebSearch` results come from Claude
+So are its notes and what `open_link`, `find_gif` and the site tools return. `WebSearch` results come from Claude
 Code itself, without that label.
 
 ## What is enforced
@@ -306,8 +347,18 @@ By `murk-mcp`, whatever the model decides:
 - The relay gets only an address that passed every rule above: one that was posted, listed
   or found, that is public, and whose name leads to a public address. An address refused by a
   rule never reaches it, and neither does one that redirects to a refused address when read
-  directly. The address where the relay ends up is checked again, by its text. Of the
-  relay's tools only the one that reads a single page is used, without clicks or typing.
+  directly. The address where the relay ends up is checked again, by its text. Without
+  `interact`, only the relay's tool that reads a single page is used, without clicks or typing.
+- With `interact`, the first address and every address the agent goes to follow the same
+  rules; the links of the open page count as listed. Each step goes to the relay on its own, and
+  the address where the browser is after it is checked before the next step. If it is not a
+  public one, the site is closed and the page is not shown.
+- One site is open at a time. Steps, calls and visits have limits of their own and do not
+  count as lookups.
+- `murk-mcp` refuses a step that holds the account password, the relay's tokens, the
+  Claude credential from the keyring or the GIPHY key, also when it is typed in pieces one
+  after another on one site. The agent is not given any of them in the first place.
+- The agent writes no selectors or scripts, only names and references from the current list.
 - The agent's session does not know the relay: it gets no tool, server, variable or address
   from it. The trial session has no way to it. The relay's own error texts are not passed on.
 - Pages come back as text without scripts and styles, pictures as a
@@ -365,6 +416,20 @@ By the launcher, through Claude Code:
 - The relay looks up names and follows redirects itself. That it refuses private addresses
   on every step is its own promise, which `murk-mcp` cannot check. Whoever runs the relay
   can read and change every page that goes through it.
+- With `interact`, a form that is sent is sent, and nobody is asked first. What the agent
+  types is limited only in what it may not contain, so it can carry what was said in a
+  channel to a site.
+- `interact_accounts` decides who can have a site opened. Once one is open, talk from others
+  can still influence what the agent does there.
+- Where a page leads by itself between two checks is the relay's to police. A secret that is
+  typed in another form is not recognized: backwards, with something in between that is
+  deleted again, or split over two visits.
+- If the last `site_close` does not reach the relay, an answer to `site_open` gets lost, or
+  `murk-mcp` is killed, the relay ends the session itself after its own idle limit, ten
+  minutes unless changed. The same goes for a file that `site_open` leads to and the relay
+  shows as text, such as a PDF, since it does not name that session. Until then each one takes
+  up a place, and a relay gives one account only three unless changed. With none left, neither
+  the site tools nor `open_link` get anything from it.
 - If the computer stops or the connection breaks while the sign-in is being renewed, it can
   be lost and has to be repeated.
 - The per-hour search limit is Claude Code's own, not `murk-mcp`'s.

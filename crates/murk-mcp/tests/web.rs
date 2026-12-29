@@ -305,6 +305,40 @@ fn a_relay_changes_nothing_about_the_session() {
     );
 }
 
+const RELAY: &str = "[web]\nlinks = true\nrelay = \"https://relay.example.net/mcp\"\n";
+
+#[test]
+fn using_sites_adds_three_tools_and_nothing_else() {
+    let (on, off) = (config(&format!("{RELAY}interact = true")), config(RELAY));
+    let mut want = expected((false, true, false));
+    want.extend(["site_open", "site_act", "site_close"].map(|n| format!("mcp__murk__{n}")));
+    let mut have = launch::allowed_tools_for(&on.web, &on.memory);
+    assert!(launch::check_init_for(&init(&have), &on.web, &on.memory).is_ok());
+    assert!(launch::check_init_for(&init(&have), &off.web, &off.memory).is_err());
+    let less = init(&have[..have.len() - 1]);
+    assert!(launch::check_init_for(&less, &on.web, &on.memory).is_err());
+    have.sort();
+    want.sort();
+    assert_eq!(have, want);
+    for probe in [false, true] {
+        let (a, b) = (started(&on, probe), started(&off, probe));
+        assert!(flag(&a, "--system-prompt=").contains("site_open"));
+        assert!(!b.args.iter().any(|x| x.contains("site_")));
+        assert_eq!(a.env, b.env);
+        assert!(!a.args.iter().any(|x| x.contains("relay")));
+    }
+    // What the server itself lists, in the trial session.
+    let text = "[web]\nlinks = true\nrelay = \"https://relay.example.net/mcp\"\ninteract = ";
+    for on in [true, false] {
+        let (said, names, _) = ask_with(&format!("{text}{on}\n"), None);
+        assert_eq!(
+            names.iter().filter(|n| n.starts_with("site_")).count(),
+            3 * usize::from(on)
+        );
+        assert_eq!(said.contains("site_open"), on);
+    }
+}
+
 #[test]
 fn searches_are_capped() {
     let cfg = config("[web]\nsearch = true\nsearches_per_hour = 12");
@@ -332,6 +366,16 @@ fn unsafe_settings_are_refused() {
         "links = true\nrelay = \"http://relay.example.net/mcp\"",
         "links = true\nrelay = \"https://me:pw@relay.example.net/mcp\"",
         "links = true\nrelay = \"https://relay.example.net/mcp?key=x\"",
+        "links = true\ninteract = true",
+        "relay = \"https://relay.example.net/mcp\"\ninteract = true",
+        "steps_per_call = 0",
+        "steps_per_call = 21",
+        "calls_per_visit = 0",
+        "calls_per_visit = 101",
+        "visits_per_hour = 0",
+        "visits_per_hour = 61",
+        "interact_accounts = [\"two words\"]",
+        "interact_accounts = [\"\"]",
         "gif_rating = \"r\"",
         "gif_rating = \"pg-13\"",
     ] {
@@ -341,16 +385,22 @@ fn unsafe_settings_are_refused() {
         assert!(Config::parse(&text).is_err(), "{bad}");
     }
     let w = config("").web;
-    assert!(!w.search && !w.links && !w.gifs);
+    assert!(!w.search && !w.links && !w.gifs && !w.interact);
+}
+
+fn ask(on: (bool, bool, bool), notes: bool, key: Option<&str>) -> (String, Vec<String>, String) {
+    ask_with(
+        &format!("{}[memory]\nenabled = {notes}\n", section(on)),
+        key,
+    )
 }
 
 /// What the real binary says to `initialize` and `tools/list`, and on stderr.
-fn ask(on: (bool, bool, bool), notes: bool, key: Option<&str>) -> (String, Vec<String>, String) {
+fn ask_with(sections: &str, key: Option<&str>) -> (String, Vec<String>, String) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
     let text = format!(
-        "host = \"127.0.0.1\"\ntls = false\naccount = \"helper\"\nchannels = [\"#one\"]\n{}[memory]\nenabled = {notes}\n",
-        section(on)
+        "host = \"127.0.0.1\"\ntls = false\naccount = \"helper\"\nchannels = [\"#one\"]\n{sections}"
     );
     std::fs::write(&path, text).unwrap();
     let mut c = Command::new(env!("CARGO_BIN_EXE_murk-mcp"));

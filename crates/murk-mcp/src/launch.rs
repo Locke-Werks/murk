@@ -199,6 +199,9 @@ fn web_prompt(base: &str, w: &Web, notes: bool, social: bool) -> String {
     if w.links {
         can.push("read a link with open_link");
     }
+    if w.interact {
+        can.push("use a web site with site_open, site_act and site_close");
+    }
     if w.gifs {
         can.push("post a GIF with find_gif and post_gif");
     }
@@ -231,6 +234,14 @@ fn web_prompt(base: &str, w: &Web, notes: bool, social: bool) -> String {
         p.push_str(
             " You can open an address someone posted, one listed on a page you opened, or one from your \
              own search, and no other.",
+        );
+    }
+    if w.interact {
+        p.push_str(
+            "\n\nWhen someone wants something done on a web site, or a page only shows what you need after \
+             a search or a click, use the site: open it, look at the text and the picture, act, look again, \
+             and close it when you are done. To just read a page, open_link is enough. You have no saved \
+             logins there. Say what really happened on the site, also when it did not work.",
         );
     }
     if w.gifs {
