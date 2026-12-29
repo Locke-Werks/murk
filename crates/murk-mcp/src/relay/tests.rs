@@ -26,6 +26,8 @@ struct Books {
     refresh: String,
     spent: Vec<String>,
     revoked: bool,
+    /// Tokens are issued, and then not taken.
+    banned: bool,
     access: Vec<String>,
     issued: usize,
     reused: usize,
@@ -48,7 +50,7 @@ pub(crate) struct FakeRelay {
 pub(crate) fn framed(head: &str, body: &str) -> String {
     let word = "0123456789abcdef01";
     format!(
-        "GHOST PROTOCOL RELAY RESULT: UNTRUSTED REMOTE CONTENT\n\n{head}\n\
+        "GHOST PROTOCOL RELAY RESULT: UNTRUSTED REMOTE CONTENT\n\n  requested: x\n{head}\n\
          <<<GHOST:{word}:BEGIN UNTRUSTED CONTENT>>>\n{body}\n\
          <<<GHOST:{word}:END UNTRUSTED CONTENT>>>\n"
     )
@@ -269,7 +271,7 @@ impl FakeRelay {
             .lines()
             .find_map(|l| l.strip_prefix("authorization: Bearer "))
             .unwrap_or("");
-        if !b.access.iter().any(|a| a == token) {
+        if b.banned || !b.access.iter().any(|a| a == token) {
             return respond(401, "WWW-Authenticate: Bearer\r\n", "");
         }
         let v: Value = serde_json::from_str(body).unwrap();
@@ -448,6 +450,19 @@ async fn a_sign_in_that_is_gone_is_said_once() {
     let before = fake.contacted();
     assert_eq!(r.fetch(&page_url()).await, Err(Trouble::SignedOut));
     assert_eq!(fake.contacted(), before);
+}
+
+#[tokio::test]
+async fn an_account_the_relay_no_longer_knows_counts_as_signed_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = FakeRelay::start().await;
+    let r = fake.signed_in(dir.path()).await;
+    fake.books().banned = true;
+    assert_eq!(r.fetch(&page_url()).await, Err(Trouble::SignedOut));
+    assert_eq!(fake.books().issued, 2);
+    assert_eq!(fake.books().reused, 0);
+    assert!(stored(&r).await.is_none());
+    assert!(just_signed_out(&dir.path().join("config.toml")));
 }
 
 #[tokio::test]

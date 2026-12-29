@@ -273,6 +273,10 @@ pub async fn serve(cfg: Config, config_path: PathBuf, probe: bool) {
     }
     irc.stop().await;
     if let Some(w) = &web {
+        // So that none starts a renewal after this.
+        for task in running.lock().unwrap().values() {
+            task.abort();
+        }
         w.settle().await;
     }
     drop(out);

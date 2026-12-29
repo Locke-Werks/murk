@@ -155,7 +155,7 @@ bypass the address check.
 ### Relay
 
 `relay` is the address of a Ghost Protocol server: a real browser on another machine
-that loads one page and forgets it. It is off unless set, must be https and needs
+that loads one page in a session of its own. It is off unless set, must be https and needs
 `links = true`.
 
 1. Set `relay` in `[web]`.
@@ -163,6 +163,9 @@ that loads one page and forgets it. It is off unless set, must be https and need
    password, the terminal says `signed in`. Use the same config as the agent
    (`--config`).
 3. Start the agent again if it is running and was started without `relay` in the config.
+
+Each `relay-login` registers `murk-mcp` with the relay anew, and a relay takes a limited
+number of registrations (50 unless changed). Do not run it without need.
 
 `murk-mcp relay-logout` forgets the sign-in on this machine. The relay offers no way to
 end it there, where it runs out on its own.
@@ -180,14 +183,16 @@ the agent asks for the relay.
 What to expect:
 
 - The relay sees the addresses of the pages it is asked for, and this machine's public
-  address. It gets nothing from the channel, no names and no reason.
+  address, and it keeps a log of the page addresses, 90 days unless its operator changed
+  that. It gets nothing from the channel, no names and no reason.
 - The site sees the relay's address and an ordinary browser, and the page's scripts run
   there.
 - Only the text comes back, no picture. It is cleaned, split and listed like any page.
   A `relay` field says that a relay read it and warns, in fixed words, of hidden text and of
   text that reads like orders to an AI.
 - A page through the relay counts as a lookup of its own, so one that was refused directly
-  first counts twice. It may take 90 seconds, and other lookups are refused meanwhile.
+  first counts twice. It may take 90 seconds, after up to 45 for the direct attempt, and
+  other lookups are refused meanwhile.
 - When the sign-in is missing or has ended, `open_link` works as without a relay. The
   agent's terminal says so once, with the command to run. A running agent picks up a new
   sign-in by itself.
@@ -360,8 +365,8 @@ By the launcher, through Claude Code:
 - The relay looks up names and follows redirects itself. That it refuses private addresses
   on every step is its own promise, which `murk-mcp` cannot check. Whoever runs the relay
   can read and change every page that goes through it.
-- If the computer stops in the moment between the relay's answer and the keyring, the
-  sign-in is lost and has to be repeated.
+- If the computer stops or the connection breaks while the sign-in is being renewed, it can
+  be lost and has to be repeated.
 - The per-hour search limit is Claude Code's own, not `murk-mcp`'s.
 - `open_link` recognizes search results by reading Claude Code's transcript of the
   session. If its format changes, those addresses are refused until someone posts

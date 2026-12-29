@@ -1,5 +1,5 @@
-//! A Ghost Protocol relay: a browser on another machine that reads one page and
-//! forgets it. This is a client for exactly one of its tools, `ghost_fetch`. The
+//! A Ghost Protocol relay: a browser on another machine that reads one page in a
+//! session of its own. This is a client for exactly one of its tools, `ghost_fetch`. The
 //! agent's session knows nothing of the relay, neither its address nor its tools.
 
 mod envelope;
@@ -30,6 +30,8 @@ const CONNECT: Duration = Duration::from_secs(8);
 const SHORT: Duration = Duration::from_secs(20);
 /// One page. The relay gives a site 45 seconds to answer and some more to settle.
 pub const PAGE: Duration = Duration::from_secs(90);
+/// Waiting for the lock and one request.
+const SETTLE: Duration = Duration::from_secs(55);
 const MAX_ANSWER: usize = 4 * 1024 * 1024;
 const MAX_SMALL: usize = 64 * 1024;
 /// A token about to run out is not used any more.
@@ -50,6 +52,8 @@ const DOWN: Trouble = Trouble::Failed("the relay does not answer properly; do no
 
 struct Access {
     token: String,
+    /// What the keyring held when this was issued.
+    refresh: String,
     until: Instant,
 }
 
@@ -121,7 +125,14 @@ impl Relay {
         let r = match self.ask(&token, page).await {
             Err(Asked::Unauthorized) => {
                 let token = self.token(Some(token)).await?;
-                self.ask(&token, page).await
+                match self.ask(&token, page).await {
+                    // A new token is no good either, and the next would not be.
+                    Err(Asked::Unauthorized) => {
+                        self.give_up(&token).await;
+                        return Err(Trouble::SignedOut);
+                    }
+                    r => r,
+                }
             }
             r => r,
         };
@@ -131,6 +142,7 @@ impl Relay {
         })?;
         envelope::read(&result).map_err(|e| match e {
             Refusal::Address => Trouble::Failed("the relay refuses that address"),
+            Refusal::Large => Trouble::Failed("the file is too large for the relay"),
             Refusal::Failed => Trouble::Failed("the relay could not open it"),
             Refusal::Unknown => DOWN,
         })
@@ -139,7 +151,25 @@ impl Relay {
     /// Wait for a renewal that is under way: its result would be lost with the
     /// process, and the sign-in with it.
     pub async fn settle(&self) {
-        let _ = tokio::time::timeout(SHORT, self.access.lock()).await;
+        let _ = tokio::time::timeout(SETTLE, self.access.lock()).await;
+    }
+
+    /// The relay turns down even new tokens: the account is gone, or the address is
+    /// no longer its own.
+    async fn give_up(&self, token: &str) {
+        let mut access = self.access.lock().await;
+        let Some(a) = access.take_if(|a| a.token == token) else {
+            return;
+        };
+        let Ok(locked) = self.safe.lock().await else {
+            return;
+        };
+        // Someone may have signed in again meanwhile.
+        if let Ok(Some(c)) = self.safe.load().await
+            && c.refresh_token == a.refresh
+        {
+            lost(&self.safe, &locked, &self.marker).await;
+        }
     }
 
     /// An access token, other than `stale`.
@@ -292,6 +322,12 @@ fn post_form(http: &Client, to: &str, fields: &[(&str, &str)]) -> RequestBuilder
         .body(form(fields))
 }
 
+async fn lost(safe: &Safe, locked: &safe::Locked, marker: &Path) {
+    let _ = safe.forget(locked).await;
+    let _ = std::fs::write(marker, "");
+    log(&format!("the sign-in has ended; run {SIGN_IN}"));
+}
+
 struct Renewal {
     http: Client,
     safe: Safe,
@@ -362,12 +398,14 @@ impl Renewal {
                 log(&format!("the token request failed ({status})"));
                 return Err(DOWN);
             }
-            let _ = self.safe.forget(&locked).await;
-            let _ = std::fs::write(&self.marker, "");
-            log(&format!("the sign-in has ended; run {SIGN_IN}"));
+            lost(&self.safe, &locked, &self.marker).await;
             return Err(Trouble::SignedOut);
         }
-        let (a, next) = tokens(&body).ok_or(DOWN)?;
+        let (mut a, next) = tokens(&body).ok_or_else(|| {
+            log("the answer to the token request cannot be read");
+            DOWN
+        })?;
+        a.refresh = next.clone().unwrap_or_else(|| c.refresh_token.clone());
         // Saved before anything else happens: the old one is spent.
         if let Some(refresh_token) = next {
             let c = Credential { refresh_token, ..c };
@@ -375,8 +413,7 @@ impl Renewal {
                 log(&format!(
                     "the renewed sign-in cannot be stored, so it is lost: {e}"
                 ));
-                let _ = self.safe.forget(&locked).await;
-                let _ = std::fs::write(&self.marker, "");
+                lost(&self.safe, &locked, &self.marker).await;
                 return Err(Trouble::SignedOut);
             }
         }
@@ -398,6 +435,7 @@ fn tokens(v: &Value) -> Option<(Access, Option<String>)> {
     let life = Duration::from_secs(v["expires_in"].as_u64().unwrap_or(300).min(86_400));
     let access = Access {
         token: token.into(),
+        refresh: String::new(),
         until: Instant::now() + life.saturating_sub(MARGIN),
     };
     Some((access, v["refresh_token"].as_str().map(String::from)))

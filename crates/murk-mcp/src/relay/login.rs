@@ -319,7 +319,10 @@ fn callback(path: &str, state: &str, issuer: &str, must: bool) -> Option<Result<
     }
     match get("iss") {
         Some(i) if i != issuer => return Some(Err("the answer came from another service".into())),
-        None if must => return Some(Err("the answer does not say who it is from".into())),
+        // The relay leaves its name out of an error.
+        None if must && get("error").is_none() => {
+            return Some(Err("the answer does not say who it is from".into()));
+        }
         _ => {}
     }
     if let Some(e) = get("error") {

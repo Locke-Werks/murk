@@ -593,10 +593,8 @@ impl Web {
         }
         let resp = self.reader.get(&from, &[]).await?;
         let status = resp.status();
-        let challenged = resp
-            .headers()
-            .get("cf-mitigated")
-            .is_some_and(|v| v == "challenge");
+        let mark = resp.headers().get("cf-mitigated");
+        let challenged = self.relay.is_some() && mark.is_some_and(|v| v == "challenge");
         if !status.is_success() || challenged {
             let refused = |e: &str| Ok(Loaded::Refused(e.into()));
             return match status.as_u16() {
@@ -611,6 +609,7 @@ impl Web {
                     // Some checks for a person come with an error of the server's own.
                     let asks = challenged
                         || (n == 503
+                            && self.relay.is_some()
                             && fetch::read(resp, MAX_PAGE)
                                 .await
                                 .is_ok_and(|b| challenge(&decode(&b.bytes, "text/html"))));
